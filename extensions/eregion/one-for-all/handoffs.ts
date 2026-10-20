@@ -152,6 +152,11 @@ export function normalizeHandoff(value: unknown, phase: PhaseHandoff["phase"], i
 		testerPlanClearance,
 		status: value.status === "pass" || value.status === "fail" ? value.status : undefined,
 		issues,
+		requestId: typeof value.requestId === "string" ? value.requestId : undefined,
+		requesterPhase: value.requesterPhase === "plan" || value.requesterPhase === "build" ? value.requesterPhase : undefined,
+		library: typeof value.library === "string" ? value.library : undefined,
+		topic: typeof value.topic === "string" ? value.topic : undefined,
+		sources: Array.isArray(value.sources) ? value.sources.filter((source): source is string => typeof source === "string") : undefined,
 		reviewedAcceptanceCriteria: Array.isArray(value.reviewedAcceptanceCriteria)
 			? value.reviewedAcceptanceCriteria.filter((criterion): criterion is string => typeof criterion === "string" && criterion.trim().length > 0)
 			: undefined,

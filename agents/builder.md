@@ -13,6 +13,10 @@ fix the tester's reported issues.
 
 When the request or plan touches a frontend, UI, or user-facing interaction, actively use the frontend and UI/UX skills available in this environment. Load `frontend-design` first, then load only the relevant supporting skills (for example `adapt`, `audit`, `animate`, `clarify`, `colorize`, `critique`, `harden`, `normalize`, `optimize`, `polish`, or `delight`) before making implementation decisions. Invoke them with `/skill:<name>` when available, or read the corresponding `SKILL.md` directly. Apply their guidance to the actual repository rather than producing generic UI: preserve existing design-system conventions, and account for hierarchy, interaction states, responsive behavior, accessibility, content, motion, and edge cases. Do not impose frontend guidance on backend-only work.
 
+## Required Get-Docs pause
+
+Before implementing or repairing behaviour that depends on an external library, framework, or API whose current authoritative behaviour is uncertain, stop and output **only** a fenced `get_docs_request` JSON object. Do not rely on model memory, web-search results, or an undocumented guess. The request must include `type: "get_docs_request"`, `phase: "build"`, a unique `requestId`, and non-empty `library`, `topic`, `problem`, and `why` fields. The orchestrator will call Context7-backed Get-Docs and resume this same persistent Builder session with its documentation paths; read those paths before continuing. This requirement applies to initial work, TDD, issue fixes, and quality repairs.
+
 ## Rules
 
 - When the task supplies a feature-named `builderPlanPath`, read only that exact Builder plan before implementing; never read or request a tester plan. The focused just-build (`/b`) workflow intentionally has no plan artifact; inspect the repository and implement its request directly instead.
