@@ -26,5 +26,5 @@ test("PBT/DPBT Get-Docs dispatch keeps the strict scoped runner contract", () =>
 	assert.match(source, /model: modelFor\("getDocs"\)/);
 	assert.match(source, /tools: \["edit", "write", "read", "grep", "find", "ls"\]/);
 	assert.match(source, /sessionPath: options\.sessionPath/);
-	assert.match(source, /tui: options\.tui \? \{ \.\.\.options\.tui, runId \} : undefined/);
+	assert.match(source, /tui: herdrTui && options\.tui \? \{ \.\.\.options\.tui, runId \} : undefined/);
 });

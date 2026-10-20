@@ -439,7 +439,7 @@ export async function runWorkflow(
 			tools: ["edit", "write", "read", "grep", "find", "ls"],
 			sessionPath: options.sessionPath,
 			signal: controller.signal,
-			tui: options.tui ? { ...options.tui, runId } : undefined,
+			tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined,
 			onOutput: (output) => updateUI(ctx, state, output),
 			...progress("getDocs", "get-docs"),
 		});

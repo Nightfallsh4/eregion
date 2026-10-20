@@ -8,12 +8,14 @@ import { buildReviewBuildTask, buildReviewPlanRecoveryTask, buildReviewPlanTask,
 import { appendProgress } from "./progress.js";
 import { readQualityConfig, runQualityCommand, type QualityConfig } from "./quality.js";
 import { finishReport } from "./report.js";
+import { isHerdrTuiEnabled } from "./herdr.js";
 import { activeRuns, assertAcceptanceCriteria, createRunId, saveState } from "./state.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels } from "./subagent.js";
 import type { PhaseHandoff, ProgressEvent, QualityRun, RunControl, TestIssue, WorkflowState } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { askClarifications, updateUI } from "./ui.js";
 import { projectAgentPath } from "../package-paths.js";
+import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
 function gitHead(cwd: string): string {
 	return execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
@@ -62,20 +64,25 @@ export async function runReviewWorkflow(
 	state.qualityProfile = { commands: config.commands, required: config.required };
 	const agentModels = resolveSubagentModels(ctx, models);
 	const agentEfforts = resolveSubagentEfforts(efforts);
+	const herdrTui = isHerdrTuiEnabled();
 	state.agentModels = agentModels;
 	state.agentEfforts = agentEfforts;
 	const baselineHead = gitHead(cwd);
-	const progress = (agentName: "planner" | "builder" | "reviewer", phase: string) => ({ agentName, phase, effort: agentEfforts[agentName], permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
+	const progress = (agentName: "planner" | "builder" | "reviewer" | "getDocs", phase: string) => ({ agentName, phase, effort: agentEfforts[agentName], permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
+	const workflowPrefix = useDesignReview ? "dpbr" : "pbr";
+	const runGetDocs = (task: string, options: GetDocsRunOptions) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, "get-docs.md"), model: agentModels.getDocs, effort: agentEfforts.getDocs, task, tools: ["edit", "write", "read", "grep", "find", "ls"], sessionPath: options.sessionPath, signal: controller.signal, tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined, onOutput: (output) => updateUI(ctx, state, output), ...progress("getDocs", "get-docs") });
+	const runPlannerWithGetDocs = (task: string) => runRequesterWithGetDocs({ requesterPhase: "plan", requesterRole: "planner", initialTask: task, state, runRequester: (requesterTask) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, interactive ? "planner-interactive.md" : "planner-simple.md"), model: agentModels.planner, effort: agentEfforts.planner, task: requesterTask, tools: ["read", "grep", "find", "ls", "bash", "write"], sessionPath: path.join(runDir, "planner.jsonl"), signal: controller.signal, ...progress("planner", "plan") }), runGetDocs, runDir, workflowPrefix: useDesignReview ? "dpbr" : "pbr", persist: () => saveState(cwd, state, pi), update: (output) => updateUI(ctx, state, output) });
+	const runBuilderWithGetDocs = (task: string, phase: string) => runRequesterWithGetDocs({ requesterPhase: "build", requesterRole: "builder", initialTask: task, state, runRequester: (requesterTask) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: agentModels.builder, effort: agentEfforts.builder, task: requesterTask, tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"), signal: controller.signal, ...progress("builder", phase) }), runGetDocs, runDir, workflowPrefix, persist: () => saveState(cwd, state, pi), update: (output) => updateUI(ctx, state, output) });
 	try {
 		let plan = state.handoffs.find((handoff) => handoff.phase === "plan");
 		while (!plan) {
 			state.phase = "plan"; saveState(cwd, state, pi);
-			const result = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, interactive ? "planner-interactive.md" : "planner-simple.md"), model: agentModels.planner, task: buildReviewPlanTask(request, builderPlanPath, state.answers, interactive), tools: ["read", "grep", "find", "ls", "bash", "write"], sessionPath: path.join(runDir, "planner.jsonl"), signal: controller.signal, ...progress("planner", "plan") });
+			const result = await runPlannerWithGetDocs(buildReviewPlanTask(request, builderPlanPath, state.answers, interactive));
 			const clarification = parseClarificationRequest(result.output, "plan");
 			if (clarification && interactive) { state.questionRounds++; state.answers.push(...await askClarifications(ctx, clarification.questions, state.questionRounds)); continue; }
 			plan = requireHandoff(result, "plan", 1); plan.builderPlanPath = builderPlanPath;
 			try { validateReviewPlanHandoff(plan, builderPlanPath); assertAcceptanceCriteria(cwd, builderPlanPath); } catch (error) {
-				const recovery = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, interactive ? "planner-interactive.md" : "planner-simple.md"), model: agentModels.planner, task: buildReviewPlanRecoveryTask(builderPlanPath, String(error)), tools: ["read", "grep", "find", "ls", "bash", "write"], sessionPath: path.join(runDir, "planner.jsonl"), signal: controller.signal, ...progress("planner", "plan-recovery") });
+				const recovery = await runPlannerWithGetDocs(buildReviewPlanRecoveryTask(builderPlanPath, String(error)));
 				plan = requireHandoff(recovery, "plan", 1); plan.builderPlanPath = builderPlanPath; validateReviewPlanHandoff(plan, builderPlanPath); assertAcceptanceCriteria(cwd, builderPlanPath);
 			}
 			state.handoffs.push(plan); saveState(cwd, state, pi);
@@ -84,7 +91,7 @@ export async function runReviewWorkflow(
 		for (let iteration = 1; iteration <= state.maxIterations; iteration++) {
 			state.iteration = iteration; state.phase = iteration === 1 ? "build" : "build fixes"; saveState(cwd, state, pi);
 			const task = iteration === 1 ? buildReviewBuildTask(request, builderPlanPath, plan, iteration) : `Fix only these Reviewer issues using superpowers:test-driven-development, including tests and verification. Do not commit.\n${JSON.stringify(priorIssues)}`;
-			const buildResult = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: agentModels.builder, task, tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"), signal: controller.signal, ...progress("builder", `build-${iteration}`) });
+			const buildResult = await runBuilderWithGetDocs(task, `build-${iteration}`);
 			const build = requireHandoff(buildResult, "build", iteration); state.handoffs.push(build); saveState(cwd, state, pi);
 			state.phase = "review";
 			const reviewResult = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, "reviewer.md"), model: agentModels.reviewer, task: buildReviewTask(request, builderPlanPath, build, iteration, Object.fromEntries(config.required.map((name) => [name, config.commands[name]])), priorIssues), tools: ["read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "review.jsonl"), signal: controller.signal, planOnly: true, reviewerCommitException: true, ...progress("reviewer", `review-${iteration}`) });
