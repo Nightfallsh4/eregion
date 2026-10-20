@@ -69,7 +69,7 @@ export interface SubagentOptions {
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
-export type SubagentRole = "designer" | "planner" | "builder" | "tester" | "reviewer" | "documentation";
+export type SubagentRole = "designer" | "planner" | "builder" | "tester" | "reviewer" | "documentation" | "getDocs";
 
 /**
  * Per-subagent model configuration resolved from a workflow definition's
@@ -85,6 +85,7 @@ export interface SubagentModels {
 	tester?: string;
 	reviewer?: string;
 	documentation?: string;
+	getDocs?: string;
 }
 
 /** Pi thinking levels accepted by `--thinking`. */
@@ -103,9 +104,10 @@ export interface SubagentEfforts {
 	tester?: SubagentEffort;
 	reviewer?: SubagentEffort;
 	documentation?: SubagentEffort;
+	getDocs?: SubagentEffort;
 }
 
-export const SUBAGENT_ROLES: readonly SubagentRole[] = ["designer", "planner", "builder", "tester", "reviewer", "documentation"];
+export const SUBAGENT_ROLES: readonly SubagentRole[] = ["designer", "planner", "builder", "tester", "reviewer", "documentation", "getDocs"];
 export const DEFAULT_SUBAGENT_EFFORT: SubagentEffort = "high";
 
 const SUBAGENT_EFFORTS = new Set<SubagentEffort>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);

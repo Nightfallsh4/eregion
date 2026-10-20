@@ -51,6 +51,7 @@ test("workflow effort configuration supports role and phase overrides", (t) => {
 		tester: "low",
 		reviewer: "low",
 		documentation: "low",
+		getDocs: "low",
 	});
 });
 
