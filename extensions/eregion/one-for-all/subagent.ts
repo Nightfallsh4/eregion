@@ -134,7 +134,11 @@ export function parseSubagentEffort(value: unknown): SubagentEffort | undefined 
 }
 
 function envVarFor(role: SubagentRole, setting: "MODEL" | "EFFORT" = "MODEL"): string {
-	return `PBT_FLOW_${setting}_${role.replace(/[^a-z0-9]/gi, "_").toUpperCase()}`;
+	const normalizedRole = role
+		.replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+		.replace(/[^a-z0-9]/gi, "_")
+		.toUpperCase();
+	return `PBT_FLOW_${setting}_${normalizedRole}`;
 }
 
 /** Print a registered, authenticated model as `provider/id`. */
