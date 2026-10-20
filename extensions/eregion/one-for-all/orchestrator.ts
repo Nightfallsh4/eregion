@@ -57,6 +57,7 @@ import { projectAgentPath } from "../package-paths.js";
 import { refreshOpenRouterModels } from "../openrouter-dynamic-models/index.js";
 import { readQualityConfig, renderQualityFailure, runQualityCommand, type QualityConfig } from "./quality.js";
 import { runDocumentationPhase } from "./documentation.js";
+import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
 export async function runWorkflow(
 	pi: ExtensionAPI,
@@ -161,6 +162,7 @@ export async function runWorkflow(
 		planner: { status: "waiting", phase: "plan", activity: "waiting to start", updatedAt: statusNow },
 		builder: { status: "waiting", phase: "build", activity: "waiting to start", updatedAt: statusNow },
 		tester: { status: "waiting", phase: "test", activity: "waiting to start", updatedAt: statusNow },
+		getDocs: { status: "waiting", phase: "get-docs", activity: "waiting for a requester pause", updatedAt: statusNow },
 		...(state.documentationRequested ? { documentation: { status: "waiting" as const, phase: "documentation", activity: "waiting for successful workflow completion", updatedAt: statusNow } } : {}),
 		...(resumed ? {} : state.agentStatuses || {}),
 	};
@@ -427,6 +429,68 @@ export async function runWorkflow(
 		// never starts planner clarification rounds even when this mode is on.
 		const designInteractive = useDesignReview && interactive;
 		const planInteractive = interactive && !useDesignReview;
+		const workflowPrefix = useDesignReview ? "dpbt" : "pbt";
+		const runGetDocs = (task: string, options: GetDocsRunOptions) => runSubagent({
+			cwd,
+			agentPath: projectAgentPath(cwd, "get-docs.md"),
+			model: modelFor("getDocs"),
+			effort: effortFor("getDocs"),
+			task,
+			tools: ["edit", "write", "read", "grep", "find", "ls"],
+			sessionPath: options.sessionPath,
+			signal: controller.signal,
+			tui: options.tui ? { ...options.tui, runId } : undefined,
+			onOutput: (output) => updateUI(ctx, state, output),
+			...progress("getDocs", "get-docs"),
+		});
+		const runPlannerWithGetDocs = async (task: string) => runRequesterWithGetDocs({
+			requesterPhase: "plan",
+			requesterRole: "planner",
+			initialTask: task,
+			state,
+			runRequester: (requesterTask) => runSubagent({
+				cwd,
+				agentPath: projectAgentPath(cwd, planInteractive ? "planner-interactive.md" : "planner-simple.md"),
+				model: modelFor("planner"),
+				effort: effortFor("planner"),
+				task: `${requesterTask}${requesterTask === task && state.design?.approvedAt ? `\n\nApproved design reference (must be honored): ${state.design.decisionPath}\nIsolated review preview: ${state.design.previewDir}` : ""}`,
+				tools: ["read", "grep", "find", "ls", "bash", "write"],
+				sessionPath: path.join(runDir, "planner.jsonl"),
+				signal: controller.signal,
+				tui: tui("planner", "pbt plan"),
+				onOutput: (output) => updateUI(ctx, state, output),
+				...progress("planner", "plan"),
+			}),
+			runGetDocs,
+			runDir,
+			workflowPrefix,
+			persist: () => saveState(cwd, state, pi),
+			update: (output) => updateUI(ctx, state, output),
+		});
+		const runBuilderWithGetDocs = async (task: string, activity: string) => runRequesterWithGetDocs({
+			requesterPhase: "build",
+			requesterRole: "builder",
+			initialTask: task,
+			state,
+			runRequester: (requesterTask) => runSubagent({
+				cwd,
+				agentPath: projectAgentPath(cwd, "builder.md"),
+				model: modelFor("builder"),
+				effort: effortFor("builder"),
+				task: requesterTask,
+				tools: ["edit", "write", "read", "bash", "grep", "find", "ls"],
+				sessionPath: path.join(runDir, "build.jsonl"),
+				signal: controller.signal,
+				tui: tui("builder", "pbt build"),
+				onOutput: (output) => updateUI(ctx, state, output),
+				...progress("builder", activity),
+			}),
+			runGetDocs,
+			runDir,
+			workflowPrefix,
+			persist: () => saveState(cwd, state, pi),
+			update: (output) => updateUI(ctx, state, output),
+		});
 
 		// DPBT design loop. The static preview is isolated under this run; user
 		// feedback and approval are durable files written by its own review UI.
@@ -506,25 +570,13 @@ export async function runWorkflow(
 		// reuses planner.jsonl for every clarification round. On resume, the
 		// persisted plan handoff is sufficient and the planner is not rerun.
 		if (!planHandoff) {
-		const plannerPath = projectAgentPath(cwd, planInteractive ? "planner-interactive.md" : "planner-simple.md");
 		let plannerTask = buildPlanTask(request, planPaths, planInteractive ? state.answers : [], planInteractive);
 		while (true) {
 			if (controller.signal.aborted) throw new Error("Workflow aborted");
 			state.phase = "plan";
 			state.status = "running";
 			saveState(cwd, state, pi);
-			const plannerResult = await runSubagent({
-				cwd,
-				agentPath: plannerPath,
-				model: modelFor("planner"),
-				task: `${plannerTask}${state.design?.approvedAt ? `\n\nApproved design reference (must be honored): ${state.design.decisionPath}\nIsolated review preview: ${state.design.previewDir}` : ""}`,
-				tools: ["read", "grep", "find", "ls", "bash", "write"],
-				sessionPath: path.join(runDir, "planner.jsonl"),
-				signal: controller.signal,
-				tui: tui("planner", "pbt plan"),
-				onOutput: (output) => updateUI(ctx, state, output),
-				...progress("planner", "plan"),
-			});
+			const plannerResult = await runPlannerWithGetDocs(plannerTask);
 			const clarification = parseClarificationRequest(plannerResult.output, "plan");
 			if (clarification) {
 				if (!planInteractive) throw new Error("Simple planner returned a clarification request");
@@ -594,12 +646,7 @@ export async function runWorkflow(
 				if (!existingBuildHandoff && !existingAuthorHandoff) {
 					const authorTask = buildTestAuthoringTask(request, planPaths.testerPlanPath, planHandoff, state.iteration, false) + (state.design?.approvedAt ? `\n\nApproved design reference: ${state.design.decisionPath}\nTest the approved user-facing behavior; the preview itself is not application code.` : "");
 					const parallelResults = await Promise.allSettled([
-						runSubagent({
-							cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-							task: buildTask, tools: ["edit", "write", "read", "bash", "grep", "find", "ls"],
-							sessionPath: path.join(runDir, "build.jsonl"), signal: controller.signal, tui: tui("builder", "pbt build"),
-							onOutput: (output) => updateUI(ctx, state, output), ...progress("builder", `build-${state.iteration}`),
-						}),
+						runBuilderWithGetDocs(buildTask, `build-${state.iteration}`),
 						authorTests(authorTask, `test-authoring-${state.iteration}`),
 					]);
 					const buildOutcome = parallelResults[0];
@@ -613,12 +660,7 @@ export async function runWorkflow(
 					saveState(cwd, state, pi);
 					updateUI(ctx, state, authored.result.output);
 				} else if (!existingBuildHandoff) {
-					buildResult = await runSubagent({
-						cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-						task: buildTask, tools: ["edit", "write", "read", "bash", "grep", "find", "ls"],
-						sessionPath: path.join(runDir, "build.jsonl"), signal: controller.signal, tui: tui("builder", "pbt build"),
-						onOutput: (output) => updateUI(ctx, state, output), ...progress("builder", `build-${state.iteration}`),
-					});
+					buildResult = await runBuilderWithGetDocs(buildTask, `build-${state.iteration}`);
 				}
 				if (!buildResult) throw new Error(`Builder did not produce a result at iteration ${state.iteration}`);
 				buildHandoff = existingBuildHandoff || requireHandoff(buildResult, "build", state.iteration);
@@ -669,13 +711,10 @@ export async function runWorkflow(
 						// Every actionable issue found by the tester is sent to the Builder
 						// one at a time. Ownership is diagnostic metadata, not a second
 						// prompt route; this keeps the fix barrier deterministic.
-						let fixResult = await runSubagent({
-							cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-							task: buildIssueFixTask(entry.issue, state.iteration),
-							tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"),
-							signal: controller.signal, tui: tui("builder", "pbt build"), onOutput: (output) => updateUI(ctx, state, output),
-							...progress("builder", `build-${state.iteration}-${entry.issue.id}`),
-						});
+						let fixResult = await runBuilderWithGetDocs(
+							buildIssueFixTask(entry.issue, state.iteration),
+							`build-${state.iteration}-${entry.issue.id}`,
+						);
 						let fixHandoff = requireHandoff(fixResult, "build", state.iteration);
 						fixHandoff.buildStage = "issue-fix";
 						fixHandoff.iterationCycle = currentCycle;
@@ -684,13 +723,10 @@ export async function runWorkflow(
 						if (!update || update.issueId !== entry.issue.id) throw new Error(`Builder reported ${update?.issueId || "no issue"} while fixing ${entry.issue.id}`);
 						const lintCheckIssueTurn = async (): Promise<void> => {
 							await runLintGate("build", state.iteration, async (diagnostics) => {
-								fixResult = await runSubagent({
-									cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-									task: buildLintRepairTask(diagnostics, state.iteration, entry.issue),
-									tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"),
-									signal: controller.signal, tui: tui("builder", "pbt build"), onOutput: (output) => updateUI(ctx, state, output),
-									...progress("builder", `build-${state.iteration}-${entry.issue.id}-lint-repair`),
-								});
+								fixResult = await runBuilderWithGetDocs(
+									buildLintRepairTask(diagnostics, state.iteration, entry.issue),
+									`build-${state.iteration}-${entry.issue.id}-lint-repair`,
+								);
 								const lintFixHandoff = requireHandoff(fixResult, "build", state.iteration);
 								lintFixHandoff.buildStage = "issue-fix";
 								lintFixHandoff.iterationCycle = currentCycle;
@@ -710,13 +746,10 @@ export async function runWorkflow(
 						if (update.status === "unresolved") {
 							// Give the same persistent Builder one focused continuation before
 							// failing, and run the lint gate after that turn too.
-							fixResult = await runSubagent({
-								cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-								task: buildIssueFixRetryTask(entry.issue, state.iteration),
-								tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"),
-								signal: controller.signal, tui: tui("builder", "pbt build"), onOutput: (output) => updateUI(ctx, state, output),
-								...progress("builder", `build-${state.iteration}-${entry.issue.id}-retry`),
-							});
+							fixResult = await runBuilderWithGetDocs(
+								buildIssueFixRetryTask(entry.issue, state.iteration),
+								`build-${state.iteration}-${entry.issue.id}-retry`,
+							);
 							fixHandoff = requireHandoff(fixResult, "build", state.iteration);
 							fixHandoff.buildStage = "issue-fix";
 							fixHandoff.iterationCycle = currentCycle;
@@ -740,13 +773,10 @@ export async function runWorkflow(
 					}
 					const remaining = issueLedger.filter((entry) => entry.status !== "fixed" && entry.issue.owner !== "environment");
 					if (remaining.length > 0) throw new Error("Issue ledger still contains unresolved non-environment issues; cannot complete handoff");
-					const completionResult = await runSubagent({
-						cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-						task: buildCompletionTask(issueLedger, state.iteration),
-						tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"),
-						signal: controller.signal, tui: tui("builder", "pbt build"), onOutput: (output) => updateUI(ctx, state, output),
-						...progress("builder", `build-${state.iteration}-completed`),
-					});
+					const completionResult = await runBuilderWithGetDocs(
+						buildCompletionTask(issueLedger, state.iteration),
+						`build-${state.iteration}-completed`,
+					);
 					buildHandoff = requireHandoff(completionResult, "build", state.iteration);
 					if (buildHandoff.buildStage !== "completed") throw new Error("Builder completed handoff must declare buildStage=completed");
 					const completedIssueIds = new Set((buildHandoff.issueUpdates || []).filter((update) => update.status === "fixed").map((update) => update.issueId));
@@ -758,13 +788,10 @@ export async function runWorkflow(
 				}
 			}
 			await runLintGate("build", state.iteration, async (diagnostics) => {
-				const lintFixResult = await runSubagent({
-					cwd, agentPath: projectAgentPath(cwd, "builder.md"), model: modelFor("builder"),
-					task: buildLintRepairTask(diagnostics, state.iteration),
-					tools: ["edit", "write", "read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "build.jsonl"),
-					signal: controller.signal, tui: tui("builder", "pbt build"), onOutput: (output) => updateUI(ctx, state, output),
-					...progress("builder", `build-${state.iteration}-lint-repair`),
-				});
+				const lintFixResult = await runBuilderWithGetDocs(
+					buildLintRepairTask(diagnostics, state.iteration),
+					`build-${state.iteration}-lint-repair`,
+				);
 				const lintFixHandoff = requireHandoff(lintFixResult, "build", state.iteration);
 				lintFixHandoff.iterationCycle = currentCycle;
 				state.handoffs.push(lintFixHandoff);

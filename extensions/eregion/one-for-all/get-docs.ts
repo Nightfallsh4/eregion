@@ -102,6 +102,7 @@ export async function runRequesterWithGetDocs(options: RequesterWithGetDocsOptio
 			record.completedAt = Date.now();
 			record.handoffRequestId = docsHandoff.requestId;
 			options.state.agentStatuses = { ...options.state.agentStatuses, getDocs: { status: "completed", phase: "get-docs", activity: docsHandoff.summary, updatedAt: Date.now() } };
+			options.state.phase = options.requesterPhase;
 			options.state.currentAgent = options.requesterRole;
 			options.state.currentActivity = "resuming after Get-Docs";
 			options.persist();
