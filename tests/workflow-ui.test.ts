@@ -200,6 +200,31 @@ test("running widgets cannot expand from multiline errors, long ledgers, or wide
 	}
 });
 
+test("Get-Docs activity is distinct from final documentation maintenance", () => {
+	const { ctx, getWidget } = makeContext();
+	const state = failedState();
+	state.status = "running";
+	state.documentationRequested = true;
+	state.getDocsRequests = [{
+		request: { type: "get_docs_request", phase: "plan", requesterPhase: "plan", requestId: "plan-zod-1", library: "zod", topic: "safeParse", problem: "Need error shape", why: "Plan accuracy" },
+		status: "completed",
+		requestedAt: 1,
+		completedAt: 2,
+		handoffRequestId: "plan-zod-1",
+	}];
+	state.handoffs = [{
+		phase: "get-docs", iteration: 1, summary: "Documented safeParse", artifacts: [{ path: "docs/zod/safeparse.md", description: "Context7 guidance", action: "created" }], decisions: [], status: "pass", requestId: "plan-zod-1", requesterPhase: "plan", library: "zod", topic: "safeParse", completedAt: 2,
+	}];
+	updateUI(ctx, state);
+	const widget = getWidget().render(160).join("\n");
+	assert.match(widget, /Get-Docs 1 request.*Documented safeParse/);
+	assert.match(widget, /docs maintenance waiting for successful workflow/);
+	const report = buildFinalReport(state);
+	assert.match(report, /Get-Docs requests: 1 \(1 completed\)/);
+	assert.match(report, /Documentation phase: requested but not completed/);
+	assert.match(report, /docs\/zod\/safeparse\.md/);
+});
+
 test("PBT status and final reports show role-specific plans and captured quality evidence", () => {
 	const state = failedState();
 	state.builderPlanPath = "acache/plans/builder-plan-display.md";

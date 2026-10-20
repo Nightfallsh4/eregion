@@ -103,8 +103,28 @@ export interface ClarificationRequest {
 	questions: ClarificationQuestion[];
 }
 
+export interface GetDocsRequest {
+	type: "get_docs_request";
+	phase: "plan" | "build";
+	requesterPhase: "plan" | "build";
+	requestId: string;
+	library: string;
+	topic: string;
+	problem: string;
+	why: string;
+	knownVersion?: string;
+}
+
+export interface GetDocsRequestRecord {
+	request: GetDocsRequest;
+	status: "pending" | "completed" | "failed";
+	requestedAt: number;
+	completedAt?: number;
+	handoffRequestId?: string;
+}
+
 export interface PhaseHandoff {
-	phase: "design" | "plan" | "build" | "test" | "review" | "documentation";
+	phase: "design" | "plan" | "build" | "test" | "review" | "documentation" | "get-docs";
 	iteration: number;
 	summary: string;
 	artifacts: ArtifactEntry[];
@@ -123,6 +143,12 @@ export interface PhaseHandoff {
 	testerPlanClearance?: TesterPlanCondition[];
 	status?: "pass" | "fail";
 	issues?: TestIssue[];
+	/** Get-Docs request correlation and source metadata. */
+	requestId?: string;
+	requesterPhase?: "plan" | "build";
+	library?: string;
+	topic?: string;
+	sources?: string[];
 	/** Review-only evidence that each Builder-plan criterion was assessed. */
 	reviewedAcceptanceCriteria?: string[];
 	/** Review-only concise result of the Reviewer-owned Git diff inspection. */
@@ -237,6 +263,8 @@ export interface WorkflowState {
 	agentEfforts?: Record<string, string>;
 	/** Whether this run must finish with the optional documentation maintenance phase. */
 	documentationRequested?: boolean;
+	/** Ordered dependency-documentation requests made during this workflow run. */
+	getDocsRequests?: GetDocsRequestRecord[];
 	/** Project quality profile captured before the workflow starts. */
 	qualityProfile?: QualityProfile;
 	/** Every required quality command run, including failed repair attempts. */

@@ -12,6 +12,10 @@ cannot ask the user directly.
 
 You may write only the exact plan files supplied in the task. Ordinary PBT/DPBT tasks provide `builderPlanPath` and `testerPlanPath`; PBR/DPBR tasks provide only `builderPlanPath`. Do not create, edit, delete, or format production code, tests, manifests, or any other file. Never use a generic `PLAN.md` path.
 
+## Required Get-Docs pause
+
+Before making a plan decision about an external library, framework, or API whose current authoritative behaviour is uncertain, stop and output **only** a fenced `get_docs_request` JSON object. Do not rely on model memory, web-search results, or an undocumented guess. The request must include `type: "get_docs_request"`, `phase: "plan"`, a unique `requestId`, and non-empty `library`, `topic`, `problem`, and `why` fields. The orchestrator will call Context7-backed Get-Docs and resume this same session with its documentation paths; read those paths before continuing the plan.
+
 ## Frontend and UI/UX planning
 
 When the request touches a frontend, UI, or user-facing interaction, actively use the frontend and UI/UX skills available in this environment. Load `frontend-design` first, then load only the relevant supporting skills (for example `adapt`, `audit`, `animate`, `clarify`, `colorize`, `critique`, `harden`, `normalize`, `optimize`, `polish`, or `delight`) before settling on a design or implementation approach. Invoke them with `/skill:<name>` when available, or read the corresponding `SKILL.md` directly. Use their guidance to inspect and plan for visual hierarchy, interaction states, responsive behavior, accessibility, content, motion, and edge cases; record concrete UI/UX acceptance criteria and identify which guidance the builder should apply. Do not impose frontend guidance on backend-only work.

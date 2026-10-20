@@ -130,6 +130,7 @@ const PHASE_ROLE_KEYS: Record<string, SubagentRole> = {
 	test: "tester",
 	review: "reviewer",
 	documentation: "documentation",
+	getDocs: "getDocs",
 };
 
 /**
@@ -143,7 +144,7 @@ function parseSubagentModels(value: unknown): SubagentModels | undefined {
 	if (!isRecord(value)) return undefined;
 	const result: SubagentModels = {};
 	const modelConfig = isRecord(value.models) ? value.models : value;
-	for (const key of ["default", "planner", "designer", "builder", "tester", "reviewer", "documentation"] as const) {
+	for (const key of ["default", "planner", "designer", "builder", "tester", "reviewer", "documentation", "getDocs"] as const) {
 		const raw = asString(modelConfig[key]);
 		if (raw?.trim()) result[key] = raw.trim();
 	}
@@ -165,7 +166,7 @@ function parseSubagentEfforts(value: unknown): SubagentEfforts | undefined {
 	if (!isRecord(value)) return undefined;
 	const result: SubagentEfforts = {};
 	const effortConfig = isRecord(value.efforts) ? value.efforts : value;
-	for (const key of ["default", "planner", "designer", "builder", "tester", "reviewer", "documentation"] as const) {
+	for (const key of ["default", "planner", "designer", "builder", "tester", "reviewer", "documentation", "getDocs"] as const) {
 		const effort = parseSubagentEffort(effortConfig[key]);
 		if (effort) result[key] = effort;
 	}

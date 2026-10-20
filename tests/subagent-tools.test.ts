@@ -25,8 +25,9 @@ test("does not duplicate web-search tools already requested by a workflow", () =
 	]);
 });
 
-test("includes the Reviewer in the supported subagent roles", () => {
+test("includes Reviewer and Get-Docs in the supported subagent roles", () => {
 	assert.ok(SUBAGENT_ROLES.includes("reviewer"));
+	assert.ok(SUBAGENT_ROLES.includes("getDocs"));
 });
 
 test("starts a plan-only Reviewer with the explicit final-commit exception", () => {

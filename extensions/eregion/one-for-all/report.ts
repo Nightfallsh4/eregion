@@ -30,6 +30,7 @@ export function buildFinalReport(state: WorkflowState): string {
 				: state.builderPlanPath && state.testerPlanPath
 				? [`- Builder plan: ${state.builderPlanPath}`, `- Tester plan: ${state.testerPlanPath}`]
 				: [`- Plan: ${state.planPath}`]),
+		...(state.getDocsRequests?.length ? [`- Get-Docs requests: ${state.getDocsRequests.length} (${state.getDocsRequests.filter((request) => request.status === "completed").length} completed)`] : []),
 		...(state.documentationRequested ? [`- Documentation phase: ${state.handoffs.some((handoff) => handoff.phase === "documentation") ? "completed" : "requested but not completed"}`] : []),
 		...(state.design ? [`- Design review: ${state.design.status}, revision ${state.design.revision}${state.design.previewUrl ? ` (${state.design.previewUrl})` : ""}`, `- Design decisions: ${state.design.decisionPath}`] : []),
 		...(justBuild ? [`- Build turns: 1; quality-repair limit: ${state.maxLintRepairs || 0} (budget cycle ${state.iterationCycle || 0})`] : [`- Iterations: ${state.iteration}/${state.maxIterations} (budget cycle ${state.iterationCycle || 0})`]),

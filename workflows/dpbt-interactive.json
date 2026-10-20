@@ -10,10 +10,12 @@
     "designer": "openai/gpt-6.1-sol",
     "planner": "openai/gpt-6.1-sol",
     "builder": "openai/gpt-5.6-terra",
-    "tester": "openai/gpt-5.6-terra"
+    "tester": "openai/gpt-5.6-terra",
+    "getDocs": "openai/gpt-5.6-terra"
   },
   "efforts": {
-    "default": "high"
+    "default": "high",
+    "getDocs": "high"
   },
   "design": {
     "agent": "designer",

@@ -14,12 +14,14 @@ import guardrails from "./global/guardrails.js";
 import piAscii from "./global/pi-ascii.js";
 import planOnly from "./global/plan-only.js";
 import sessionDefaultModel from "./global/session-default-model.js";
+import { registerContext7Mcp } from "./global/context7-mcp.js";
 import { missingGlobalExtensionNames, missingPackageExtensionNames, missingSkillPaths } from "./resources.js";
 
 export default function eregion(pi: ExtensionAPI): void {
 	// A package feature rather than a fallback: every eregion session receives
 	// the same conversational manner, while retaining Pi's normal prompt.
 	butlerPersona(pi);
+	registerContext7Mcp(pi);
 
 	// Global installs may still leave an older project-local copy behind. In that
 	// case the package entrypoint must not register its equivalent again.

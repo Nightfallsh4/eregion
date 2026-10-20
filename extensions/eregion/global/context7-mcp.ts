@@ -1,0 +1,16 @@
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
+/**
+ * Package-owned Context7 registration. Credentials remain in the caller's
+ * environment; Pi resolves the interpolation when it connects the server.
+ */
+export const CONTEXT7_MCP_CONFIG = {
+	url: "https://mcp.context7.com/mcp",
+	headers: { Authorization: "Bearer ${CONTEXT7_API_KEY}" },
+	exposure: "direct" as const,
+	description: "Resolve libraries and retrieve current documentation for the Get-Docs workflow agent.",
+};
+
+export function registerContext7Mcp(pi: ExtensionAPI): void {
+	pi.registerMcpServer("context7", CONTEXT7_MCP_CONFIG);
+}

@@ -6,9 +6,32 @@
  */
 
 import { renderAuthoringContext, renderBuilderBarrier, renderIssue, renderPlanContext } from "./handoffs.js";
-import type { IssueLedgerEntry, PhaseHandoff, PlanPaths, TestIssue, WorkflowAnswer } from "./types.js";
+import type { GetDocsRequest, IssueLedgerEntry, PhaseHandoff, PlanPaths, TestIssue, WorkflowAnswer } from "./types.js";
 
 const handoffRule = "End with one fenced JSON handoff matching the required phase schema.";
+
+export function buildGetDocsTask(request: GetDocsRequest): string {
+	return [
+		"Retrieve current external dependency documentation through Context7 only.",
+		`Request ID: ${request.requestId}`,
+		`Requester phase: ${request.requesterPhase}`,
+		`Library: ${request.library}${request.knownVersion ? ` (${request.knownVersion})` : ""}`,
+		`Topic: ${request.topic}`,
+		`Problem: ${request.problem}`,
+		`Why this documentation is required: ${request.why}`,
+		"Write only the focused documentation under the normalised docs/<library>/ directory and return the Get-Docs handoff. If Context7 cannot answer, return status=fail; do not guess or use another source.",
+	].join("\n\n");
+}
+
+export function buildGetDocsResumeTask(request: GetDocsRequest, handoff: PhaseHandoff): string {
+	const paths = handoff.artifacts.map((artifact) => artifact.path).join(", ");
+	return [
+		`Get-Docs completed request ${request.requestId} for ${request.library}: ${request.topic}.`,
+		`Summary: ${handoff.summary}`,
+		`Read these created or updated documentation files before resuming: ${paths}.`,
+		"Resume the interrupted work now. If authoritative external behaviour remains uncertain, emit another get_docs_request and stop; otherwise return the expected phase response.",
+	].join("\n\n");
+}
 
 export function buildDesignTask(request: string, previewDir: string, answers: WorkflowAnswer[], interactive: boolean, revision: number, feedback?: string): string {
 	const latestRound = answers.length ? Math.max(...answers.map((answer) => answer.round)) : 0;

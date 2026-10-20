@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { getSubagentEffort, resolveSubagentEfforts } from "../extensions/eregion/one-for-all/subagent.js";
+import { getSubagentEffort, getSubagentModel, resolveSubagentEfforts } from "../extensions/eregion/one-for-all/subagent.js";
 import { loadWorkflowDefinitions } from "../extensions/eregion/one-for-all/workflows.js";
 
 test("bundled workflows configure high effort for every subagent by default", (t) => {
@@ -12,6 +12,42 @@ test("bundled workflows configure high effort for every subagent by default", (t
 	const definitions = loadWorkflowDefinitions(cwd);
 	for (const definition of definitions) {
 		assert.equal(definition.efforts?.default, "high", `${definition.id} should default to high effort`);
+	}
+});
+
+test("bundled workflows pin a Get-Docs model and effort", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-get-docs-workflow-effort-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	for (const definition of loadWorkflowDefinitions(cwd)) {
+		assert.ok(definition.models?.getDocs, `${definition.id} configures a Get-Docs model`);
+		assert.equal(definition.efforts?.getDocs, "high", `${definition.id} configures high Get-Docs effort`);
+		assert.equal(resolveSubagentEfforts(definition.efforts).getDocs, "high", `${definition.id} resolves Get-Docs effort`);
+	}
+});
+
+test("Get-Docs model and effort environment overrides take precedence", () => {
+	const modelKey = "PBT_FLOW_MODEL_GET_DOCS";
+	const effortKey = "PBT_FLOW_EFFORT_GET_DOCS";
+	const previousModel = process.env[modelKey];
+	const previousEffort = process.env[effortKey];
+	const ctx = {
+		modelRegistry: {
+			find: (provider: string, id: string) => ({ provider, id }),
+			hasConfiguredAuth: () => true,
+			getAvailable: () => [{ provider: "test", id: "fallback" }],
+		},
+		cwd: os.tmpdir(),
+	} as any;
+	try {
+		process.env[modelKey] = "context7/docs-model";
+		process.env[effortKey] = "max";
+		assert.equal(getSubagentModel(ctx, { getDocs: "workflow/docs-model" }, "getDocs"), "context7/docs-model");
+		assert.equal(getSubagentEffort({ getDocs: "low" }, "getDocs"), "max");
+	} finally {
+		if (previousModel === undefined) delete process.env[modelKey];
+		else process.env[modelKey] = previousModel;
+		if (previousEffort === undefined) delete process.env[effortKey];
+		else process.env[effortKey] = previousEffort;
 	}
 });
 
@@ -51,6 +87,7 @@ test("workflow effort configuration supports role and phase overrides", (t) => {
 		tester: "low",
 		reviewer: "low",
 		documentation: "low",
+		getDocs: "low",
 	});
 });
 

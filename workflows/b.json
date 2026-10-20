@@ -7,10 +7,12 @@
   "interactive": false,
   "models": {
     "default": "openai/gpt-5.6-terra",
-    "builder": "openai/gpt-5.6-terra"
+    "builder": "openai/gpt-5.6-terra",
+    "getDocs": "openai/gpt-5.6-terra"
   },
   "efforts": {
-    "default": "high"
+    "default": "high",
+    "getDocs": "high"
   },
   "build": {
     "agent": "builder",

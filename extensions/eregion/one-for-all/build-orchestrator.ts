@@ -25,6 +25,7 @@ import { projectAgentPath } from "../package-paths.js";
 import { refreshOpenRouterModels } from "../openrouter-dynamic-models/index.js";
 import { readQualityConfig, renderQualityFailure, runQualityCommand, type QualityConfig } from "./quality.js";
 import { runDocumentationPhase } from "./documentation.js";
+import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
 export function isJustBuildState(state: WorkflowState): boolean {
 	return state.workflowName === "b" || state.workflowId === "b";
@@ -102,6 +103,7 @@ export async function runBuildWorkflow(
 	const now = Date.now();
 	state.agentStatuses = {
 		builder: { status: "waiting", phase: "build", activity: "waiting to start", updatedAt: now },
+		getDocs: { status: "waiting", phase: "get-docs", activity: "waiting for a requester pause", updatedAt: now },
 		...(state.documentationRequested ? { documentation: { status: "waiting" as const, phase: "documentation", activity: "waiting for successful workflow completion", updatedAt: now } } : {}),
 	};
 
@@ -135,14 +137,18 @@ export async function runBuildWorkflow(
 	const resolvedEfforts = resolveSubagentEfforts(efforts);
 	const builderModel = resolvedModels.builder;
 	const builderEffort = resolvedEfforts.builder;
+	const getDocsModel = resolvedModels.getDocs;
+	const getDocsEffort = resolvedEfforts.getDocs;
 	const herdrTui = isHerdrTuiEnabled();
 	const tui = herdrTui ? { runId, agentKey: "builder", tabLabel: "b build", workflowPrefix: "b" } : undefined;
 	state.agentModels = {
 		...(builderModel ? { builder: builderModel } : {}),
+		...(getDocsModel ? { getDocs: getDocsModel } : {}),
 		...(state.documentationRequested && resolvedModels.documentation ? { documentation: resolvedModels.documentation } : {}),
 	};
 	state.agentEfforts = {
 		builder: builderEffort,
+		getDocs: getDocsEffort,
 		...(state.documentationRequested ? { documentation: resolvedEfforts.documentation } : {}),
 	};
 	state.latestOutput = builderModel
@@ -151,10 +157,10 @@ export async function runBuildWorkflow(
 	saveState(cwd, state, pi);
 
 	const cycle = state.iterationCycle || 0;
-	const progress = (phase: string) => ({
-		agentName: "builder",
+	const progress = (phase: string, agentName = "builder", effort = builderEffort) => ({
+		agentName,
 		phase,
-		effort: builderEffort,
+		effort,
 		permissionContext: ctx,
 		permissionWorkflow: "B",
 		activityLogPath: state.activityLogPath!,
@@ -164,10 +170,11 @@ export async function runBuildWorkflow(
 			updateUI(ctx, state);
 		},
 	});
-	const runBuilder = async (task: string, phase: string) => runSubagent({
+	const runBuilderTurn = async (task: string, phase: string) => runSubagent({
 		cwd,
 		agentPath: projectAgentPath(cwd, "builder.md"),
 		model: builderModel,
+		effort: builderEffort,
 		task,
 		tools: ["edit", "write", "read", "bash", "grep", "find", "ls"],
 		sessionPath: path.join(runDir, "build.jsonl"),
@@ -176,6 +183,8 @@ export async function runBuildWorkflow(
 		onOutput: (output) => updateUI(ctx, state, output),
 		...progress(phase),
 	});
+	const runGetDocs = (task: string, options: GetDocsRunOptions) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, "get-docs.md"), model: getDocsModel, effort: getDocsEffort, task, tools: ["edit", "write", "read", "grep", "find", "ls"], sessionPath: options.sessionPath, signal: controller.signal, tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined, onOutput: (output) => updateUI(ctx, state, output), ...progress("get-docs", "getDocs", getDocsEffort) });
+	const runBuilderWithGetDocs = (task: string, phase: string) => runRequesterWithGetDocs({ requesterPhase: "build", requesterRole: "builder", initialTask: task, state, runRequester: (requesterTask) => runBuilderTurn(requesterTask, phase), runGetDocs, runDir, workflowPrefix: "b", persist: () => saveState(cwd, state, pi), update: (output) => updateUI(ctx, state, output) });
 
 		let buildHandoff = state.handoffs
 			.filter((handoff) => handoff.phase === "build" && handoff.iteration === 1)
@@ -186,7 +195,7 @@ export async function runBuildWorkflow(
 			state.phase = "build";
 			state.status = "running";
 			saveState(cwd, state, pi);
-			const result = await runBuilder(buildJustBuildTask(request), "build-1");
+			const result = await runBuilderWithGetDocs(buildJustBuildTask(request), "build-1");
 			buildHandoff = requireHandoff(result, "build", 1);
 			buildHandoff.iterationCycle = cycle;
 			state.handoffs.push(buildHandoff);
@@ -241,7 +250,7 @@ export async function runBuildWorkflow(
 			state.latestOutput = "Sending quality-gate failures to the persistent Builder session";
 			saveState(cwd, state, pi);
 			updateUI(ctx, state, diagnostics);
-			const repairResult = await runBuilder(buildJustBuildLintRepairTask(diagnostics, attempt), `build-quality-repair-${attempt}`);
+			const repairResult = await runBuilderWithGetDocs(buildJustBuildLintRepairTask(diagnostics, attempt), `build-quality-repair-${attempt}`);
 			const repairHandoff = requireHandoff(repairResult, "build", 1);
 			repairHandoff.iterationCycle = cycle;
 			state.handoffs.push(repairHandoff);

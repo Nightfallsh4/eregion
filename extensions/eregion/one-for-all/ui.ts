@@ -48,6 +48,7 @@ export function updateUI(ctx: ExtensionContext | ExtensionCommandContext, state:
 	const author = currentHandoffs.find((handoff) => handoff.phase === "test" && handoff.testStage === "authoring");
 	const test = currentHandoffs.filter(isVerificationHandoff).at(-1);
 	const documentation = currentHandoffs.filter((handoff) => handoff.phase === "documentation").at(-1);
+	const getDocs = currentHandoffs.filter((handoff) => handoff.phase === "get-docs").at(-1);
 	const latestQualityRun = state.qualityRuns?.filter((run) => (run.iterationCycle || 0) === cycle).at(-1);
 	const lines = [
 		`┌─ Workflow: ${state.runId} ───────────────────────────────`,
@@ -58,6 +59,7 @@ export function updateUI(ctx: ExtensionContext | ExtensionCommandContext, state:
 			`│ ${author ? "✓" : "⏳"} test authoring ${author ? "ready" : "waiting"}`,
 			`│ ${test ? (test.status === "pass" ? "✓" : "! ") : "⏳"} test verification ${test ? `${test.status} (iteration ${test.iteration})` : "waiting"}`,
 		]),
+		...(state.getDocsRequests?.length ? [`│ ${getDocs ? "✓" : "⏳"} Get-Docs ${state.getDocsRequests.length} request${state.getDocsRequests.length === 1 ? "" : "s"} · ${getDocs ? getDocs.summary : "retrieving"}`] : []),
 		...(state.documentationRequested ? [`│ ${documentation ? "✓" : "⏳"} docs maintenance ${documentation ? "updated" : "waiting for successful workflow"}`] : []),
 		`│ ${justBuild ? `Single build · Quality repairs ${state.maxLintRepairs || 0} · Budget cycle ${state.iterationCycle || 0}` : `Iteration ${state.iteration}/${state.maxIterations} · Budget cycle ${state.iterationCycle || 0}`} · Status: ${state.status}`,
 		`│ Stop reason: ${state.stopReason || "none"}`,
