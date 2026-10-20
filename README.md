@@ -124,6 +124,19 @@ all required commands are rerun. Use `/b-status`, `/b-inspect`, `/b-resume`,
 <request>` and `pbt_start` with `workflow: "b"` are equivalent entry points.
 See `extensions/eregion/one-for-all/docs.md` for details.
 
+### Get-Docs dependency research
+
+Get-Docs is a persistent, on-demand workflow subagent for the Planner and Builder. When either agent needs authoritative behaviour for an external library, framework, or API, it pauses and sends Get-Docs the dependency, topic, problem, and reason. Get-Docs retrieves current material through Context7, writes focused references under `docs/<library>/`, then returns the created or updated paths to the same paused agent session. It is distinct from the final Docs-agent maintenance phase below.
+
+EreGion registers Context7 for every package session. Export the key before starting Pi, then use `/mcp` in an extension-loaded Pi session to confirm the connection:
+
+```bash
+export CONTEXT7_API_KEY="..."
+pi
+```
+
+If an older `~/.pi/agent/mcp.json` contains a `context7` entry, remove only that entry: file configuration takes precedence over the package registration. Do not put the key in this repository. A disconnected, unresolved, or insufficient Context7 result fails the requesting Planner/Builder phase rather than allowing it to guess. `pi mcp list` only reads file configuration and does not load package extensions, so it cannot verify this package-owned registration.
+
 ### Documentation maintenance
 
 Add `--docs` to a workflow to run a final, isolated Docs-agent phase **only after its required Tester and orchestrator-owned quality gates pass**:
