@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionCommandContext } from "@m
 import { isVerificationHandoff } from "./handoffs.js";
 import type { ArtifactEntry, WorkflowState } from "./types.js";
 import { compactErrorMessage, sanitizeTerminalText, truncate } from "./util.js";
+import { describeExecution } from "./state.js";
 import { updateUI } from "./ui.js";
 
 export function buildFinalReport(state: WorkflowState): string {
@@ -34,6 +35,7 @@ export function buildFinalReport(state: WorkflowState): string {
 		...(state.documentationRequested ? [`- Documentation phase: ${state.handoffs.some((handoff) => handoff.phase === "documentation") ? "completed" : "requested but not completed"}`] : []),
 		...(state.design ? [`- Design review: ${state.design.status}, revision ${state.design.revision}${state.design.previewUrl ? ` (${state.design.previewUrl})` : ""}`, `- Design decisions: ${state.design.decisionPath}`] : []),
 		...(justBuild ? [`- Build turns: 1; quality-repair limit: ${state.maxLintRepairs || 0} (budget cycle ${state.iterationCycle || 0})`] : [`- Iterations: ${state.iteration}/${state.maxIterations} (budget cycle ${state.iterationCycle || 0})`]),
+		...(describeExecution(state).executors !== "pi (default)" ? [`- Executors: ${describeExecution(state).executors}`, ...describeExecution(state).sessions.map((line) => `- Session ${line}`)] : []),
 		`- Stop reason: ${state.stopReason || "none"}`,
 		`- Required quality commands: ${state.qualityProfile?.required.length ? state.qualityProfile.required.map((name) => `${name}=${state.qualityProfile!.commands[name]}`).join(", ") : "not configured"}`,
 		`- Issue ledger: ${state.issueLedger?.length ? state.issueLedger.map((entry) => `${entry.issue.id}=${entry.status} (${entry.attempts} attempt${entry.attempts === 1 ? "" : "s"})`).join(", ") : "none"}`,

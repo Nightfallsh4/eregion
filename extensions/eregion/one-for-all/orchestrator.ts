@@ -48,7 +48,10 @@ import {
 import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
-import { activeRuns, assertPlanOutputsExist, createRunId, saveState } from "./state.js";
+import { activeRuns, applyResolvedExecution, assertPlanOutputsExist, createRunId, recordAgentSession, saveState } from "./state.js";
+import { executionForRole, resolveExecution } from "./execution.js";
+import { probeClaudeCli } from "./claude-subagent.js";
+import { resolveWorkflow } from "./workflows.js";
 import type { AgentResult, IssueLedgerEntry, PhaseHandoff, ProgressEvent, QualityRun, RunControl, TestIssue, WorkflowState } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { askClarifications, updateUI } from "./ui.js";
@@ -214,6 +217,11 @@ export async function runWorkflow(
 		: `Subagents: no authenticated model resolved; efforts: ${effortSummary}`;
 	state.agentModels = subagentModels;
 	state.agentEfforts = subagentEfforts;
+	// Resolve executors once for a new run and persist them before the first phase.
+	// A resume uses its recorded topology; legacy state without it remains Pi-only.
+	if (!resumed) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}), probeClaudeCli);
+	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
+	const recordSession: NonNullable<Parameters<typeof runSubagent>[0]["onSession"]> = (record) => recordAgentSession(cwd, state, pi, record);
 	saveState(cwd, state, pi);
 	let planHandoff: PhaseHandoff | undefined = hasPersistedPlanPaths
 		? state.handoffs.find((handoff) => handoff.phase === "plan")
@@ -301,6 +309,8 @@ export async function runWorkflow(
 		agentName,
 		phase,
 		effort: effortFor(agentName),
+		execution: subagentExecution(agentName),
+		onSession: recordSession,
 		permissionContext: ctx,
 		permissionWorkflow: useDesignReview ? "DPBT" : "PBT",
 		activityLogPath: state.activityLogPath!,

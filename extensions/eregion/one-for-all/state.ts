@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { LEGACY_RUNS_DIR, RUNS_DIR } from "./constants.js";
 import { formatProgressEvent, readProgress } from "./progress.js";
+import type { AgentSessionRecord, ResolvedExecution } from "./execution.js";
 import type { PlanPaths, RunControl, WorkflowState } from "./types.js";
 import { ensureDirectory, isRecord } from "./util.js";
 
@@ -57,6 +58,28 @@ export function saveState(cwd: string, state: WorkflowState, pi: ExtensionAPI, m
 	} catch {
 		// Disk state is authoritative; an extension entry is a convenience for
 		// /resume and should not make a completed run fail.
+	}
+}
+
+/** Record a provider session checkpoint and persist it atomically (disk only; no session-entry spam). */
+export function recordAgentSession(cwd: string, state: WorkflowState, pi: ExtensionAPI, record: AgentSessionRecord): void {
+	state.agentSessions = { ...state.agentSessions, [record.role]: record };
+	if (record.cliVersion) state.claudeCliVersion = record.cliVersion;
+	saveState(cwd, state, pi, false);
+}
+
+/**
+ * Persist a new run's resolved executors before its first phase. Resumed runs keep what they
+ * persisted (legacy state without executor fields stays on Pi). The Claude CLI is probed once,
+ * and only when some role selected it, so an unavailable provider fails startup instead of a phase.
+ */
+export function applyResolvedExecution(state: WorkflowState, resolved: ResolvedExecution, probe: () => string): void {
+	if (state.agentExecutors) return;
+	state.agentExecutors = { ...resolved.executors };
+	const claudeRoles = Object.entries(resolved.claude);
+	if (claudeRoles.length) {
+		state.claudeOptions = Object.fromEntries(claudeRoles.map(([role, options]) => [role, { ...options }]));
+		state.claudeCliVersion = probe();
 	}
 }
 
@@ -140,6 +163,13 @@ export function assertPlanOutputsExist(cwd: string, paths: PlanPaths): void {
 	}
 }
 
+/** Non-secret executor/session summary lines: provider, status and session ID only, never transcript content. */
+export function describeExecution(state: WorkflowState): { executors: string; sessions: string[] } {
+	const claudeRoles = Object.entries(state.agentExecutors || {}).filter(([, executor]) => executor === "claude").map(([role]) => `${role}=claude`);
+	const sessions = Object.values(state.agentSessions || {}).map((session) => `${session.role}: ${session.provider} ${session.sessionId || "(no session)"} ${session.status || "unknown"}${session.lastPhase ? ` (${session.lastPhase})` : ""}`);
+	return { executors: claudeRoles.length ? `${claudeRoles.join(", ")}; others=pi` : "pi (default)", sessions };
+}
+
 export function summarizeState(state: WorkflowState): string {
 	const latest = state.handoffs.at(-1);
 	const justBuild = state.workflowName === "b" || state.workflowId === "b";
@@ -167,6 +197,8 @@ export function summarizeState(state: WorkflowState): string {
 		`efforts: ${Object.entries(state.agentEfforts || {})
 			.map(([role, effort]) => `${role}=${effort}`)
 			.join(", ") || "high (default)"}`,
+		`executors: ${describeExecution(state).executors}${state.claudeCliVersion ? ` (Claude Code ${state.claudeCliVersion})` : ""}`,
+		...(describeExecution(state).sessions.length ? [`sessions: ${describeExecution(state).sessions.join("; ")}`] : []),
 		latest ? `latest: ${latest.phase}${latest.testStage ? `/${latest.testStage}` : ""} — ${latest.summary}` : "latest: none",
 	].join("\n");
 }

@@ -42,6 +42,18 @@ export async function cleanupRunResources(cwd: string, state: WorkflowState): Pr
 		}
 	}
 
+	// Only local, redacted Claude journals are removed. The Claude sessions themselves live in
+	// Claude's own store: their IDs stay in state for resume and are never deleted from here.
+	try {
+		for (const entry of fs.readdirSync(runDir)) {
+			if (!/^claude-.+\.events\.jsonl$/.test(entry)) continue;
+			fs.rmSync(path.join(runDir, entry), { force: true });
+			sessionsRemoved++;
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") warnings.push(`could not remove Claude journals: ${error instanceof Error ? error.message : String(error)}`);
+	}
+
 	return { runId: state.runId, tabsClosed, sessionsRemoved, warnings };
 }
 

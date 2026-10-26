@@ -66,3 +66,233 @@ test("surfaces malformed workflow execution settings and rejects unsafe Claude p
 	assert.match(invalid?.configurationError || "", /bypassPermissions/i);
 	assert.throws(() => resolveExecution(definition(), { default: "other" as never }), /provider/i);
 });
+
+// ---- Task 4: role dispatch through resolved executors ----
+import { runSubagent } from "../extensions/eregion/one-for-all/subagent.js";
+import { runBuildWorkflow } from "../extensions/eregion/one-for-all/build-orchestrator.js";
+import { runDocumentationPhase } from "../extensions/eregion/one-for-all/documentation.js";
+import { cleanupRunResources } from "../extensions/eregion/one-for-all/cleanup.js";
+import { buildFinalReport } from "../extensions/eregion/one-for-all/report.js";
+import { loadState, runDirectory, summarizeState } from "../extensions/eregion/one-for-all/state.js";
+import { fileURLToPath } from "node:url";
+
+const fixtureRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** A fake Claude CLI that records its argv and answers every turn with a handoff for CLAUDE_FAKE_PHASE. */
+function fakeClaude(directory: string): { bin: string; calls: string } {
+	const bin = path.join(directory, "fake-claude.mjs");
+	const calls = path.join(directory, "claude-calls.jsonl");
+	fs.writeFileSync(bin, `#!/usr/bin/env node
+import * as fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("2.1.310-fake"); process.exit(0); }
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+const id = args[args.indexOf("--resume") + 1] || args[args.indexOf("--session-id") + 1];
+process.stdin.setEncoding("utf8");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+	buffer += chunk;
+	if (!buffer.includes("\\n")) return;
+	const phase = process.env.CLAUDE_FAKE_PHASE || "build";
+	const out = { phase, iteration: 1, summary: "fake " + phase, artifacts: [], decisions: [] };
+	process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: id, result: JSON.stringify(out), structured_output: out, is_error: false }) + "\\n");
+});
+`);
+	fs.chmodSync(bin, 0o755);
+	return { bin, calls };
+}
+
+function withEnv<T>(values: Record<string, string>, body: () => Promise<T>): Promise<T> {
+	// Herdr tabs are Pi-only; keep the developer's own Herdr session out of these tests.
+	values = { PBT_FLOW_HERDR: "off", ...values };
+	const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+	Object.assign(process.env, values);
+	return body().finally(() => {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+	});
+}
+
+function subagentOptions(directory: string, execution: ReturnType<typeof executionForRole>, extra: Record<string, unknown> = {}) {
+	return {
+		cwd: directory,
+		agentPath: path.join(fixtureRoot, "agents", "builder.md"),
+		task: "do it",
+		tools: ["read"],
+		signal: new AbortController().signal,
+		agentName: "builder",
+		phase: "build-1",
+		activityLogPath: path.join(directory, "run", "activity.jsonl"),
+		execution,
+		...extra,
+	};
+}
+
+test("runSubagent dispatches Claude executions to the Claude runner, reports sessions, and resumes them", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-dispatch-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin, calls } = fakeClaude(directory);
+	const records: Array<{ sessionId?: string; status?: string; role: string }> = [];
+	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
+		const first = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { onSession: (record: never) => records.push(record) }) as never);
+		assert.equal(first.exitCode, 0);
+		const sessionId = records[0]!.sessionId!;
+		assert.deepEqual(records.map((record) => record.status), ["running", "completed"]);
+		const second = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session: { provider: "claude", role: "builder", sessionId, updatedAt: 1 } }, { onSession: (record: never) => records.push(record) }) as never);
+		assert.equal(second.exitCode, 0);
+		assert.equal(records.at(-1)!.sessionId, sessionId);
+		const argv = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+		assert.ok(argv[0]!.includes("--session-id"));
+		assert.deepEqual(argv[1]!.slice(argv[1]!.indexOf("--resume"), argv[1]!.indexOf("--resume") + 2), ["--resume", sessionId]);
+	});
+});
+
+test("runSubagent rejects Herdr with a Claude execution before spawning anything", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-herdr-claude-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin, calls } = fakeClaude(directory);
+	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
+		await assert.rejects(
+			runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "r", agentKey: "builder", tabLabel: "b build" } }) as never),
+			/Herdr.*Claude|Claude.*Herdr/,
+		);
+	});
+	assert.equal(fs.existsSync(calls), false);
+});
+
+function stubContext(cwd: string) {
+	const pi = { appendEntry() {}, sendMessage() {} };
+	const ctx = { cwd, hasUI: false, mode: "print", modelRegistry: { find: () => undefined, hasConfiguredAuth: () => false, getAvailable: () => [] }, sessionManager: { getSessionFile: () => undefined }, ui: {} };
+	return { pi, ctx };
+}
+
+function configuredProject(directory: string, workflow: Record<string, unknown>): void {
+	fs.mkdirSync(path.join(directory, ".pi", "workflows"), { recursive: true });
+	fs.writeFileSync(path.join(directory, ".pi", "workflows", "b.json"), JSON.stringify(workflow));
+	fs.writeFileSync(path.join(directory, ".pi", "quality.json"), JSON.stringify({ commands: { ok: "true" }, required: ["ok"] }));
+}
+
+test("a configured Claude /b run persists its execution, reuses the Builder session on resume, and never touches Pi for the Builder", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-claude-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin, calls } = fakeClaude(directory);
+	configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "claude" }, claude: { builder: { model: "sonnet" } } });
+	const { pi, ctx } = stubContext(directory);
+	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" }, async () => {
+		const state = await runBuildWorkflow(pi as never, ctx as never, "make it", 2, undefined, undefined, false, "b");
+		assert.equal(state.status, "completed", state.failureReason);
+		assert.equal(state.agentExecutors?.builder, "claude");
+		assert.equal(state.agentExecutors?.getDocs, "pi");
+		assert.deepEqual(state.claudeOptions?.builder, { model: "sonnet", permissionMode: "manual" });
+		assert.equal(state.claudeCliVersion, "2.1.310-fake");
+		const persisted = loadState(directory, state.runId)!;
+		const sessionId = persisted.agentSessions?.builder?.sessionId;
+		assert.ok(sessionId);
+		assert.equal(persisted.agentSessions?.builder?.status, "completed");
+
+		persisted.handoffs = [];
+		persisted.status = "failed";
+		const resumed = await runBuildWorkflow(pi as never, ctx as never, "make it", 2, undefined, persisted, false, "b");
+		assert.equal(resumed.status, "completed", resumed.failureReason);
+		assert.equal(resumed.agentSessions?.builder?.sessionId, sessionId);
+		const argv = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+		assert.equal(argv.length, 2);
+		assert.ok(argv[1]!.includes("--resume"));
+		assert.equal(argv[1]![argv[1]!.indexOf("--resume") + 1], sessionId);
+		assert.match(summarizeState(resumed), /executors:.*builder=claude/);
+		assert.match(buildFinalReport(resumed), /builder: claude .*completed/);
+	});
+});
+
+test("a persisted executor topology survives a later invalid workflow configuration on resume", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-resume-topology-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin } = fakeClaude(directory);
+	configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "claude" } });
+	const { pi, ctx } = stubContext(directory);
+	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" }, async () => {
+		const initial = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, undefined, false, "b");
+		assert.equal(initial.status, "completed", initial.failureReason);
+		configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "invalid-provider" } });
+		initial.handoffs = [];
+		initial.status = "failed";
+		const resumed = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, initial, false, "b");
+		assert.equal(resumed.status, "completed", resumed.failureReason);
+		assert.equal(resumed.agentExecutors?.builder, "claude");
+	});
+});
+
+test("an unconfigured /b run stays on Pi: no Claude probe, no executor session state", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-pi-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	configuredProject(directory, { name: "b", workflow: "b", runner: "build" });
+	const { pi, ctx } = stubContext(directory);
+	// A Pi Builder would spawn `pi`; point PATH away so it fails fast, proving the Claude path was not used.
+	await withEnv({ CLAUDE_CODE_BIN: "/nonexistent/claude", PATH: "/nonexistent" }, async () => {
+		const state = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, undefined, false, "b");
+		assert.equal(state.status, "failed");
+		assert.ok(Object.values(state.agentExecutors || {}).every((executor) => executor === "pi"));
+		assert.equal(state.claudeCliVersion, undefined);
+		assert.equal(state.agentSessions, undefined);
+		assert.doesNotMatch(state.failureReason || "", /Claude Code is unavailable/);
+	});
+});
+
+test("a configured Claude documentation phase runs through Claude and records its session", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-docs-claude-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin } = fakeClaude(directory);
+	const { pi, ctx } = stubContext(directory);
+	const state = {
+		workflowName: "b", workflowId: "b", request: "r", runId: "run-docs-claude", planPath: "-", interactive: false,
+		answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "running", startedAt: 1, completedAt: null,
+		activityLogPath: path.join(runDirectory(directory, "run-docs-claude"), "activity.jsonl"), eventCount: 0,
+		agentExecutors: { documentation: "claude" }, claudeOptions: { documentation: { permissionMode: "manual" } },
+	} as unknown as WorkflowState;
+	fs.mkdirSync(path.dirname(state.activityLogPath!), { recursive: true });
+	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "documentation" }, async () => {
+		const handoff = await runDocumentationPhase(pi as never, ctx as never, state);
+		assert.equal(handoff.phase, "documentation");
+		assert.equal(state.agentSessions?.documentation?.provider, "claude");
+		assert.equal(state.agentSessions?.documentation?.status, "completed");
+	});
+});
+
+test("cleanup removes local Claude journals but keeps session IDs in state and never calls Claude", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-cleanup-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const runId = "run-claude-cleanup";
+	const runDir = runDirectory(directory, runId);
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "claude-builder.events.jsonl"), "{}\n");
+	fs.writeFileSync(path.join(runDir, "claude-getDocs.events.jsonl"), "{}\n");
+	fs.writeFileSync(path.join(runDir, "activity.jsonl"), "{}\n");
+	const marker = path.join(directory, "claude-was-run");
+	const bin = path.join(directory, "claude");
+	fs.writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`);
+	fs.chmodSync(bin, 0o755);
+	const state = { workflowName: "pbt", request: "r", runId, planPath: "p", interactive: false, answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "completed", startedAt: 1, completedAt: 2, agentSessions: { builder: { provider: "claude", role: "builder", sessionId: "11111111-1111-4111-8111-111111111111", updatedAt: 1 } } } as unknown as WorkflowState;
+	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
+		const result = await cleanupRunResources(directory, state);
+		assert.equal(result.sessionsRemoved, 2);
+	});
+	assert.equal(fs.existsSync(path.join(runDir, "claude-builder.events.jsonl")), false);
+	assert.equal(fs.existsSync(path.join(runDir, "claude-getDocs.events.jsonl")), false);
+	assert.equal(fs.existsSync(path.join(runDir, "activity.jsonl")), true);
+	assert.equal(state.agentSessions?.builder?.sessionId, "11111111-1111-4111-8111-111111111111");
+	assert.equal(fs.existsSync(marker), false);
+});
+
+test("PBT/DPBT and review-independent orchestrators pass role execution and session persistence to every child", () => {
+	const read = (name: string) => fs.readFileSync(path.join(fixtureRoot, "extensions/eregion/one-for-all", name), "utf8");
+	const orchestrator = read("orchestrator.ts");
+	assert.match(orchestrator, /const subagentExecution = \(role: SubagentRole\) => executionForRole\(state, role\)/);
+	assert.match(orchestrator, /execution: subagentExecution\(agentName\)/);
+	assert.match(orchestrator, /onSession: recordSession/);
+	assert.match(orchestrator, /applyResolvedExecution\(/);
+	const build = read("build-orchestrator.ts");
+	assert.match(build, /execution: subagentExecution\(agentName\)/);
+	assert.match(build, /applyResolvedExecution\(/);
+	assert.match(read("documentation.ts"), /execution: executionForRole\(state, "documentation"\)/);
+});

@@ -30,6 +30,8 @@ import {
 import type { AgentResult, ProgressEvent } from "./types.js";
 import { getAssistantText } from "./util.js";
 import { GUARDRAIL_RELAY_ENV, startGuardrailRelay, type GuardrailRelayEndpoint } from "../global/guardrails-relay.js";
+import type { AgentSessionRecord, ResolvedRoleExecution } from "./execution.js";
+import { runClaudeSubagent } from "./claude-subagent.js";
 
 export interface TuiSubagentContext {
   /** Stable run identifier used to make the Herdr agent name unique. */
@@ -66,6 +68,10 @@ export interface SubagentOptions {
   planOnly?: boolean;
   /** Permit only a final Reviewer git stage/commit under plan-only mode. */
   reviewerCommitException?: boolean;
+  /** Resolved executor for this role; absent means Pi so existing callers are unchanged. */
+  execution?: ResolvedRoleExecution;
+  /** Called whenever a provider-owned session is allocated or finishes a turn. */
+  onSession?: (record: AgentSessionRecord) => void;
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
@@ -324,10 +330,31 @@ export function buildPiSubagentArgs(options: Pick<SubagentOptions, "agentPath" |
   return args;
 }
 
-/** Dispatch to the requested visible TUI runner or the portable headless runner. */
+/** Dispatch to the resolved executor: Claude Code, the visible Herdr TUI runner, or the portable headless Pi runner. */
 export async function runSubagent(
   options: SubagentOptions,
 ): Promise<AgentResult> {
+  if (options.execution?.executor === "claude") {
+    // Claude sessions are foreground child processes owned by this runner; a Herdr tab would
+    // show a Pi TUI that is not the agent doing the work, so it is refused rather than faked.
+    if (options.tui) throw new Error(`Claude execution for ${options.agentName} cannot run in a Herdr tab; set PBT_FLOW_HERDR=off or select the pi executor for this role.`);
+    return runClaudeSubagent({
+      cwd: options.cwd,
+      agentPath: options.agentPath,
+      task: options.task,
+      signal: options.signal,
+      agentName: options.agentName,
+      phase: options.phase,
+      activityLogPath: options.activityLogPath,
+      execution: options.execution,
+      permissionContext: options.permissionContext,
+      permissionWorkflow: options.permissionWorkflow,
+      role: options.agentName,
+      onProgress: options.onProgress,
+      onOutput: options.onOutput,
+      onSession: options.onSession,
+    });
+  }
   if (!options.permissionContext) {
     return options.tui ? runSubagentTui(options) : runSubagentHeadless(options);
   }

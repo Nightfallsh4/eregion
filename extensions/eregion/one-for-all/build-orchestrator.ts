@@ -16,8 +16,11 @@ import { appendProgress } from "./progress.js";
 import { buildJustBuildLintRepairTask, buildJustBuildTask } from "./prompts.js";
 import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
-import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels } from "./subagent.js";
-import { activeRuns, createRunId, saveState } from "./state.js";
+import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
+import { activeRuns, applyResolvedExecution, createRunId, recordAgentSession, saveState } from "./state.js";
+import { executionForRole, resolveExecution, type AgentSessionRecord } from "./execution.js";
+import { probeClaudeCli } from "./claude-subagent.js";
+import { resolveWorkflow } from "./workflows.js";
 import type { ProgressEvent, QualityRun, RunControl, WorkflowState } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { updateUI } from "./ui.js";
@@ -151,16 +154,22 @@ export async function runBuildWorkflow(
 		getDocs: getDocsEffort,
 		...(state.documentationRequested ? { documentation: resolvedEfforts.documentation } : {}),
 	};
+	// A resumed workflow must use its recorded topology. Legacy state with no executor
+	// fields resolves to Pi in executionForRole(), rather than adopting a changed config.
+	if (!resumed) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}), probeClaudeCli);
+	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
 	state.latestOutput = builderModel
 		? `Builder (${herdrTui ? "Herdr TUI tab" : "headless"}): ${builderModel}; effort: ${builderEffort}`
 		: `Builder: no authenticated model resolved; effort: ${builderEffort}`;
 	saveState(cwd, state, pi);
 
 	const cycle = state.iterationCycle || 0;
-	const progress = (phase: string, agentName = "builder", effort = builderEffort) => ({
+	const progress = (phase: string, agentName: SubagentRole = "builder", effort = builderEffort) => ({
 		agentName,
 		phase,
 		effort,
+		execution: subagentExecution(agentName),
+		onSession: (record: AgentSessionRecord) => recordAgentSession(cwd, state, pi, record),
 		permissionContext: ctx,
 		permissionWorkflow: "B",
 		activityLogPath: state.activityLogPath!,
