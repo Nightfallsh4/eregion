@@ -7,6 +7,7 @@
  */
 
 import type { ExtensionContext, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+import type { AgentSessionRecord, ClaudeExecutionOptions, SubagentExecutor } from "./execution.js";
 
 export interface ArtifactEntry {
 	path: string;
@@ -261,6 +262,14 @@ export interface WorkflowState {
 	agentModels?: Record<string, string>;
 	/** Resolved Pi thinking/reasoning level per subagent role for this run. */
 	agentEfforts?: Record<string, string>;
+	/** Resolved execution provider per role; absent persisted runs retain Pi. */
+	agentExecutors?: Record<string, SubagentExecutor>;
+	/** Non-secret Claude CLI configuration resolved per Claude-selected role. */
+	claudeOptions?: Record<string, ClaudeExecutionOptions>;
+	/** Provider-owned persistent role session checkpoints. */
+	agentSessions?: Record<string, AgentSessionRecord>;
+	/** Claude CLI version captured by the provider capability probe. */
+	claudeCliVersion?: string;
 	/** Whether this run must finish with the optional documentation maintenance phase. */
 	documentationRequested?: boolean;
 	/** Ordered dependency-documentation requests made during this workflow run. */

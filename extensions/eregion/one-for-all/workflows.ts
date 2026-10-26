@@ -10,6 +10,13 @@ import * as path from "node:path";
 import { isRecord, asString, asNumber } from "./util.js";
 import { packagePath } from "../package-paths.js";
 import { parseSubagentEffort, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
+import {
+	mergeClaudeConfiguration,
+	mergeExecutionConfiguration,
+	parseExecutionConfiguration,
+	type ClaudeConfiguration,
+	type ExecutionConfiguration,
+} from "./execution.js";
 
 export interface WorkflowDefinition {
 	/** Public name used by /flow and workflow_start. */
@@ -26,6 +33,12 @@ export interface WorkflowDefinition {
 	models?: SubagentModels;
 	/** Per-subagent Pi reasoning levels declared by the workflow JSON. */
 	efforts?: SubagentEfforts;
+	/** Role executor selection, independent of Pi provider/model pins. */
+	execution?: ExecutionConfiguration;
+	/** Claude Code options for roles selected by `execution`. */
+	claude?: ClaudeConfiguration;
+	/** Invalid executor configuration retained so workflow startup can fail explicitly. */
+	configurationError?: string;
 }
 
 const DEFAULT_EFFORTS: SubagentEfforts = { default: "high" };
@@ -199,6 +212,7 @@ function definitionFromJson(value: unknown, configPath: string): WorkflowDefinit
 	const configuredIterations = loop ? asNumber(loop.maxIterations, 5) : undefined;
 	const models = parseSubagentModels(value);
 	const efforts = parseSubagentEfforts(value);
+	const execution = parseExecutionConfiguration(value);
 	return {
 		id,
 		workflowName,
@@ -210,6 +224,9 @@ function definitionFromJson(value: unknown, configPath: string): WorkflowDefinit
 		configPath,
 		...(models ? { models } : {}),
 		...(efforts ? { efforts } : {}),
+		...(execution.execution ? { execution: execution.execution } : {}),
+		...(execution.claude ? { claude: execution.claude } : {}),
+		...(execution.error ? { configurationError: execution.error } : {}),
 	};
 }
 
@@ -256,6 +273,10 @@ export function loadWorkflowDefinitions(cwd: string): WorkflowDefinition[] {
 		if (!projectDefinition.efforts && base?.efforts) {
 			projectDefinition.efforts = base.efforts;
 		}
+		projectDefinition.execution = mergeExecutionConfiguration(base?.execution, projectDefinition.execution);
+		projectDefinition.claude = mergeClaudeConfiguration(base?.claude, projectDefinition.claude);
+		const configurationErrors = [base?.configurationError, projectDefinition.configurationError].filter(Boolean);
+		projectDefinition.configurationError = configurationErrors.length ? configurationErrors.join("; ") : undefined;
 		byId.set(id, projectDefinition);
 	}
 	for (const fallback of FALLBACKS) if (!byId.has(fallback.id)) byId.set(fallback.id, fallback);
