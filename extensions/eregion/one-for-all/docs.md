@@ -596,6 +596,77 @@ has no `models` block.
   resources.
 - Timeouts, iteration caps, and directories are constants in `constants.ts`.
 
+### Claude Code delegation
+
+Any workflow role can run through your locally authenticated Claude Code CLI
+(`claude`, or the executable named by `CLAUDE_CODE_BIN`) instead of a Pi child
+session. Pi stays the only workflow authority: it creates the run, schedules
+phases, validates handoffs, executes the required quality commands, and decides
+retry, stop, resume, and completion. Roles default to Pi, so existing workflows
+are unchanged and backward-compatible when no executor is configured.
+
+Select executors in a bundled or project `.pi/workflows/<name>.json`. `execution`
+takes `default` plus the roles `designer`, `planner`, `builder`, `tester`,
+`reviewer`, `documentation`, and `getDocs`, each `pi` or `claude`. The `claude`
+block holds `model`, `effort` (`low` through `max`), and `permissionMode`
+(`manual`, `plan`, or `dontAsk`); `claude.default` applies to every Claude role
+and a role object overrides only the keys it sets:
+
+```json
+{
+  "name": "pbt-claude-build",
+  "workflow": "pbt",
+  "execution": { "default": "pi", "planner": "claude", "builder": "claude", "tester": "pi" },
+  "claude": {
+    "default": { "model": "sonnet", "effort": "high", "permissionMode": "manual" },
+    "builder": { "model": "opus" }
+  }
+}
+```
+
+The `models` and `efforts` blocks keep their Pi-only meaning, so a Pi identifier
+is never passed to Claude; Claude's model, effort, and permission mode come only
+from the `claude` block. Project definitions merge over the bundled ones and
+inherit omitted settings; an invalid executor, option, or role fails startup
+instead of falling back to Pi.
+
+For one new run, override the configuration without editing files. The commands
+`/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, and `/flow` accept `--provider pi|claude`
+(the run default) and the per-role flags `--provider-designer`,
+`--provider-planner`, `--provider-builder`, `--provider-tester`,
+`--provider-reviewer`, `--provider-documentation`, and `--provider-get-docs`.
+Role flags beat `--provider`, flags beat project JSON, project JSON beats bundled
+JSON. For example `/b --provider claude add a settings page`. The `pbt_start`
+tool takes the same choices as `provider`, `providerDesigner`, `providerPlanner`,
+`providerBuilder`, `providerTester`, `providerReviewer`, `providerDocumentation`,
+and `providerGetDocs`. The resolved executors and Claude settings are recorded
+in `state.json`; a resume keeps them and ignores later flags.
+
+Behaviour to know:
+
+- **Foreground.** Each Claude turn is a foreground streaming process, so Pi shows
+  live progress, enforces timeout and `/…-stop`, and owns the next transition.
+  There are no background Claude agents.
+- **Durable sessions.** The first turn creates a Claude session ID per role; later
+  repair turns and workflow resumes start a new process with `--resume <id>` on
+  that same conversation. `/…-cleanup` removes Eregion's local Claude event and
+  bridge files but cannot delete the Claude Code transcript, which Claude manages
+  globally; the ID stays in the state and report.
+- **No bypass, fail closed.** Eregion never passes `bypassPermissions` or
+  `--dangerously-skip-permissions`, and rejects `acceptEdits`, `auto`, and
+  `bypassPermissions` in configuration. Claude permission requests are shown in
+  Pi's parent UI behind the same path guardrails as Pi children. Any request that
+  cannot be answered safely (no UI, stopped parent, uncorrelated or invalid
+  request, rejection, dismissal) is denied and the phase fails closed; an explicit
+  Claude selection never falls back to Pi.
+- **Normal Claude environment.** Your Claude settings, `CLAUDE.md`, MCP servers,
+  work documentation, and web search are intentionally retained; Eregion does not
+  pass `--bare`, `--safe-mode`, or `--strict-mcp-config`.
+- **Two-turn review.** In PBR/DPBR a Claude Reviewer first reviews read-only in
+  plan mode. Only after Pi itself passes the final quality checks does it resume
+  the same Reviewer in a `review-finalize` turn with a narrow, visible approval to
+  stage the reviewed paths and commit, and Pi then verifies `HEAD`.
+
 ## Workflow catalog
 
 Definitions are JSON files under `.pi/workflows/`. The current runners are `pbt`, `dpbt`, and `build`; `build` is the one-phase runner used by `workflows/b.json`. Additional runners can be added by extending `workflows.ts` and dispatching their orchestrators from the extension entry point. A run persists both `workflowName` and `workflowId`, so status and resume remain unambiguous when multiple workflows share the extension.

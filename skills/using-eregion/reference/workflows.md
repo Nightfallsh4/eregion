@@ -70,3 +70,19 @@ The equivalent model variables are `PBT_FLOW_MODEL_<ROLE>` and
 `PBT_FLOW_MODEL`; effort variables use `PBT_FLOW_EFFORT_<ROLE>` and
 `PBT_FLOW_EFFORT`. Read `extensions/eregion/one-for-all/subagent.ts` before
 changing precedence or child-process behaviour.
+
+## Claude Code execution
+
+Roles run on Pi by default; existing workflows are unchanged. A workflow JSON
+`execution` block (`default`, `designer`, `planner`, `builder`, `tester`,
+`reviewer`, `documentation`, `getDocs`: `pi` or `claude`) plus a `claude` block
+(`model`, `effort`, `permissionMode`) selects Claude Code per role; `models` and
+`efforts` stay Pi-only. For one new run use `--provider pi|claude` and
+`--provider-<role>` (designer, planner, builder, tester, reviewer,
+documentation, get-docs) on `/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, or `/flow`;
+`pbt_start` takes `provider` and `provider<Role>`. Claude turns are foreground,
+keep a durable session ID resumed with `--resume`, never use bypass permissions,
+and fail closed when a Pi-bridged permission cannot be answered. A Claude
+Reviewer commits only in a second `review-finalize` turn after Pi's final quality
+gate passes. Cleanup cannot delete Claude's own transcript. Full detail:
+`extensions/eregion/one-for-all/docs.md`.

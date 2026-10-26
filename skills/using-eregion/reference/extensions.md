@@ -12,7 +12,7 @@ uses collision-aware checks for the remaining bundled extensions and skills.
 | Feature | User-facing entrypoint | Behaviour |
 | --- | --- | --- |
 | Clarify | `clarify` tool | TUI questions with 3–4 options and a custom answer; returns cancelled in headless sessions |
-| Workflow catalog | `/flows`, `/flow`, workflow commands and `pbt_*` tools | Orchestrated role sessions and quality gates; use the workflows reference listed in `SKILL.md` |
+| Workflow catalog | `/flows`, `/flow`, workflow commands and `pbt_*` tools | Orchestrated role sessions and quality gates; roles run on Pi by default or on Claude Code via workflow `execution` JSON or `--provider` flags (see the workflows reference listed in `SKILL.md`) |
 | Project setup | `/project-setup [description]` | Visible, interruptible target-project setup that chooses a stack only from the brief/clarification |
 | Quality setup | `/pbt-lint-setup [--force]` | Writes/re-evaluates target `.pi/quality.json` |
 | Documentation | `/doc` | Current-session project docs maintenance; no background subagent |
@@ -38,7 +38,9 @@ or global whitelist entry, reject once, or reject and stop execution. Project
 entries are `<project>/.pi/guardrails.json`; global entries default to
 `~/.pi/agent/guardrails.json` (or `PI_CODING_AGENT_DIR`). During workflow child
 sessions, guardrails relay the parent’s selector through authenticated local IPC
-and fail closed if that relay is unavailable.
+and fail closed if that relay is unavailable. Claude Code workflow phases use a
+separate Pi-hosted permission bridge that applies the same guardrails, never
+enables bypass permissions, and denies any request it cannot safely answer.
 
 Read `global/guardrails.ts` for interception/path semantics and
 `global/guardrails-relay.ts` for relay lifecycle. Do not weaken fail-closed
