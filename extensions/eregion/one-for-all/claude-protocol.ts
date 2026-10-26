@@ -11,6 +11,38 @@ export interface ClaudeStreamEvent {
 	structured_output?: unknown;
 	result?: string;
 	is_error?: boolean;
+	request_id?: string;
+	request?: { subtype?: unknown; tool_name?: unknown; input?: unknown };
+}
+
+export interface ClaudeControlRequest {
+	requestId: string;
+	subtype: string;
+	toolName: string;
+	input: unknown;
+}
+
+export type ClaudePermissionResponse = { behavior: "allow"; updatedInput: Record<string, unknown> } | { behavior: "deny"; message: string };
+
+/** Extract a host-control request. Returns undefined for non-control frames or frames without a correlatable id. */
+export function parseClaudeControlRequest(event: ClaudeStreamEvent): ClaudeControlRequest | undefined {
+	if (event.type !== "control_request" || typeof event.request_id !== "string" || !event.request_id) return undefined;
+	const request = event.request;
+	return {
+		requestId: event.request_id,
+		subtype: typeof request?.subtype === "string" ? request.subtype : "",
+		toolName: typeof request?.tool_name === "string" ? request.tool_name : "",
+		input: request?.input,
+	};
+}
+
+/** The exact control-response frame for a pending request ID (newline-terminated). */
+export function encodeClaudeControlResponse(requestId: string, response: ClaudePermissionResponse): string {
+	return `${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: requestId, response } })}\n`;
+}
+
+export function encodeClaudeControlError(requestId: string, error: string): string {
+	return `${JSON.stringify({ type: "control_response", response: { subtype: "error", request_id: requestId, error } })}\n`;
 }
 
 export function phaseHandoffJsonSchema(): Record<string, unknown> {

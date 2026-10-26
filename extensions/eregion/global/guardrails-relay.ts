@@ -22,13 +22,13 @@ type DialogContext = Pick<ExtensionContext, "hasUI" | "ui" | "signal">;
 
 // One queue for the parent process, including parallel builder/tester requests.
 let dialogQueue: Promise<unknown> = Promise.resolve();
-export function selectGuardrailPermission(ctx: DialogContext, title: string, signal = ctx.signal): Promise<GuardrailChoice | undefined> {
+export function selectGuardrailPermission(ctx: DialogContext, title: string, signal = ctx.signal, choices: readonly GuardrailChoice[] = GUARDRAIL_CHOICES): Promise<GuardrailChoice | undefined> {
 	const pending = dialogQueue.then(async () => {
 		if (!ctx.hasUI || signal?.aborted) return undefined;
 		const reminder = setTimeout(() => sendSystemNotification("Guardrails: Permission Needed", title.split("\n").slice(0, 3).join(" — ")), 10_000);
 		try {
-			const choice = await ctx.ui.select(title, [...GUARDRAIL_CHOICES], { signal });
-			return !signal?.aborted && GUARDRAIL_CHOICES.includes(choice as GuardrailChoice) ? choice as GuardrailChoice : undefined;
+			const choice = await ctx.ui.select(title, [...choices], { signal });
+			return !signal?.aborted && choices.includes(choice as GuardrailChoice) ? choice as GuardrailChoice : undefined;
 		} finally {
 			clearTimeout(reminder);
 		}

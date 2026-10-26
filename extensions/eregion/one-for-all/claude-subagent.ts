@@ -4,9 +4,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentResult, ProgressEvent } from "./types.js";
 import type { ResolvedRoleExecution, AgentSessionRecord } from "./execution.js";
-import { encodeClaudeUserPrompt, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue } from "./claude-protocol.js";
+import { encodeClaudeControlError, encodeClaudeControlResponse, encodeClaudeUserPrompt, parseClaudeControlRequest, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue, type ClaudeControlRequest, type ClaudePermissionResponse } from "./claude-protocol.js";
+import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "../global/guardrail-policy.js";
+import { selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
 
 const TIMEOUT_MS = 30 * 60_000;
+/** Claude grants are always one-shot: durable session/project/global policy is never changed on Claude's behalf. */
+const CLAUDE_PERMISSION_CHOICES: readonly GuardrailChoice[] = ["Allow this once", "Reject", "Reject and stop execution"];
+
+export type ClaudePermissionContext = Parameters<typeof selectGuardrailPermission>[0];
 
 export interface ClaudeSubagentOptions {
 	cwd: string;
@@ -17,9 +23,48 @@ export interface ClaudeSubagentOptions {
 	phase: string;
 	activityLogPath: string;
 	execution: ResolvedRoleExecution;
+	/** Parent Pi UI used to answer Claude permission requests; without it every request is denied. */
+	permissionContext?: ClaudePermissionContext;
+	permissionWorkflow?: string;
+	role?: string;
 	onProgress?: (event: ProgressEvent) => void;
 	onOutput?: (output: string) => void;
 	onSession?: (session: AgentSessionRecord) => void;
+}
+
+const CLAUDE_TOOLS: Record<string, { tool: GuardrailTool; keys: string[] }> = {
+	Read: { tool: "read", keys: ["file_path", "path"] },
+	NotebookRead: { tool: "read", keys: ["notebook_path", "file_path"] },
+	Write: { tool: "write", keys: ["file_path", "path"] },
+	Edit: { tool: "edit", keys: ["file_path", "path"] },
+	MultiEdit: { tool: "edit", keys: ["file_path", "path"] },
+	NotebookEdit: { tool: "edit", keys: ["notebook_path", "file_path"] },
+	LS: { tool: "ls", keys: ["path"] },
+	Grep: { tool: "grep", keys: ["path"] },
+	Glob: { tool: "find", keys: ["path"] },
+	Bash: { tool: "bash", keys: ["command"] },
+};
+
+function sanitizeText(value: string, max = 500): string {
+	const clean = value.replace(/[\u0000-\u001f\u007f]+/g, " ");
+	return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+function describeClaudeInput(input: Record<string, unknown>): string {
+	return sanitizeText(JSON.stringify(redactClaudeValue(input)) ?? "");
+}
+
+/** Build the shared-policy request for a Claude permission frame. Always yields a request so the parent is always asked. */
+function claudeGuardrailRequest(control: ClaudeControlRequest, input: Record<string, unknown>, cwd: string): GuardrailRequest {
+	const mapping = CLAUDE_TOOLS[control.toolName];
+	let classified: GuardrailRequest | null = null;
+	if (mapping) {
+		const raw = mapping.keys.map((key) => input[key]).find((value) => typeof value === "string") as string | undefined;
+		classified = classifyGuardrailRequest(mapping.tool === "bash" ? { tool: mapping.tool, command: raw } : { tool: mapping.tool, path: raw }, cwd);
+	}
+	const target = mapping ? (mapping.keys.map((key) => input[key]).find((value) => typeof value === "string") as string | undefined) : undefined;
+	const context = [`Claude tool:   ${sanitizeText(control.toolName, 100)}`, target ? `${mapping!.tool === "bash" ? "Command" : "Path"}:       ${sanitizeText(target)}` : `Input:         ${describeClaudeInput(input)}`];
+	return classified ? { ...classified, context } : { operation: `Claude ${sanitizeText(control.toolName, 100)} request`, check: null, context };
 }
 
 export function claudeBinary(): string {
@@ -68,7 +113,10 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 		let stdout = "";
 		let finished = false;
 		let timedOut = false;
+		const pendingTools = new Map<string, string>();
+		let denyPending: (message: string) => void = () => {};
 		const stop = () => {
+			denyPending("phase is stopping");
 			child.kill("SIGTERM");
 			setTimeout(() => { if (!finished) child.kill("SIGKILL"); }, 5_000).unref();
 		};
@@ -76,9 +124,71 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 		const abort = () => stop();
 		if (options.signal.aborted) abort(); else options.signal.addEventListener("abort", abort, { once: true });
 		const toolNames = new Map<string, string>();
+		const pending = new Set<string>();
+		let permissionFailure: string | undefined;
+		const writeFrame = (frame: string) => { if (child.stdin.writable && !child.stdin.destroyed) child.stdin.write(frame); };
+		const journal = (record: Record<string, unknown>) => fs.appendFileSync(journalPath, `${JSON.stringify(record)}\n`);
+		/** Answer a pending request exactly once; frames for unknown/answered IDs are never written. */
+		const answer = (requestId: string, frame: string, decision: string, toolName: string) => {
+			if (!pending.delete(requestId)) return;
+			writeFrame(frame);
+			journal({ type: "permission-decision", request_id: requestId, tool_name: toolName, decision });
+		};
+		const deny = (requestId: string, toolName: string, message: string) => answer(requestId, encodeClaudeControlResponse(requestId, { behavior: "deny", message: `Denied by Pi guardrails: ${message}` } satisfies ClaudePermissionResponse), "deny", toolName);
+		const failPermission = (message: string) => { permissionFailure ||= message; stop(); };
+		denyPending = (message) => { for (const id of [...pending]) deny(id, pendingTools.get(id) || "", message); };
+		const handleControl = async (control: ClaudeControlRequest) => {
+			if (pending.has(control.requestId)) { failPermission(`Claude permission request ${control.requestId} was duplicated`); return; }
+			pending.add(control.requestId);
+			pendingTools.set(control.requestId, control.toolName);
+			journal({ type: "permission-request", request_id: control.requestId, tool_name: control.toolName });
+			if (control.subtype !== "can_use_tool") {
+				answer(control.requestId, encodeClaudeControlError(control.requestId, `Unsupported control request: ${sanitizeText(control.subtype, 100)}`), "error", control.toolName);
+				failPermission(`Unsupported Claude control request '${sanitizeText(control.subtype, 100)}'; phase failed`);
+				return;
+			}
+			const input = control.input;
+			if (!control.toolName || !input || typeof input !== "object" || Array.isArray(input)) {
+				deny(control.requestId, control.toolName, "invalid permission request");
+				failPermission("Invalid Claude permission request payload; phase failed");
+				return;
+			}
+			const ctx = options.permissionContext;
+			if (!ctx?.hasUI) {
+				deny(control.requestId, control.toolName, "no parent permission prompt is available");
+				failPermission("No parent permission UI is available to answer a Claude permission request");
+				return;
+			}
+			const request = claudeGuardrailRequest(control, input as Record<string, unknown>, options.cwd);
+			const title = `${options.permissionWorkflow || "Workflow"}\n${options.role || options.agentName} · ${options.phase}\nClaude permission\n\n${renderGuardrailPrompt(request, options.cwd)}`;
+			emit({ kind: "tool-start", toolName: control.toolName, message: `Permission requested: ${control.toolName}` });
+			let choice: GuardrailChoice | undefined;
+			try {
+				choice = await selectGuardrailPermission(ctx, title, options.signal, CLAUDE_PERMISSION_CHOICES);
+			} catch { choice = undefined; }
+			if (!pending.has(control.requestId)) return;
+			const decision = choice && CLAUDE_PERMISSION_CHOICES.includes(choice) ? applyGuardrailChoice(choice, request, options.cwd) : undefined;
+			if (decision?.allow) {
+				answer(control.requestId, encodeClaudeControlResponse(control.requestId, { behavior: "allow", updatedInput: input as Record<string, unknown> }), "allow", control.toolName);
+			} else if (decision) {
+				deny(control.requestId, control.toolName, decision.reason || "rejected");
+				if (decision.stop) failPermission("Phase stopped by user (Reject and stop execution)");
+			} else {
+				deny(control.requestId, control.toolName, "permission prompt was cancelled or unanswered");
+				failPermission("Claude permission request was not answered; denied and phase failed");
+			}
+		};
 		const processLine = (line: string) => {
 			if (!line.trim()) return;
 			const event = parseClaudeStreamEvent(line);
+			if (event?.type === "control_request") {
+				// Never journal the raw payload: it can contain commands or file contents.
+				const control = parseClaudeControlRequest(event);
+				if (control) void handleControl(control);
+				else failPermission("Claude sent a control request without a correlatable request ID");
+				return;
+			}
+			if (event?.type === "control_response" || event?.type === "control_cancel_request") return;
 			fs.appendFileSync(journalPath, `${JSON.stringify(redactClaudeValue(event || { type: "unparsed", line }))}\n`);
 			if (!event) { emit({ kind: "stderr", message: line.slice(0, 4_000) }); return; }
 			if (event.type === "assistant") {
@@ -96,6 +206,7 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 				if (event.structured_output !== undefined) result.output = JSON.stringify(event.structured_output);
 				else if (typeof event.result === "string") result.output = event.result;
 				if (event.is_error) result.errorMessage = event.result || "Claude Code returned an error";
+				child.stdin.end();
 			}
 		};
 		child.stdout.on("data", (chunk: Buffer) => {
@@ -106,18 +217,21 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 		});
 		child.stderr.on("data", (chunk: Buffer) => { result.stderr += chunk.toString(); emit({ kind: "stderr", message: chunk.toString().slice(0, 4_000) }); });
 		child.on("error", (error) => { result.errorMessage = error.message; });
+		child.stdin.on("error", () => {});
 		child.on("close", (code) => {
 			if (stdout.trim()) processLine(stdout);
 			finished = true;
 			clearTimeout(timer);
 			options.signal.removeEventListener("abort", abort);
 			result.exitCode = code ?? 1;
+			if (permissionFailure) { result.exitCode = 1; result.errorMessage = permissionFailure; }
 			if (timedOut) result.errorMessage = `Claude Code exceeded the ${TIMEOUT_MS / 60_000}-minute timeout`;
 			if (options.signal.aborted) result.errorMessage = "Claude Code subagent was aborted";
 			updateSession(result.exitCode === 0 && !result.errorMessage ? "completed" : options.signal.aborted ? "aborted" : "failed");
 			resolve();
 		});
-		child.stdin.end(encodeClaudeUserPrompt(options.task));
+		// Keep stdin open so control responses can be written; it is closed when the result arrives.
+		child.stdin.write(encodeClaudeUserPrompt(options.task));
 	});
 	if (result.exitCode === 0 && !result.output) {
 		result.exitCode = 1;
