@@ -335,9 +335,8 @@ export async function runSubagent(
   options: SubagentOptions,
 ): Promise<AgentResult> {
   if (options.execution?.executor === "claude") {
-    // Claude sessions are foreground child processes owned by this runner; a Herdr tab would
-    // show a Pi TUI that is not the agent doing the work, so it is refused rather than faked.
-    if (options.tui) throw new Error(`Claude execution for ${options.agentName} cannot run in a Herdr tab; set PBT_FLOW_HERDR=off or select the pi executor for this role.`);
+    // Herdr's descriptor is Pi-tab metadata. Claude remains a foreground child
+    // process, so ignore it rather than failing the configured Claude role.
     return runClaudeSubagent({
       cwd: options.cwd,
       agentPath: options.agentPath,

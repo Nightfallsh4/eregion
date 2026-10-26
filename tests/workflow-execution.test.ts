@@ -148,17 +148,17 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 	});
 });
 
-test("runSubagent rejects Herdr with a Claude execution before spawning anything", async (t) => {
+test("runSubagent runs Claude headlessly when Herdr supplied a Pi-tab descriptor", async (t) => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-herdr-claude-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
 	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
-		await assert.rejects(
-			runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "r", agentKey: "builder", tabLabel: "b build" } }) as never),
-			/Herdr.*Claude|Claude.*Herdr/,
+		const result = await runSubagent(
+			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "r", agentKey: "builder", tabLabel: "b build" } }) as never,
 		);
+		assert.equal(result.exitCode, 0);
 	});
-	assert.equal(fs.existsSync(calls), false);
+	assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 1);
 });
 
 function stubContext(cwd: string) {
