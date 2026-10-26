@@ -2,26 +2,30 @@ import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { MAX_ITERATIONS, RUNS_DIR } from "./constants.js";
-import { parseClarificationRequest, requireHandoff, validateReviewHandoff, validateReviewPlanHandoff } from "./handoffs.js";
+import { parseClarificationRequest, requireHandoff, validateReviewFinalizeHandoff, validateReviewHandoff, validateReviewPlanHandoff } from "./handoffs.js";
 import { reservePlanPath, releasePlanReservation } from "./plan-paths.js";
-import { buildReviewBuildTask, buildReviewPlanRecoveryTask, buildReviewPlanTask, buildReviewTask } from "./prompts.js";
+import { buildReviewBuildTask, buildReviewFinalizeTask, buildReviewPlanRecoveryTask, buildReviewPlanTask, buildReviewTask } from "./prompts.js";
 import { appendProgress } from "./progress.js";
 import { readQualityConfig, runQualityCommand, type QualityConfig } from "./quality.js";
 import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
-import { activeRuns, applyResolvedExecution, assertAcceptanceCriteria, createRunId, saveState } from "./state.js";
-import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels } from "./subagent.js";
+import { activeRuns, applyResolvedExecution, assertAcceptanceCriteria, createRunId, recordAgentSession, saveState } from "./state.js";
+import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
 import type { PhaseHandoff, ProgressEvent, QualityRun, RunControl, TestIssue, WorkflowState } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { askClarifications, updateUI } from "./ui.js";
 import { probeClaudeCli } from "./claude-subagent.js";
-import { resolveExecution, type ExecutionOverrides } from "./execution.js";
+import { executionForRole, resolveExecution, type ExecutionOverrides, type ResolvedRoleExecution } from "./execution.js";
 import { resolveWorkflow } from "./workflows.js";
 import { projectAgentPath } from "../package-paths.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
 function gitHead(cwd: string): string {
 	return execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
+}
+
+function withPermissionMode(execution: ResolvedRoleExecution, permissionMode: "plan" | "manual"): ResolvedRoleExecution {
+	return { ...execution, claude: { ...execution.claude, permissionMode } };
 }
 
 async function runRequiredQuality(cwd: string, config: QualityConfig, signal: AbortSignal, state: WorkflowState, stage: "review" | "final-review", iteration: number): Promise<void> {
@@ -74,7 +78,9 @@ export async function runReviewWorkflow(
 	// Persist the executor topology for a new run; a resume keeps what it recorded.
 	if (!resumeState) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides), probeClaudeCli);
 	const baselineHead = gitHead(cwd);
-	const progress = (agentName: "planner" | "builder" | "reviewer" | "getDocs", phase: string) => ({ agentName, phase, effort: agentEfforts[agentName], permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
+	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
+	const recordSession: NonNullable<Parameters<typeof runSubagent>[0]["onSession"]> = (record) => recordAgentSession(cwd, state, pi, record);
+	const progress = (agentName: "planner" | "builder" | "reviewer" | "getDocs", phase: string) => ({ agentName, phase, effort: agentEfforts[agentName], execution: subagentExecution(agentName), onSession: recordSession, permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
 	const workflowPrefix = useDesignReview ? "dpbr" : "pbr";
 	const runGetDocs = (task: string, options: GetDocsRunOptions) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, "get-docs.md"), model: agentModels.getDocs, effort: agentEfforts.getDocs, task, tools: ["edit", "write", "read", "grep", "find", "ls"], sessionPath: options.sessionPath, signal: controller.signal, tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined, onOutput: (output) => updateUI(ctx, state, output), ...progress("getDocs", "get-docs") });
 	const runPlannerWithGetDocs = (task: string) => runRequesterWithGetDocs({ requesterPhase: "plan", requesterRole: "planner", initialTask: task, state, runRequester: (requesterTask) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, interactive ? "planner-interactive.md" : "planner-simple.md"), model: agentModels.planner, effort: agentEfforts.planner, task: requesterTask, tools: ["read", "grep", "find", "ls", "bash", "write"], sessionPath: path.join(runDir, "planner.jsonl"), signal: controller.signal, ...progress("planner", "plan") }), runGetDocs, runDir, workflowPrefix: useDesignReview ? "dpbr" : "pbr", persist: () => saveState(cwd, state, pi), update: (output) => updateUI(ctx, state, output) });
@@ -100,8 +106,20 @@ export async function runReviewWorkflow(
 			const buildResult = await runBuilderWithGetDocs(task, `build-${iteration}`);
 			const build = requireHandoff(buildResult, "build", iteration); state.handoffs.push(build); saveState(cwd, state, pi);
 			state.phase = "review";
-			const reviewResult = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, "reviewer.md"), model: agentModels.reviewer, task: buildReviewTask(request, builderPlanPath, build, iteration, Object.fromEntries(config.required.map((name) => [name, config.commands[name]])), priorIssues), tools: ["read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "review.jsonl"), signal: controller.signal, planOnly: true, reviewerCommitException: true, ...progress("reviewer", `review-${iteration}`) });
-			const review = requireHandoff(reviewResult, "review", iteration); validateReviewHandoff(review); state.handoffs.push(review); saveState(cwd, state, pi);
+			// A Claude Reviewer's first turn is forced read-only; the Pi Reviewer keeps its one-turn plan-only commit exception.
+			const claudeReviewer = subagentExecution("reviewer").executor === "claude";
+			const reviewResult = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, "reviewer.md"), model: agentModels.reviewer, task: buildReviewTask(request, builderPlanPath, build, iteration, Object.fromEntries(config.required.map((name) => [name, config.commands[name]])), priorIssues, { claudeReadOnly: claudeReviewer }), tools: ["read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "review.jsonl"), signal: controller.signal, planOnly: true, reviewerCommitException: true, ...progress("reviewer", `review-${iteration}`), ...(claudeReviewer ? { execution: withPermissionMode(subagentExecution("reviewer"), "plan") } : {}) });
+			const review = requireHandoff(reviewResult, "review", iteration); validateReviewHandoff(review, { requireCommit: !claudeReviewer }); state.handoffs.push(review); saveState(cwd, state, pi);
+			if (review.status === "pass" && claudeReviewer) {
+				// Pi earns the commit permission: only a passing independent final gate unlocks the same-session finalize turn.
+				await runRequiredQuality(cwd, config, controller.signal, state, "final-review", iteration);
+				if (!state.agentSessions?.reviewer?.sessionId) throw new Error("Claude Reviewer session was not recorded; refusing to finalize in a new session");
+				const finalizeResult = await runSubagent({ cwd, agentPath: projectAgentPath(cwd, "reviewer.md"), model: agentModels.reviewer, task: buildReviewFinalizeTask(review), tools: ["read", "bash", "grep", "find", "ls"], sessionPath: path.join(runDir, "review.jsonl"), signal: controller.signal, ...progress("reviewer", `review-finalize-${iteration}`), execution: withPermissionMode(subagentExecution("reviewer"), "manual") });
+				const finalize = requireHandoff(finalizeResult, "review-finalize", iteration); validateReviewFinalizeHandoff(finalize); state.handoffs.push(finalize); saveState(cwd, state, pi);
+				if (finalize.commitSha !== gitHead(cwd) || finalize.commitSha === baselineHead) throw new Error("Reviewer commit was not created or does not match HEAD");
+				state.reviewCommitSha = finalize.commitSha;
+				state.status = "completed"; state.completedAt = Date.now(); saveState(cwd, state, pi); finishReport(pi, ctx, state); return state;
+			}
 			if (review.status === "pass") {
 				if (review.commitSha !== gitHead(cwd) || review.commitSha === baselineHead) throw new Error("Reviewer commit was not created or does not match HEAD");
 				state.reviewCommitSha = review.commitSha;

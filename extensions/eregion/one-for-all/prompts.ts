@@ -259,6 +259,7 @@ export function buildReviewTask(
 	iteration: number,
 	qualityCommands: Record<string, string>,
 	previousIssues: TestIssue[] = [],
+	options: { claudeReadOnly?: boolean } = {},
 ): string {
 	return [
 		`Review build iteration ${iteration} for this request: ${request}`,
@@ -267,8 +268,26 @@ export function buildReviewTask(
 		`Run every required quality command and capture its command, exit code, stdout, and stderr: ${JSON.stringify(qualityCommands)}`,
 		"Inspect git diff --check, git diff, and git status. Verify every acceptance criterion, test changes, code quality, and repository structure.",
 		previousIssues.length ? `Prior review issues; preserve IDs for unresolved failures: ${renderIssues(previousIssues)}` : "This is the initial review.",
-		"Remain PLAN-ONLY: never modify a working-tree file. Return every defect to the Builder. Only after all checks pass may you stage reviewed paths and create the final commit under the reviewer commit exception.",
-		"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, actionable issues, and commitSha on pass.",
+		...(options.claudeReadOnly
+			? [
+				"This turn is READ-ONLY: never modify a working-tree file, and do not stage or commit anything. Return every defect to the Builder. Pi will run its own final quality gate; only if it passes will you be asked to commit in a separate finalization turn.",
+				"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, and actionable issues. Omit commitSha.",
+			]
+			: [
+				"Remain PLAN-ONLY: never modify a working-tree file. Return every defect to the Builder. Only after all checks pass may you stage reviewed paths and create the final commit under the reviewer commit exception.",
+				"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, actionable issues, and commitSha on pass.",
+			]),
+		handoffRule,
+	].join("\n\n");
+}
+
+/** The second turn of a Claude review: Pi has passed final quality, so the same session may now commit. */
+export function buildReviewFinalizeTask(review: PhaseHandoff): string {
+	return [
+		"Pi has independently run the final quality gate and it passed. Finalize the review you just completed.",
+		`Your passing review: ${JSON.stringify({ iteration: review.iteration, summary: review.summary, reviewedAcceptanceCriteria: review.reviewedAcceptanceCriteria, gitDiffSummary: review.gitDiffSummary })}`,
+		"Do exactly one thing: stage only the reviewed paths and create the commit with one command of the form `git add -- <reviewed paths> && git commit -m \"review: approve <feature>\"`, then read `git rev-parse HEAD`. Never modify a working-tree file and run no other write-capable command; a permission prompt will ask the user to approve this command.",
+		"Return phase=review-finalize with a summary and the resulting commitSha.",
 		handoffRule,
 	].join("\n\n");
 }

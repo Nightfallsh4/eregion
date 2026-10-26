@@ -491,7 +491,8 @@ export function validateVerificationHandoff(handoff: PhaseHandoff): void {
 	}
 }
 
-export function validateReviewHandoff(handoff: PhaseHandoff): void {
+export function validateReviewHandoff(handoff: PhaseHandoff, options: { requireCommit?: boolean } = {}): void {
+	const requireCommit = options.requireCommit ?? true;
 	if (handoff.phase !== "review") throw new Error("Reviewer handoff must declare phase=review");
 	if (handoff.status !== "pass" && handoff.status !== "fail") throw new Error("Reviewer handoff must include status=pass or status=fail");
 	if (!handoff.reviewedAcceptanceCriteria?.length) throw new Error("Reviewer handoff must include acceptance-criteria evidence");
@@ -501,10 +502,18 @@ export function validateReviewHandoff(handoff: PhaseHandoff): void {
 	if (new Set(ids).size !== ids.length) throw new Error("Reviewer issues must have unique stable ids");
 	if (handoff.status === "pass") {
 		if (handoff.testRuns.some((run) => run.exitCode !== 0)) throw new Error("Passing Reviewer handoff must contain only successful quality runs");
-		if (!handoff.commitSha?.trim()) throw new Error("Passing Reviewer handoff must include the final commit SHA");
+		if (requireCommit && !handoff.commitSha?.trim()) throw new Error("Passing Reviewer handoff must include the final commit SHA");
+		// A read-only review has not been through Pi's final quality gate, so it cannot have committed.
+		if (!requireCommit && handoff.commitSha?.trim()) throw new Error("Read-only Reviewer handoff must not report a commit SHA before finalization");
 	} else if (!handoff.issues?.length) {
 		throw new Error("Failed Reviewer handoff must include at least one actionable issue");
 	}
+}
+
+/** The Claude Reviewer's separate commit-finalization turn: it only reports the commit it created. */
+export function validateReviewFinalizeHandoff(handoff: PhaseHandoff): void {
+	if (handoff.phase !== "review-finalize") throw new Error("Reviewer finalization handoff must declare phase=review-finalize");
+	if (!handoff.commitSha?.trim()) throw new Error("Reviewer finalization handoff must include the final commit SHA");
 }
 
 export function isVerificationHandoff(handoff: PhaseHandoff): boolean {

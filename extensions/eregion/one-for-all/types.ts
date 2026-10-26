@@ -125,7 +125,7 @@ export interface GetDocsRequestRecord {
 }
 
 export interface PhaseHandoff {
-	phase: "design" | "plan" | "build" | "test" | "review" | "documentation" | "get-docs";
+	phase: "design" | "plan" | "build" | "test" | "review" | "review-finalize" | "documentation" | "get-docs";
 	iteration: number;
 	summary: string;
 	artifacts: ArtifactEntry[];
@@ -154,7 +154,7 @@ export interface PhaseHandoff {
 	reviewedAcceptanceCriteria?: string[];
 	/** Review-only concise result of the Reviewer-owned Git diff inspection. */
 	gitDiffSummary?: string;
-	/** Commit created by a passing Reviewer after all review checks pass. */
+	/** Commit created by the Reviewer: on a Pi review pass, or on the Claude `review-finalize` turn. */
 	commitSha?: string;
 	completedAt: number;
 	/** Iteration budget cycle used to distinguish a reset/resumed run from older handoffs. */
