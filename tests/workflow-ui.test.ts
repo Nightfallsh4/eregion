@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -493,3 +494,103 @@ for (const [command, args, resume] of [
 		for (const notice of notices) assertSafeLine(notice.text);
 	});
 }
+
+function fakeVersionBinary(directory: string): string {
+	const bin = path.join(directory, "fake-claude.mjs");
+	// Project quality config lets the run reach executor resolution; the fake CLI only answers --version.
+	fs.mkdirSync(path.join(directory, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(directory, ".pi", "quality.json"), JSON.stringify({ commands: { ok: "true" }, required: ["ok"] }));
+	// A PATH holding only git: review workflows read HEAD, and Pi children must not be spawnable.
+	fs.mkdirSync(path.join(directory, "only-git"), { recursive: true });
+	fs.symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), path.join(directory, "only-git", "git"));
+	execFileSync("git", ["init", "-q"], { cwd: directory });
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"], { cwd: directory });
+	fs.writeFileSync(bin, `#!${process.execPath}\nif (process.argv.includes("--version")) console.log("2.1.310-fake");\n`);
+	fs.chmodSync(bin, 0o755);
+	return bin;
+}
+
+async function withProviderEnv<T>(bin: string, body: () => Promise<T>): Promise<T> {
+	const previous = { CLAUDE_CODE_BIN: process.env.CLAUDE_CODE_BIN, PBT_FLOW_HERDR: process.env.PBT_FLOW_HERDR, PATH: process.env.PATH };
+	process.env.CLAUDE_CODE_BIN = bin;
+	process.env.PBT_FLOW_HERDR = "off";
+	// Pi children cannot spawn, so the run stops fast after executor topology is persisted.
+	process.env.PATH = path.join(path.dirname(bin), "only-git");
+	try { return await body(); } finally {
+		for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+	}
+}
+
+for (const [command, workflowId] of [["pbt", "pbt-simple"], ["dpbt", "dpbt"], ["pbr", "pbr-simple"], ["dpbr", "dpbr"], ["b", "b"], ["flow pbt-simple", "pbt-simple"]] as const) {
+	test(`/${command} --provider flags select executors for one new run and are stripped from the request`, async (t) => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-flags-"));
+		t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+		const { ctx, notices } = makeContext(cwd);
+		const { pi, commands } = makeAPI();
+		oneForAllExtension(pi);
+		const [name, ...rest] = command.split(" ");
+		await withProviderEnv(fakeVersionBinary(cwd), () => commands.get(name!)!.handler([...rest, "--provider", "claude", "--provider-reviewer", "pi", "--provider-get-docs", "pi", "add", "feature"].join(" "), ctx));
+		assert.deepEqual(notices.filter((notice) => /Usage/.test(notice.text)), []);
+		const state = listStates(cwd)[0]!;
+		assert.equal(state.workflowId, workflowId);
+		assert.equal(state.request, "add feature");
+		assert.equal(state.agentExecutors?.builder, "claude");
+		assert.equal(state.agentExecutors?.reviewer, "pi");
+		assert.equal(state.agentExecutors?.getDocs, "pi");
+		assert.equal(state.claudeCliVersion, "2.1.310-fake");
+	});
+}
+
+test("provider flags coexist with --interactive and --docs", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-flags-mix-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const { ctx } = makeContext(cwd);
+	const { pi, commands } = makeAPI();
+	oneForAllExtension(pi);
+	await withProviderEnv(fakeVersionBinary(cwd), () => commands.get("pbt")!.handler("--interactive --provider claude --provider-tester pi --docs add feature", ctx));
+	const state = listStates(cwd)[0]!;
+	assert.equal(state.interactive, true);
+	assert.equal(state.documentationRequested, true);
+	assert.equal(state.request, "add feature");
+	assert.equal(state.agentExecutors?.planner, "claude");
+	assert.equal(state.agentExecutors?.tester, "pi");
+});
+
+for (const [command, args] of [
+	["pbt", "--provider gemini add feature"],
+	["pbt", "--provider add feature"],
+	["pbt", "--provider-tester"],
+	["dpbt", "--provider-wizard claude add feature"],
+	["pbr", "--provider-reviewer openai add feature"],
+	["dpbr", "--provider-docs claude add feature"],
+	["b", "--provider-builder claude --provider-builder pi add feature"],
+	["flow", "pbt-simple --provider= claude add feature"],
+] as const) {
+	test(`/${command} ${args} is rejected with usage and starts nothing`, async (t) => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-flags-bad-"));
+		t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+		const { ctx, notices } = makeContext(cwd);
+		const { pi, commands } = makeAPI();
+		oneForAllExtension(pi);
+		await commands.get(command)!.handler(args, ctx);
+		assert.equal(listStates(cwd).length, 0);
+		assert.match(notices.at(-1)!.text, /Usage: .*--provider pi\|claude.*--provider-<role> pi\|claude/s);
+	});
+}
+
+test("pbt_start exposes provider and per-role provider parameters and applies them to the new run", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-tool-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const tools = new Map<string, { parameters: { properties: Record<string, unknown> }; execute(...args: unknown[]): Promise<{ details: WorkflowState }> }>();
+	const { pi } = makeAPI();
+	(pi as unknown as { registerTool(tool: never): void }).registerTool = (tool) => tools.set((tool as { name: string }).name, tool);
+	oneForAllExtension(pi);
+	const tool = tools.get("pbt_start")!;
+	for (const key of ["provider", "providerDesigner", "providerPlanner", "providerBuilder", "providerTester", "providerReviewer", "providerDocumentation", "providerGetDocs"]) {
+		assert.ok(key in tool.parameters.properties, `${key} is a pbt_start parameter`);
+	}
+	const { ctx } = makeContext(cwd);
+	const result = await withProviderEnv(fakeVersionBinary(cwd), () => tool.execute("id", { request: "add feature", provider: "claude", providerTester: "pi" }, undefined, undefined, ctx));
+	assert.equal(result.details.agentExecutors?.planner, "claude");
+	assert.equal(result.details.agentExecutors?.tester, "pi");
+});

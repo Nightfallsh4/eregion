@@ -296,3 +296,19 @@ test("PBT/DPBT and review-independent orchestrators pass role execution and sess
 	assert.match(build, /applyResolvedExecution\(/);
 	assert.match(read("documentation.ts"), /execution: executionForRole\(state, "documentation"\)/);
 });
+
+test("resuming a run ignores provider overrides and keeps its persisted topology", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-resume-overrides-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin } = fakeClaude(directory);
+	configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "claude" } });
+	const { pi, ctx } = stubContext(directory);
+	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" }, async () => {
+		const initial = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, undefined, false, "b", undefined, false, undefined, { default: "pi" });
+		assert.equal(initial.agentExecutors?.builder, "pi", "a new run honours the override");
+		initial.handoffs = [];
+		initial.status = "failed";
+		const resumed = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, initial, false, "b", undefined, false, undefined, { default: "claude" });
+		assert.equal(resumed.agentExecutors?.builder, "pi", "a resume ignores overrides");
+	});
+});

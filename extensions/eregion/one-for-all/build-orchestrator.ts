@@ -18,7 +18,7 @@ import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
 import { activeRuns, applyResolvedExecution, createRunId, recordAgentSession, saveState } from "./state.js";
-import { executionForRole, resolveExecution, type AgentSessionRecord } from "./execution.js";
+import { executionForRole, resolveExecution, type AgentSessionRecord, type ExecutionOverrides } from "./execution.js";
 import { probeClaudeCli } from "./claude-subagent.js";
 import { resolveWorkflow } from "./workflows.js";
 import type { ProgressEvent, QualityRun, RunControl, WorkflowState } from "./types.js";
@@ -51,6 +51,7 @@ export async function runBuildWorkflow(
 	models?: SubagentModels,
 	documentationRequested = false,
 	efforts?: SubagentEfforts,
+	overrides?: ExecutionOverrides,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const resumed = Boolean(resumeState);
@@ -156,7 +157,7 @@ export async function runBuildWorkflow(
 	};
 	// A resumed workflow must use its recorded topology. Legacy state with no executor
 	// fields resolves to Pi in executionForRole(), rather than adopting a changed config.
-	if (!resumed) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}), probeClaudeCli);
+	if (!resumed) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides), probeClaudeCli);
 	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
 	state.latestOutput = builderModel
 		? `Builder (${herdrTui ? "Herdr TUI tab" : "headless"}): ${builderModel}; effort: ${builderEffort}`

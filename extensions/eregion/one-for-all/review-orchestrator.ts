@@ -9,11 +9,14 @@ import { appendProgress } from "./progress.js";
 import { readQualityConfig, runQualityCommand, type QualityConfig } from "./quality.js";
 import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
-import { activeRuns, assertAcceptanceCriteria, createRunId, saveState } from "./state.js";
+import { activeRuns, applyResolvedExecution, assertAcceptanceCriteria, createRunId, saveState } from "./state.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels } from "./subagent.js";
 import type { PhaseHandoff, ProgressEvent, QualityRun, RunControl, TestIssue, WorkflowState } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { askClarifications, updateUI } from "./ui.js";
+import { probeClaudeCli } from "./claude-subagent.js";
+import { resolveExecution, type ExecutionOverrides } from "./execution.js";
+import { resolveWorkflow } from "./workflows.js";
 import { projectAgentPath } from "../package-paths.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
@@ -45,6 +48,7 @@ export async function runReviewWorkflow(
 	useDesignReview = false,
 	models?: SubagentModels,
 	efforts?: SubagentEfforts,
+	overrides?: ExecutionOverrides,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const runId = resumeState?.runId || createRunId();
@@ -67,6 +71,8 @@ export async function runReviewWorkflow(
 	const herdrTui = isHerdrTuiEnabled();
 	state.agentModels = agentModels;
 	state.agentEfforts = agentEfforts;
+	// Persist the executor topology for a new run; a resume keeps what it recorded.
+	if (!resumeState) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides), probeClaudeCli);
 	const baselineHead = gitHead(cwd);
 	const progress = (agentName: "planner" | "builder" | "reviewer" | "getDocs", phase: string) => ({ agentName, phase, effort: agentEfforts[agentName], permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
 	const workflowPrefix = useDesignReview ? "dpbr" : "pbr";
