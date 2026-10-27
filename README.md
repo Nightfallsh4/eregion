@@ -172,9 +172,12 @@ in `state.json`; a resume keeps them and ignores later flags.
 
 Behaviour to know:
 
-- **Foreground.** Each Claude turn is a foreground streaming process, so Pi shows
-  live progress, enforces timeout and `/…-stop`, and owns the next transition.
-  There are no background Claude agents.
+- **Foreground.** Outside Herdr, Claude uses Pi's foreground streaming runner.
+  Inside an enabled Herdr parent, Claude roles run as the real interactive
+  `claude` terminal in their own Herdr tabs—not a JSON mirror or background
+  agent. You may type directly in that durable Claude session; Pi waits for it
+  to become idle and consume a valid phase handoff before automatically moving
+  the workflow on.
 - **Durable sessions.** The first turn creates a Claude session ID per role; later
   repair turns and workflow resumes start a new process with `--resume <id>` on
   that same conversation. `/…-cleanup` removes Eregion's local Claude event and
