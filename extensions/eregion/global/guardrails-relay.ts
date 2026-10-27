@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSyn
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "./guardrail-policy.js";
 
 export const GUARDRAIL_CHOICES = [
 	"Allow this once",
@@ -18,6 +19,7 @@ export const GUARDRAIL_CHOICES = [
 export type GuardrailChoice = typeof GUARDRAIL_CHOICES[number];
 export const GUARDRAIL_RELAY_ENV = "EREGION_GUARDRAILS_RELAY";
 export interface GuardrailRelayEndpoint { socketPath: string; token: string }
+export interface InteractiveClaudePermissionRequest { toolName: string; toolInput: unknown; cwd: string; workflow: string; role: string; phase: string }
 type DialogContext = Pick<ExtensionContext, "hasUI" | "ui" | "signal">;
 
 // One queue for the parent process, including parallel builder/tester requests.
@@ -123,9 +125,28 @@ export async function startGuardrailRelay(options: {
 			clearTimeout(handshakeTimer);
 			try {
 				const payload = JSON.parse(buffer.split("\n")[0]);
-				if (closed || payload.token !== endpoint.token || typeof payload.title !== "string") { socket.destroy(); return; }
-				void selectGuardrailPermission(options.ctx, `${options.label}\nGuardrails permission\n\n${payload.title}`, request.signal)
-					.then((choice) => { if (!socket.destroyed) socket.end(JSON.stringify({ choice }) + "\n"); })
+				if (closed || payload.token !== endpoint.token) { socket.destroy(); return; }
+				if (typeof payload.title === "string") {
+					void selectGuardrailPermission(options.ctx, `${options.label}\nGuardrails permission\n\n${payload.title}`, request.signal)
+						.then((choice) => { if (!socket.destroyed) socket.end(JSON.stringify({ choice }) + "\n"); })
+						.catch(() => socket.destroy());
+					return;
+				}
+				const interactive = payload.interactiveClaude as InteractiveClaudePermissionRequest | undefined;
+				if (!interactive || typeof interactive.toolName !== "string" || !interactive.toolInput || typeof interactive.toolInput !== "object" || Array.isArray(interactive.toolInput) || typeof interactive.cwd !== "string") { socket.destroy(); return; }
+				const input = interactive.toolInput as Record<string, unknown>;
+				const map: Record<string, { tool: GuardrailTool; keys: string[] }> = { Read: { tool: "read", keys: ["file_path", "path"] }, Write: { tool: "write", keys: ["file_path", "path"] }, Edit: { tool: "edit", keys: ["file_path", "path"] }, MultiEdit: { tool: "edit", keys: ["file_path", "path"] }, Bash: { tool: "bash", keys: ["command"] }, LS: { tool: "ls", keys: ["path"] }, Grep: { tool: "grep", keys: ["path"] }, Glob: { tool: "find", keys: ["path"] } };
+				const mapping = map[interactive.toolName];
+				const raw = mapping?.keys.map((key) => input[key]).find((value) => typeof value === "string") as string | undefined;
+				const classified = mapping ? classifyGuardrailRequest(mapping.tool === "bash" ? { tool: "bash", command: raw } : { tool: mapping.tool, path: raw }, interactive.cwd) : null;
+				const guardrail: GuardrailRequest = classified || { operation: `Claude ${interactive.toolName} request`, check: null, context: [] };
+				const title = `${interactive.workflow}\n${interactive.role} · ${interactive.phase}\nClaude permission\n\n${renderGuardrailPrompt(guardrail, interactive.cwd)}`;
+				void selectGuardrailPermission(options.ctx, title, request.signal, ["Allow this once", "Reject", "Reject and stop execution"])
+					.then((choice) => {
+						const outcome = applyGuardrailChoice(choice, guardrail, interactive.cwd);
+						const decision = outcome.allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: outcome.reason || "Denied by Pi guardrails", ...(outcome.stop ? { interrupt: true } : {}) };
+						if (!socket.destroyed) socket.end(JSON.stringify({ decision }) + "\n");
+					})
 					.catch(() => socket.destroy());
 			} catch { socket.destroy(); }
 		});

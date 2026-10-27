@@ -155,6 +155,22 @@ export async function herdrPaneInterrupt(paneId: string): Promise<void> {
 	}
 }
 
+/** Start a real interactive Claude Code terminal in an existing Herdr pane. */
+export async function herdrClaudeStart(options: {
+	name: string;
+	paneId: string;
+	claudeArgs: string[];
+	timeoutMs?: number;
+	signal?: AbortSignal;
+}): Promise<HerdrAgentInfo> {
+	const timeoutMs = options.timeoutMs ?? 60_000;
+	const response = await herdrCommand(
+		["agent", "start", options.name, "--kind", "claude", "--pane", options.paneId, "--timeout", String(timeoutMs), "--", ...options.claudeArgs],
+		{ signal: options.signal, killAfterMs: timeoutMs + 30_000 },
+	);
+	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
+}
+
 /** Start a pi TUI agent in an existing shell pane and wait until it is ready. */
 export async function herdrAgentStart(options: {
 	name: string;

@@ -149,7 +149,7 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 	});
 });
 
-test("runSubagent mirrors Claude in one reusable Herdr terminal while Pi owns the session", async (t) => {
+test("runSubagent starts an actual interactive Claude Herdr agent while Pi owns permissions", async (t) => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-herdr-claude-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
@@ -160,29 +160,38 @@ test("runSubagent mirrors Claude in one reusable Herdr terminal while Pi owns th
 printf '%s\\n' "$*" >> ${JSON.stringify(herdrCalls)}
 case "$1 $2" in
   'tab create') printf '%s\\n' '{"result":{"tab":{"tab_id":"claude-tab"},"root_pane":{"pane_id":"claude-pane"}}}' ;;
-  *) printf '%s\\n' '{"result":{}}' ;;
+  'agent prompt')
+    task="$4"
+    handoff=$(printf '%s' "$task" | sed -n 's/.* to \\([^ ]*\\.handoff\\.json\\).*/\\1/p')
+    nonce=$(printf '%s' "$task" | sed -n 's/.*"nonce":"\\([^"]*\\)".*/\\1/p')
+    mkdir -p "$(dirname "$handoff")"
+    printf '{"nonce":"%s","handoff":{"phase":"build","summary":"interactive fake"}}' "$nonce" > "$handoff"
+    printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  *) printf '%s\\n' '{"result":{"agent":{}}}' ;;
 esac
 `);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
 	const records: any[] = [];
 	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_STDERR: "fixture Claude diagnostic", PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
 		const first = await runSubagent(
-			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, onSession: (record: unknown) => records.push(record) }) as never,
+			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, permissionContext: { hasUI: true, signal: new AbortController().signal, ui: { select: async () => "Reject" } }, onSession: (record: unknown) => records.push(record) }) as never,
 		);
 		assert.equal(first.exitCode, 0);
 		const session = records.at(-1);
 		assert.equal(session.herdrTabId, "claude-tab");
 		const second = await runSubagent(
-			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, onSession: (record: unknown) => records.push(record) }) as never,
+			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, permissionContext: { hasUI: true, signal: new AbortController().signal, ui: { select: async () => "Reject" } }, onSession: (record: unknown) => records.push(record) }) as never,
 		);
 		assert.equal(second.exitCode, 0);
 	});
 	const log = fs.readFileSync(herdrCalls, "utf8");
 	assert.equal((log.match(/^tab create/gm) || []).length, 1);
-	assert.equal((log.match(/^pane run claude-pane/gm) || []).length, 2);
-	assert.match(log, /tail -n \+1 -f/);
-	assert.match(fs.readFileSync(path.join(directory, "run", "claude-builder.events.jsonl"), "utf8"), /fixture Claude diagnostic/);
-	assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 2);
+	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 2);
+	assert.match(log, /--resume [0-9a-f-]+/i);
+	assert.equal((log.match(/^agent prompt /gm) || []).length, 2);
+	assert.doesNotMatch(log, /--print|--background|--bg/);
+	assert.equal(fs.existsSync(path.join(directory, "run", "claude-builder.events.jsonl")), false);
+	assert.equal(fs.existsSync(calls), false);
 });
 
 function stubContext(cwd: string) {

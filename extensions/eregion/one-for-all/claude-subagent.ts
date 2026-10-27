@@ -7,7 +7,9 @@ import type { ResolvedRoleExecution, AgentSessionRecord } from "./execution.js";
 import { encodeClaudeControlError, encodeClaudeControlResponse, encodeClaudeUserPrompt, parseClaudeControlRequest, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue, type ClaudeControlRequest, type ClaudePermissionResponse } from "./claude-protocol.js";
 import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "../global/guardrail-policy.js";
 import { selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
-import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename } from "./herdr.js";
+import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt } from "./herdr.js";
+import { createClaudeInteractivePhaseArtifacts, readClaudeInteractiveHandoff } from "./claude-interactive.js";
+import { startGuardrailRelay } from "../global/guardrails-relay.js";
 
 const TIMEOUT_MS = 30 * 60_000;
 /** Claude grants are always one-shot: durable session/project/global policy is never changed on Claude's behalf. */
@@ -135,8 +137,58 @@ async function startVisibleClaudeMirror(options: ClaudeSubagentOptions, journalP
 	}
 }
 
+async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Promise<AgentResult> {
+	const result = emptyResult();
+	if (!options.tui || !options.permissionContext?.hasUI) {
+		result.errorMessage = "Visible interactive Claude requires the parent Pi permission UI";
+		return result;
+	}
+	const cliVersion = probeClaudeCli();
+	const sessionId = options.execution.session?.sessionId || randomUUID();
+	const suffix = options.tui.runId.split("-").at(-1) || options.tui.runId;
+	const agentName = options.execution.session?.herdrAgentName || `${options.tui.workflowPrefix || "pbt"}-${options.tui.agentKey}-${suffix}`;
+	const label = `${options.tui.tabLabel} ${suffix}`;
+	const runDirectory = path.dirname(options.activityLogPath);
+	const emit = (event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">) => options.onProgress?.({ timestamp: Date.now(), agent: options.agentName, phase: options.phase, ...event });
+	const relay = await startGuardrailRelay({ ctx: options.permissionContext, label: `${options.permissionWorkflow || "PBT"} · ${options.agentName} · ${options.phase}`, signal: options.signal });
+	const artifacts = createClaudeInteractivePhaseArtifacts({ runDirectory, endpoint: relay.endpoint, cwd: options.cwd, workflow: options.permissionWorkflow || "PBT", role: options.role || options.agentName, phase: options.phase });
+	let tabId = options.execution.session?.herdrTabId;
+	let paneId = options.execution.session?.herdrPaneId;
+	const checkpoint = (status: AgentSessionRecord["status"]) => options.onSession?.({ provider: "claude", role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, herdrAgentName: agentName, herdrTabId: tabId, herdrPaneId: paneId, updatedAt: Date.now() });
+	try {
+		const args = ["--append-system-prompt-file", options.agentPath, "--settings", artifacts.settingsPath, "--permission-mode", "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
+		const existing = await herdrAgentGet(agentName);
+		if (existing?.pane_id) { tabId = existing.tab_id; paneId = existing.pane_id; }
+		if (!paneId) {
+			const tab = await herdrTabCreate({ cwd: options.cwd, label, signal: options.signal });
+			tabId = tab.tabId; paneId = tab.paneId;
+		}
+		if (!existing?.pane_id) await herdrClaudeStart({ name: agentName, paneId, claudeArgs: args, signal: options.signal });
+		checkpoint("running");
+		await herdrTabRename(tabId!, `⟳ ${label}`);
+		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;
+		const settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
+		if (settled.agent_status === "blocked") throw new Error("Interactive Claude is blocked; Pi permission bridge denied or could not answer a request");
+		await new Promise((resolve) => setTimeout(resolve, 750));
+		result.output = readClaudeInteractiveHandoff(artifacts.handoffPath, artifacts.nonce);
+		result.exitCode = 0;
+		checkpoint("completed");
+		await herdrTabRename(tabId!, `✓ ${label}`);
+		emit({ kind: "completed", message: `interactive Claude settled in Herdr tab ${tabId}` });
+	} catch (error) {
+		result.errorMessage = error instanceof Error ? error.message : String(error);
+		result.exitCode = 1;
+		checkpoint(options.signal.aborted ? "aborted" : "failed");
+		if (agentName) await herdrAgentInterrupt(agentName);
+		if (tabId) await herdrTabRename(tabId, `✗ ${label}`);
+		emit({ kind: "failed", message: result.errorMessage });
+	} finally { artifacts.cleanup(); relay.close(); }
+	return result;
+}
+
 export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise<AgentResult> {
 	if (options.execution.executor !== "claude" || !options.execution.claude) throw new Error("Claude subagent requires resolved Claude execution options");
+	if (options.tui) return runInteractiveClaudeSubagent(options);
 	const cliVersion = probeClaudeCli();
 	const sessionId = options.execution.session?.sessionId || randomUUID();
 	const emit = (event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">) => options.onProgress?.({ timestamp: Date.now(), agent: options.agentName, phase: options.phase, ...event });
