@@ -161,12 +161,15 @@ printf '%s\\n' "$*" >> ${JSON.stringify(herdrCalls)}
 case "$1 $2" in
   'tab create') printf '%s\\n' '{"result":{"tab":{"tab_id":"claude-tab"},"root_pane":{"pane_id":"claude-pane"}}}' ;;
   'agent prompt')
+    marker=${JSON.stringify(path.join(directory, "trust-prompt-seen"))}
+    if [ ! -f "$marker" ]; then touch "$marker"; printf '%s\\n' '{"result":{"agent":{"agent_status":"blocked"}}}'; exit 0; fi
     task="$4"
     handoff=$(printf '%s' "$task" | sed -n 's/.* to \\([^ ]*\\.handoff\\.json\\).*/\\1/p')
     nonce=$(printf '%s' "$task" | sed -n 's/.*"nonce":"\\([^"]*\\)".*/\\1/p')
     mkdir -p "$(dirname "$handoff")"
     printf '{"nonce":"%s","handoff":{"phase":"build","summary":"interactive fake"}}' "$nonce" > "$handoff"
     printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  'agent wait') printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
   *) printf '%s\\n' '{"result":{"agent":{}}}' ;;
 esac
 `);
@@ -188,7 +191,8 @@ esac
 	assert.equal((log.match(/^tab create/gm) || []).length, 1);
 	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 2);
 	assert.match(log, /--resume [0-9a-f-]+/i);
-	assert.equal((log.match(/^agent prompt /gm) || []).length, 2);
+	assert.equal((log.match(/^agent wait /gm) || []).length, 1);
+	assert.equal((log.match(/^agent prompt /gm) || []).length, 3);
 	assert.doesNotMatch(log, /--print|--background|--bg/);
 	assert.equal(fs.existsSync(path.join(directory, "run", "claude-builder.events.jsonl")), false);
 	assert.equal(fs.existsSync(calls), false);

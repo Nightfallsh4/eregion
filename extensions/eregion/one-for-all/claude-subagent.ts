@@ -7,7 +7,7 @@ import type { ResolvedRoleExecution, AgentSessionRecord } from "./execution.js";
 import { encodeClaudeControlError, encodeClaudeControlResponse, encodeClaudeUserPrompt, parseClaudeControlRequest, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue, type ClaudeControlRequest, type ClaudePermissionResponse } from "./claude-protocol.js";
 import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "../global/guardrail-policy.js";
 import { selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
-import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt } from "./herdr.js";
+import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt, herdrAgentWait } from "./herdr.js";
 import { createClaudeInteractivePhaseArtifacts, readClaudeInteractiveHandoff } from "./claude-interactive.js";
 import { startGuardrailRelay } from "../global/guardrails-relay.js";
 
@@ -167,8 +167,13 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		checkpoint("running");
 		await herdrTabRename(tabId!, `⟳ ${label}`);
 		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;
-		const settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
-		if (settled.agent_status === "blocked") throw new Error("Interactive Claude is blocked; Pi permission bridge denied or could not answer a request");
+		let settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
+		if (settled.agent_status === "blocked") {
+			emit({ kind: "started", message: "Claude is waiting for workspace trust in its Herdr terminal. Approve it there once; Pi will resend this phase automatically." });
+			await herdrAgentWait({ name: agentName, timeoutMs: TIMEOUT_MS, signal: options.signal });
+			settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
+			if (settled.agent_status === "blocked") throw new Error("Interactive Claude remained blocked after workspace-trust recovery; inspect its Herdr terminal");
+		}
 		await new Promise((resolve) => setTimeout(resolve, 750));
 		result.output = readClaudeInteractiveHandoff(artifacts.handoffPath, artifacts.nonce);
 		result.exitCode = 0;

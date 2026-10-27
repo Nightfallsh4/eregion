@@ -204,6 +204,19 @@ export async function herdrAgentPromptWait(options: {
 	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
 }
 
+/** Wait for an already-running agent to return to a lifecycle state. */
+export async function herdrAgentWait(options: {
+	name: string;
+	timeoutMs: number;
+	signal?: AbortSignal;
+}): Promise<HerdrAgentInfo> {
+	const response = await herdrCommand(
+		["agent", "wait", options.name, "--until", "idle", "--timeout", String(options.timeoutMs)],
+		{ signal: options.signal, killAfterMs: options.timeoutMs + 30_000 },
+	);
+	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
+}
+
 /** Look up a live agent by name; undefined when no such agent exists. */
 export async function herdrAgentGet(name: string): Promise<HerdrAgentInfo | undefined> {
 	try {
