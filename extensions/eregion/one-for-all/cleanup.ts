@@ -24,7 +24,7 @@ export interface CleanupResult {
  */
 export async function cleanupRunResources(cwd: string, state: WorkflowState): Promise<CleanupResult> {
 	const warnings: string[] = [];
-	const tabsClosed = await closeHerdrTabsForRun(state.runId, warnings);
+	const tabsClosed = await closeHerdrTabsForRun(state, warnings);
 	const runDir = runDirectory(cwd, state.runId);
 	if (state.design) stopDesignPreviewServer(state.design.previewDir);
 	let sessionsRemoved = 0;
@@ -57,13 +57,17 @@ export async function cleanupRunResources(cwd: string, state: WorkflowState): Pr
 	return { runId: state.runId, tabsClosed, sessionsRemoved, warnings };
 }
 
-async function closeHerdrTabsForRun(runId: string, warnings: string[]): Promise<number> {
+async function closeHerdrTabsForRun(state: WorkflowState, warnings: string[]): Promise<number> {
 	// Cleanup is intentionally independent of PBT_FLOW_HERDR: a user may turn
 	// that setting off after a run and still need to remove its old tabs.
 	if (process.env.HERDR_ENV !== "1" && !process.env.HERDR_WORKSPACE_ID) return 0;
-	const suffix = runId.split("-").at(-1) || runId;
+	const suffix = state.runId.split("-").at(-1) || state.runId;
 	const agentNames = new Set(["pbt", "dpbt", "pbr", "dpbr", "b"].flatMap((prefix) => ["designer", "planner", "builder", "tester", "tester-verification", "reviewer", "documentation", "get-docs"].map((key) => `${prefix}-${key}-${suffix}`)));
-	const tabIds = new Set<string>();
+	const tabIds = new Set<string>(
+		Object.values(state.agentSessions || {})
+			.map((session) => session.herdrTabId)
+			.filter((tabId): tabId is string => typeof tabId === "string"),
+	);
 	const workspaceId = process.env.HERDR_WORKSPACE_ID;
 
 	try {

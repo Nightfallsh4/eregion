@@ -132,6 +132,29 @@ export async function herdrTabCreate(options: {
 	return { tabId, paneId };
 }
 
+/** Run a shell command in a generic Herdr pane. The caller owns the command lifecycle. */
+export async function herdrPaneRun(options: {
+	paneId: string;
+	command: string[];
+	signal?: AbortSignal;
+	timeoutMs?: number;
+}): Promise<void> {
+	const timeoutMs = options.timeoutMs ?? 30_000;
+	await herdrCommand(["pane", "run", options.paneId, ...options.command], {
+		signal: options.signal,
+		killAfterMs: timeoutMs,
+	});
+}
+
+/** Best-effort interrupt for a generic pane command, such as a journal tail. */
+export async function herdrPaneInterrupt(paneId: string): Promise<void> {
+	try {
+		await herdrCommand(["pane", "send-keys", paneId, "C-c"], { killAfterMs: 10_000 });
+	} catch {
+		// A closed/replaced tab is handled by its caller opening a replacement.
+	}
+}
+
 /** Start a pi TUI agent in an existing shell pane and wait until it is ready. */
 export async function herdrAgentStart(options: {
 	name: string;

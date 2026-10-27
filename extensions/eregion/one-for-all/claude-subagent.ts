@@ -7,6 +7,7 @@ import type { ResolvedRoleExecution, AgentSessionRecord } from "./execution.js";
 import { encodeClaudeControlError, encodeClaudeControlResponse, encodeClaudeUserPrompt, parseClaudeControlRequest, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue, type ClaudeControlRequest, type ClaudePermissionResponse } from "./claude-protocol.js";
 import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "../global/guardrail-policy.js";
 import { selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
+import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename } from "./herdr.js";
 
 const TIMEOUT_MS = 30 * 60_000;
 /** Claude grants are always one-shot: durable session/project/global policy is never changed on Claude's behalf. */
@@ -30,6 +31,8 @@ export interface ClaudeSubagentOptions {
 	onProgress?: (event: ProgressEvent) => void;
 	onOutput?: (output: string) => void;
 	onSession?: (session: AgentSessionRecord) => void;
+	/** Optional Herdr display target. It is a read-only journal mirror, never Claude's control terminal. */
+	tui?: { runId: string; agentKey: string; tabLabel: string; workflowPrefix?: string };
 }
 
 const CLAUDE_TOOLS: Record<string, { tool: GuardrailTool; keys: string[] }> = {
@@ -97,6 +100,41 @@ function emptyResult(): AgentResult {
 	return { exitCode: 1, output: "", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 } };
 }
 
+function visibleClaudeMirrorCommand(journalPath: string, sessionId: string): string[] {
+	const header = [
+		"printf '\\033[1;36mEregion Claude Code session mirror\\033[0m\\n'",
+		`printf 'Session: %s\\n' ${JSON.stringify(sessionId)}`,
+		"printf 'Pi owns permissions, input, timeout, and cancellation. This pane is live output only.\\n\\n'",
+		`exec tail -n +1 -f -- ${JSON.stringify(journalPath)}`,
+	].join("; ");
+	return ["sh", "-lc", header];
+}
+
+async function startVisibleClaudeMirror(options: ClaudeSubagentOptions, journalPath: string, sessionId: string, emit: (event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">) => void): Promise<Pick<AgentSessionRecord, "herdrTabId" | "herdrPaneId">> {
+	if (!options.tui) return {};
+	const suffix = options.tui.runId.split("-").at(-1) || options.tui.runId;
+	const label = `${options.tui.tabLabel} ${suffix}`;
+	const existing = options.execution.session;
+	const command = visibleClaudeMirrorCommand(journalPath, sessionId);
+	try {
+		if (existing?.herdrTabId && existing.herdrPaneId) {
+			await herdrPaneInterrupt(existing.herdrPaneId);
+			await herdrPaneRun({ paneId: existing.herdrPaneId, command, signal: options.signal });
+			await herdrTabRename(existing.herdrTabId, `⟳ ${label}`);
+			emit({ kind: "started", message: `reusing Herdr Claude session tab ${existing.herdrTabId}` });
+			return { herdrTabId: existing.herdrTabId, herdrPaneId: existing.herdrPaneId };
+		}
+		const tab = await herdrTabCreate({ cwd: options.cwd, label, signal: options.signal });
+		await herdrPaneRun({ paneId: tab.paneId, command, signal: options.signal });
+		await herdrTabRename(tab.tabId, `⟳ ${label}`);
+		emit({ kind: "started", message: `opened Herdr Claude session tab ${tab.tabId}` });
+		return { herdrTabId: tab.tabId, herdrPaneId: tab.paneId };
+	} catch (error) {
+		emit({ kind: "stderr", message: `Could not open visible Herdr Claude terminal: ${error instanceof Error ? error.message : String(error)}. Claude continues under Pi control.` });
+		return {};
+	}
+}
+
 export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise<AgentResult> {
 	if (options.execution.executor !== "claude" || !options.execution.claude) throw new Error("Claude subagent requires resolved Claude execution options");
 	const cliVersion = probeClaudeCli();
@@ -104,7 +142,11 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 	const emit = (event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">) => options.onProgress?.({ timestamp: Date.now(), agent: options.agentName, phase: options.phase, ...event });
 	const journalPath = path.join(path.dirname(options.activityLogPath), `claude-${options.agentName}.events.jsonl`);
 	fs.mkdirSync(path.dirname(journalPath), { recursive: true });
-	const updateSession = (status: AgentSessionRecord["status"]) => options.onSession?.({ provider: "claude", role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, updatedAt: Date.now() });
+	// Create the file before the mirror starts: `tail` must not race the first Claude event.
+	fs.closeSync(fs.openSync(journalPath, "a"));
+	let visibleTerminal: Pick<AgentSessionRecord, "herdrTabId" | "herdrPaneId"> = {};
+	const updateSession = (status: AgentSessionRecord["status"]) => options.onSession?.({ provider: "claude", role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, ...visibleTerminal, updatedAt: Date.now() });
+	visibleTerminal = await startVisibleClaudeMirror(options, journalPath, sessionId, emit);
 	updateSession("running");
 	const result = emptyResult();
 	const args = buildClaudeSubagentArgs({ agentPath: options.agentPath, taskSchema: phaseHandoffJsonSchema(), sessionId, resume: Boolean(options.execution.session?.sessionId), claude: options.execution.claude });

@@ -103,7 +103,7 @@ process.stdin.on("data", (chunk) => {
 }
 
 function withEnv<T>(values: Record<string, string>, body: () => Promise<T>): Promise<T> {
-	// Herdr tabs are Pi-only; keep the developer's own Herdr session out of these tests.
+	// Herdr tabs are Pi-only unless a test supplies an explicit terminal descriptor.
 	values = { PBT_FLOW_HERDR: "off", ...values };
 	const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
 	Object.assign(process.env, values);
@@ -148,17 +148,39 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 	});
 });
 
-test("runSubagent runs Claude headlessly when Herdr supplied a Pi-tab descriptor", async (t) => {
+test("runSubagent mirrors Claude in one reusable Herdr terminal while Pi owns the session", async (t) => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-herdr-claude-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
-	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
-		const result = await runSubagent(
-			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "r", agentKey: "builder", tabLabel: "b build" } }) as never,
+	const herdrBin = path.join(directory, "bin");
+	const herdrCalls = path.join(directory, "herdr-calls.log");
+	fs.mkdirSync(herdrBin);
+	fs.writeFileSync(path.join(herdrBin, "herdr"), `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(herdrCalls)}
+case "$1 $2" in
+  'tab create') printf '%s\\n' '{"result":{"tab":{"tab_id":"claude-tab"},"root_pane":{"pane_id":"claude-pane"}}}' ;;
+  *) printf '%s\\n' '{"result":{}}' ;;
+esac
+`);
+	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
+	const records: any[] = [];
+	await withEnv({ CLAUDE_CODE_BIN: bin, PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
+		const first = await runSubagent(
+			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, onSession: (record: unknown) => records.push(record) }) as never,
 		);
-		assert.equal(result.exitCode, 0);
+		assert.equal(first.exitCode, 0);
+		const session = records.at(-1);
+		assert.equal(session.herdrTabId, "claude-tab");
+		const second = await runSubagent(
+			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, onSession: (record: unknown) => records.push(record) }) as never,
+		);
+		assert.equal(second.exitCode, 0);
 	});
-	assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 1);
+	const log = fs.readFileSync(herdrCalls, "utf8");
+	assert.equal((log.match(/^tab create/gm) || []).length, 1);
+	assert.equal((log.match(/^pane run claude-pane/gm) || []).length, 2);
+	assert.match(log, /tail -n \+1 -f/);
+	assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 2);
 });
 
 function stubContext(cwd: string) {

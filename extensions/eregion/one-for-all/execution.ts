@@ -22,6 +22,9 @@ export interface AgentSessionRecord {
 	lastPhase?: string;
 	status?: "running" | "completed" | "failed" | "aborted";
 	cliVersion?: string;
+	/** Best-effort Herdr mirror identity; Claude itself remains Pi-owned. */
+	herdrTabId?: string;
+	herdrPaneId?: string;
 	updatedAt: number;
 }
 

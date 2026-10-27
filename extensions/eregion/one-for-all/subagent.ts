@@ -352,6 +352,7 @@ export async function runSubagent(
       onProgress: options.onProgress,
       onOutput: options.onOutput,
       onSession: options.onSession,
+      tui: options.tui,
     });
   }
   if (!options.permissionContext) {
