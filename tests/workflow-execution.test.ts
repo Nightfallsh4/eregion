@@ -94,6 +94,7 @@ process.stdin.on("data", (chunk) => {
 	buffer += chunk;
 	if (!buffer.includes("\\n")) return;
 	const phase = process.env.CLAUDE_FAKE_PHASE || "build";
+	if (process.env.CLAUDE_FAKE_STDERR) process.stderr.write(process.env.CLAUDE_FAKE_STDERR + "\\n");
 	const out = { phase, iteration: 1, summary: "fake " + phase, artifacts: [], decisions: [] };
 	process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: id, result: JSON.stringify(out), structured_output: out, is_error: false }) + "\\n");
 });
@@ -164,7 +165,7 @@ esac
 `);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
 	const records: any[] = [];
-	await withEnv({ CLAUDE_CODE_BIN: bin, PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
+	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_STDERR: "fixture Claude diagnostic", PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
 		const first = await runSubagent(
 			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, onSession: (record: unknown) => records.push(record) }) as never,
 		);
@@ -180,6 +181,7 @@ esac
 	assert.equal((log.match(/^tab create/gm) || []).length, 1);
 	assert.equal((log.match(/^pane run claude-pane/gm) || []).length, 2);
 	assert.match(log, /tail -n \+1 -f/);
+	assert.match(fs.readFileSync(path.join(directory, "run", "claude-builder.events.jsonl"), "utf8"), /fixture Claude diagnostic/);
 	assert.equal(fs.readFileSync(calls, "utf8").trim().split("\n").length, 2);
 });
 

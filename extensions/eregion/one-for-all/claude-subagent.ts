@@ -257,7 +257,14 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 			stdout = lines.pop() || "";
 			for (const line of lines) processLine(line);
 		});
-		child.stderr.on("data", (chunk: Buffer) => { result.stderr += chunk.toString(); emit({ kind: "stderr", message: chunk.toString().slice(0, 4_000) }); });
+		child.stderr.on("data", (chunk: Buffer) => {
+			const message = sanitizeText(chunk.toString(), 4_000);
+			result.stderr += chunk.toString();
+			// The visible terminal tails this redacted journal, so Claude CLI diagnostics
+			// remain observable even when they are emitted on stderr rather than stream-json.
+			journal({ type: "stderr", message });
+			emit({ kind: "stderr", message });
+		});
 		child.on("error", (error) => { result.errorMessage = error.message; });
 		child.stdin.on("error", () => {});
 		child.on("close", (code) => {
