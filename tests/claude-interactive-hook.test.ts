@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import { createServer } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -27,4 +29,43 @@ test("creates private interactive Claude settings and accepts only its nonce-bou
 		artifacts.cleanup();
 		assert.equal(fs.existsSync(artifacts.settingsPath), false);
 	} finally { fs.rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("PermissionRequest hook translates a Pi allow decision using Claude's decision object contract", async () => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-hook-"));
+	const socketPath = path.join(directory, "relay.sock");
+	const metadataPath = path.join(directory, "metadata.json");
+	const server = createServer((socket) => {
+		let request = "";
+		socket.on("data", (chunk) => {
+			request += chunk.toString();
+			if (!request.includes("\n")) return;
+			assert.deepEqual(JSON.parse(request), {
+				token: "test-token",
+				interactiveClaude: { toolName: "Bash", toolInput: { command: "pwd" }, cwd: "/project", workflow: "PBT", role: "builder", phase: "build" },
+			});
+			socket.end(JSON.stringify({ decision: { behavior: "allow", updatedInput: { command: "pwd" } } }) + "\n");
+		});
+	});
+	try {
+		await new Promise<void>((resolve, reject) => server.listen(socketPath, () => resolve()).once("error", reject));
+		fs.writeFileSync(metadataPath, JSON.stringify({ endpoint: { socketPath, token: "test-token" }, cwd: "/project", workflow: "PBT", role: "builder", phase: "build" }));
+		const output = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+			const child = spawn(process.execPath, [path.resolve("extensions/eregion/one-for-all/claude-interactive-hook.mjs"), metadataPath]);
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+			child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+			child.on("error", reject);
+			child.on("close", (code) => resolve({ code, stdout, stderr }));
+			child.stdin.end(JSON.stringify({ tool_name: "Bash", tool_input: { command: "pwd" } }));
+		});
+		assert.equal(output.code, 0, output.stderr);
+		assert.deepEqual(JSON.parse(output.stdout), {
+			hookSpecificOutput: { decision: { behavior: "allow", updatedInput: { command: "pwd" } } },
+		});
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		fs.rmSync(directory, { recursive: true, force: true });
+	}
 });
