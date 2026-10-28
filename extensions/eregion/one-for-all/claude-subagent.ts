@@ -55,6 +55,38 @@ function sanitizeText(value: string, max = 500): string {
 	return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
+async function waitForAbortableDelay(delayMs: number, signal: AbortSignal): Promise<void> {
+	await new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(done, delayMs);
+		function done(): void { signal.removeEventListener("abort", aborted); resolve(); }
+		function aborted(): void { clearTimeout(timer); signal.removeEventListener("abort", aborted); reject(signal.reason instanceof Error ? signal.reason : new Error("Claude startup aborted")); }
+		if (signal.aborted) aborted(); else signal.addEventListener("abort", aborted, { once: true });
+	});
+}
+
+/** A newly created Herdr tab may expose its pane before Fish has reached an interactive prompt. */
+async function startClaudeWhenShellIsReady(options: {
+	name: string;
+	paneId: string;
+	claudeArgs: string[];
+	signal: AbortSignal;
+	onRetry?: (attempt: number) => void;
+}): Promise<void> {
+	const maxAttempts = 7;
+	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		if (options.signal.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Claude startup aborted");
+		try {
+			await herdrClaudeStart(options);
+			return;
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (!/not an available shell|available shell/i.test(message) || attempt === maxAttempts) throw error;
+			options.onRetry?.(attempt);
+			await waitForAbortableDelay(Math.min(250 * 2 ** (attempt - 1), 2_000), options.signal);
+		}
+	}
+}
+
 function describeClaudeInput(input: Record<string, unknown>): string {
 	return sanitizeText(JSON.stringify(redactClaudeValue(input)) ?? "");
 }
@@ -171,7 +203,13 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 			const tab = await herdrTabCreate({ cwd: options.cwd, label, signal: options.signal });
 			tabId = tab.tabId; paneId = tab.paneId;
 		}
-		if (!existing?.pane_id) await herdrClaudeStart({ name: agentName, paneId, claudeArgs: args, signal: options.signal });
+		if (!existing?.pane_id) await startClaudeWhenShellIsReady({
+			name: agentName,
+			paneId,
+			claudeArgs: args,
+			signal: options.signal,
+			onRetry: (attempt) => emit({ kind: "started", message: `waiting for Herdr shell readiness before starting Claude (retry ${attempt}/7)` }),
+		});
 		checkpoint("running");
 		await herdrTabRename(tabId!, `⟳ ${label}`);
 		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;

@@ -160,6 +160,10 @@ test("runSubagent starts an actual interactive Claude Herdr agent while Pi owns 
 printf '%s\\n' "$*" >> ${JSON.stringify(herdrCalls)}
 case "$1 $2" in
   'tab create') printf '%s\\n' '{"result":{"tab":{"tab_id":"claude-tab"},"root_pane":{"pane_id":"claude-pane"}}}' ;;
+  'agent start')
+    marker=${JSON.stringify(path.join(directory, "shell-readiness-seen"))}
+    if [ ! -f "$marker" ]; then touch "$marker"; printf '%s\\n' '{"error":{"message":"agent target pane claude-pane is not an available shell"}}' >&2; exit 1; fi
+    printf '%s\\n' '{"result":{"agent":{}}}' ;;
   'agent prompt')
     marker=${JSON.stringify(path.join(directory, "trust-prompt-seen"))}
     if [ ! -f "$marker" ]; then touch "$marker"; printf '%s\\n' '{"result":{"agent":{"agent_status":"blocked"}}}'; exit 0; fi
@@ -190,7 +194,7 @@ esac
 	const log = fs.readFileSync(herdrCalls, "utf8");
 	// The recorded tab/pane is stale when its Claude agent no longer exists; resume creates a replacement tab.
 	assert.equal((log.match(/^tab create/gm) || []).length, 2);
-	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 2);
+	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 3);
 	assert.match(log, /--resume [0-9a-f-]+/i);
 	assert.equal((log.match(/^agent wait /gm) || []).length, 1);
 	assert.equal((log.match(/^agent prompt /gm) || []).length, 3);
