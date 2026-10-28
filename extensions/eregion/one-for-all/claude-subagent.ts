@@ -7,7 +7,7 @@ import type { ResolvedRoleExecution, AgentSessionRecord } from "./execution.js";
 import { encodeClaudeControlError, encodeClaudeControlResponse, encodeClaudeUserPrompt, parseClaudeControlRequest, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue, type ClaudeControlRequest, type ClaudePermissionResponse } from "./claude-protocol.js";
 import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "../global/guardrail-policy.js";
 import { selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
-import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt, herdrAgentWait } from "./herdr.js";
+import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt } from "./herdr.js";
 import { createClaudeInteractivePhaseArtifacts, readClaudeInteractiveHandoff } from "./claude-interactive.js";
 import { startGuardrailRelay } from "../global/guardrails-relay.js";
 
@@ -85,6 +85,18 @@ async function startClaudeWhenShellIsReady(options: {
 			await waitForAbortableDelay(Math.min(250 * 2 ** (attempt - 1), 2_000), options.signal);
 		}
 	}
+}
+
+/** Herdr's event wait can miss an idle transition between a trust choice and subscription. Poll the live state instead. */
+async function waitForClaudeIdleAfterTrust(name: string, timeoutMs: number, signal: AbortSignal): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Claude trust recovery aborted");
+		const agent = await herdrAgentGet(name);
+		if (agent?.agent_status === "idle" || agent?.agent_status === "done") return;
+		await waitForAbortableDelay(250, signal);
+	}
+	throw new Error("Interactive Claude did not become idle after workspace trust approval");
 }
 
 function describeClaudeInput(input: Record<string, unknown>): string {
@@ -216,7 +228,7 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		let settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
 		if (settled.agent_status === "blocked") {
 			emit({ kind: "started", message: "Claude is waiting for workspace trust in its Herdr terminal. Approve it there once; Pi will resend this phase automatically." });
-			await herdrAgentWait({ name: agentName, timeoutMs: TIMEOUT_MS, signal: options.signal });
+			await waitForClaudeIdleAfterTrust(agentName, TIMEOUT_MS, options.signal);
 			settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
 			if (settled.agent_status === "blocked") throw new Error("Interactive Claude remained blocked after workspace-trust recovery; inspect its Herdr terminal");
 		}

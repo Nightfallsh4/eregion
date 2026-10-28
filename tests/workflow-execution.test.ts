@@ -173,7 +173,8 @@ case "$1 $2" in
     mkdir -p "$(dirname "$handoff")"
     printf '{"nonce":"%s","handoff":{"phase":"build","summary":"interactive fake"}}' "$nonce" > "$handoff"
     printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
-  'agent wait') printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  'agent get') printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  'agent wait') printf '%s\\n' '{"error":{"message":"trust recovery must poll current state, not wait for a future lifecycle transition"}}' >&2; exit 1 ;;
   *) printf '%s\\n' '{"result":{"agent":{}}}' ;;
 esac
 `);
@@ -196,7 +197,7 @@ esac
 	assert.equal((log.match(/^tab create/gm) || []).length, 2);
 	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 3);
 	assert.match(log, /--resume [0-9a-f-]+/i);
-	assert.equal((log.match(/^agent wait /gm) || []).length, 1);
+	assert.doesNotMatch(log, /^agent wait /m);
 	assert.equal((log.match(/^agent prompt /gm) || []).length, 3);
 	assert.doesNotMatch(log, /--print|--background|--bg/);
 	assert.equal(fs.existsSync(path.join(directory, "run", "claude-builder.events.jsonl")), false);
