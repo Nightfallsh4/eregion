@@ -188,7 +188,8 @@ esac
 		assert.equal(second.exitCode, 0);
 	});
 	const log = fs.readFileSync(herdrCalls, "utf8");
-	assert.equal((log.match(/^tab create/gm) || []).length, 1);
+	// The recorded tab/pane is stale when its Claude agent no longer exists; resume creates a replacement tab.
+	assert.equal((log.match(/^tab create/gm) || []).length, 2);
 	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 2);
 	assert.match(log, /--resume [0-9a-f-]+/i);
 	assert.equal((log.match(/^agent wait /gm) || []).length, 1);

@@ -158,7 +158,15 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 	try {
 		const args = ["--append-system-prompt-file", options.agentPath, "--settings", artifacts.settingsPath, "--permission-mode", "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
 		const existing = await herdrAgentGet(agentName);
-		if (existing?.pane_id) { tabId = existing.tab_id; paneId = existing.pane_id; }
+		if (existing?.pane_id) {
+			tabId = existing.tab_id;
+			paneId = existing.pane_id;
+		} else {
+			// Terminal coordinates are ephemeral: the user may close a Herdr tab between workflow turns.
+			// Keep the Claude session ID, but never send a resumed agent to a stale pane ID.
+			tabId = undefined;
+			paneId = undefined;
+		}
 		if (!paneId) {
 			const tab = await herdrTabCreate({ cwd: options.cwd, label, signal: options.signal });
 			tabId = tab.tabId; paneId = tab.paneId;
