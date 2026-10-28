@@ -55,7 +55,7 @@ const PROVIDER_FLAG_ROLES: Record<string, SubagentRole> = {
 	designer: "designer", planner: "planner", builder: "builder", tester: "tester", reviewer: "reviewer",
 	documentation: "documentation", "get-docs": "getDocs",
 };
-const PROVIDER_USAGE = "[--provider pi|claude] [--provider-<role> pi|claude] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
+const PROVIDER_USAGE = "[--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
 
 const WorkflowStartParams = Type.Object({
 	request: Type.String({ description: "Feature request for the selected workflow" }),
@@ -73,6 +73,7 @@ const WorkflowStartParams = Type.Object({
 	providerReviewer: ProviderParameter("Executor for the Reviewer in this new run"),
 	providerDocumentation: ProviderParameter("Executor for the Documentation agent in this new run"),
 	providerGetDocs: ProviderParameter("Executor for the Get-Docs agent in this new run"),
+	claudeAuto: Type.Optional(Type.Boolean({ description: "Explicitly let Claude auto-approve its own ordinary tool operations for this new Claude-provider run", default: false })),
 });
 
 const WorkflowStatusParams = Type.Object({
@@ -306,13 +307,14 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			["default", params.provider], ["designer", params.providerDesigner], ["planner", params.providerPlanner], ["builder", params.providerBuilder],
 			["tester", params.providerTester], ["reviewer", params.providerReviewer], ["documentation", params.providerDocumentation], ["getDocs", params.providerGetDocs],
 		];
-		return Object.fromEntries(candidates.filter((entry): entry is [SubagentRole | "default", "pi" | "claude"] => entry[1] !== undefined));
+		return { ...Object.fromEntries(candidates.filter((entry): entry is [SubagentRole | "default", "pi" | "claude"] => entry[1] !== undefined)), ...(params.claudeAuto ? { claudeAuto: true } : {}) };
 	}
 
 	function parseStartFlags(args: string, allowInteractive: boolean): { request: string; interactive: boolean; documentationRequested: boolean; executionOverrides: ExecutionOverrides; valid: boolean } {
 		const invalid = { request: "", interactive: false, documentationRequested: false, executionOverrides: {}, valid: false };
 		let interactive = false;
 		let documentationRequested = false;
+		let claudeAuto = false;
 		const executionOverrides: ExecutionOverrides = {};
 		const requestParts: string[] = [];
 		const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -321,6 +323,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			// --doc remains accepted for existing scripts; advertise --docs so its
 			// plural form clearly denotes the distinct documentation phase.
 			if (part === "--docs" || part === "--doc") documentationRequested = true;
+			else if (part === "--claude-auto") { if (claudeAuto) return invalid; claudeAuto = true; }
 			else if (allowInteractive && part === "--interactive") interactive = true;
 			else if (part === "--interactive") return invalid;
 			else if (part.startsWith("--provider")) {
@@ -331,6 +334,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				executionOverrides[key] = executor;
 			} else requestParts.push(part);
 		}
+		if (claudeAuto) executionOverrides.claudeAuto = true;
 		return { request: requestParts.join(" ").trim(), interactive, documentationRequested, executionOverrides, valid: true };
 	}
 

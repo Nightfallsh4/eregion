@@ -200,7 +200,7 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 	let paneId = options.execution.session?.herdrPaneId;
 	const checkpoint = (status: AgentSessionRecord["status"]) => options.onSession?.({ provider: "claude", role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, herdrAgentName: agentName, herdrTabId: tabId, herdrPaneId: paneId, updatedAt: Date.now() });
 	try {
-		const args = ["--append-system-prompt-file", options.agentPath, "--settings", artifacts.settingsPath, "--permission-mode", "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
+		const args = ["--append-system-prompt-file", options.agentPath, "--settings", artifacts.settingsPath, "--permission-mode", options.execution.claude?.permissionMode || "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
 		const existing = await herdrAgentGet(agentName);
 		if (existing?.pane_id) {
 			tabId = existing.tab_id;

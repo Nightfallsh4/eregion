@@ -42,6 +42,12 @@ test("resolves a default executor, role override, Claude options, and command ov
 	assert.equal(resolved.claude.tester, undefined);
 });
 
+test("an explicit Claude-auto override persists Claude autonomous permission mode for every Claude role", () => {
+	const resolved = resolveExecution(definition({ execution: { default: "claude" } }), { claudeAuto: true });
+	for (const role of roles) assert.equal(resolved.claude[role]?.permissionMode, "dontAsk");
+	assert.throws(() => resolveExecution(definition(), { claudeAuto: true }), /requires at least one Claude executor/i);
+});
+
 test("uses Pi for every role when an older run has no executor state", () => {
 	for (const role of roles) {
 		assert.deepEqual(executionForRole({} as WorkflowState, role), { executor: "pi" });

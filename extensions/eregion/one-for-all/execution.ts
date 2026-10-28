@@ -13,7 +13,10 @@ export interface ClaudeExecutionOptions {
 
 export type ExecutionConfiguration = Partial<Record<SubagentRole | "default", SubagentExecutor>>;
 export type ClaudeConfiguration = Partial<Record<SubagentRole | "default", ClaudeExecutionOptions>>;
-export type ExecutionOverrides = Partial<Record<SubagentRole | "default", SubagentExecutor>>;
+export type ExecutionOverrides = Partial<Record<SubagentRole | "default", SubagentExecutor>> & {
+	/** Explicit one-run opt-in: Claude owns its own ordinary tool approvals. */
+	claudeAuto?: boolean;
+};
 
 export interface AgentSessionRecord {
 	provider: SubagentExecutor;
@@ -132,7 +135,8 @@ export function resolveExecution(
 	overrides: ExecutionOverrides = {},
 ): ResolvedExecution {
 	if (definition.configurationError) throw new Error(`Invalid workflow execution configuration: ${definition.configurationError}`);
-	for (const [key, executor] of Object.entries(overrides)) {
+	const { claudeAuto = false, ...providerOverrides } = overrides;
+	for (const [key, executor] of Object.entries(providerOverrides)) {
 		if ((key !== "default" && !ROLE_NAMES.includes(key as SubagentRole)) || !EXECUTORS.has(executor as SubagentExecutor)) {
 			throw new Error(`Invalid workflow provider override for ${key}: ${String(executor)}; expected pi or claude`);
 		}
@@ -140,16 +144,17 @@ export function resolveExecution(
 	const executors = {} as Record<SubagentRole, SubagentExecutor>;
 	const claude: ResolvedExecution["claude"] = {};
 	for (const role of ROLE_NAMES) {
-		const executor = overrides[role] || overrides.default || definition.execution?.[role] || definition.execution?.default || "pi";
+		const executor = providerOverrides[role] || providerOverrides.default || definition.execution?.[role] || definition.execution?.default || "pi";
 		executors[role] = executor;
 		if (executor === "claude") {
 			claude[role] = {
 				...definition.claude?.default,
 				...definition.claude?.[role],
-				permissionMode: definition.claude?.[role]?.permissionMode || definition.claude?.default?.permissionMode || "manual",
+				permissionMode: claudeAuto ? "dontAsk" : definition.claude?.[role]?.permissionMode || definition.claude?.default?.permissionMode || "manual",
 			};
 		}
 	}
+	if (claudeAuto && !Object.values(executors).includes("claude")) throw new Error("--claude-auto requires at least one Claude executor");
 	return { executors, claude };
 }
 
