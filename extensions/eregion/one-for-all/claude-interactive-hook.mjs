@@ -4,7 +4,7 @@ import net from "node:net";
 
 const metadataPath = process.argv[2];
 const deny = (message, interrupt = false) => {
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { decision: { behavior: "deny", message, ...(interrupt ? { interrupt: true } : {}) } } }) + "\n");
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", message, ...(interrupt ? { interrupt: true } : {}) } } }) + "\n");
   process.exitCode = interrupt ? 2 : 0;
 };
 let metadata;
@@ -26,7 +26,7 @@ process.stdin.on("end", () => {
     const hookDecision = allow
       ? { behavior: "allow", ...(decision.updatedInput ? { updatedInput: decision.updatedInput } : {}) }
       : { behavior: "deny", message: decision?.message || "Denied by Pi guardrails", ...(decision?.interrupt ? { interrupt: true } : {}) };
-    process.stdout.write(JSON.stringify({ hookSpecificOutput: { decision: hookDecision } }) + "\n");
+    process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: hookDecision } }) + "\n");
   };
   const timer = setTimeout(() => finish({ behavior: "deny", message: "Pi permission bridge timed out", interrupt: true }), 30000);
   socket.on("connect", () => socket.write(JSON.stringify({ token: endpoint.token, interactiveClaude: { toolName: hook.tool_name, toolInput: hook.tool_input, cwd: metadata.cwd, workflow: metadata.workflow, role: metadata.role, phase: metadata.phase } }) + "\n"));
