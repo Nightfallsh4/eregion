@@ -47,7 +47,7 @@ test("provisions CI with the canonical verification gate and documents local use
 
 	const guidance = [
 		fs.readFileSync(path.join(root, "README.md"), "utf8"),
-		fs.readFileSync(path.join(root, "skills", "using-eregion", "reference", "development.md"), "utf8"),
+		fs.readFileSync(path.join(root, "skills", "profiles", "eregion-core", "using-eregion", "reference", "development.md"), "utf8"),
 	].join("\n");
 	for (const command of ["verify:unit", "verify:integration", "verify:package-smoke", "verify:all"]) {
 		assert.match(guidance, new RegExp(command));
