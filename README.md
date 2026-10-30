@@ -51,7 +51,7 @@ pi -e /path/to/eregion
   (planner/designer/builder/tester/reviewer/documentation) can be pinned to its own LLM
   provider/model via `models` and given its own Pi reasoning level via `efforts`
   (defaults to `high`; see `extensions/eregion/one-for-all/docs.md`)
-- `skills/` — PBT plus the shared UI/UX, security, wallet, and related skills
+- `skills/profiles/` — the always-on core workflow skills plus opt-in UI/design, wallet, and workflow-development profiles
 - `prompts/brainstorm.md` — the `/brainstorm` command for a read-only, question-led product or application ideation session that writes its final brief to `docs/idea/` only on explicit finalisation
 - `third_party/superpowers/` — vendored Superpowers v7.0.0 skills and its Pi startup/bootstrap extension; upstream source and license are recorded in `UPSTREAM.md`
 - `themes/` — LOTR and retro gaming themes
@@ -61,6 +61,38 @@ The package resolves its bundled agents and workflow definitions from its own
 installed location, so it works even when the consuming project has no `.pi/`
 configuration. A project can still override agents/workflows by creating
 `.pi/agents/` or `.pi/workflows/` files.
+
+### Skill profiles
+
+`eregion-core` is always enabled. It supplies `using-eregion`, `pbt`,
+`using-worktrunk`, and the core Superpowers planning, implementation, testing,
+debugging, review, and completion skills. This is the deliberately compact
+catalogue for ordinary workflow-infrastructure work.
+
+Enable specialist profiles only for sessions that need them with the
+comma-separated `EREGION_SKILL_PROFILES` environment variable:
+
+- `eregion-ui` — the UI/design skill collection, including `frontend-design`;
+- `eregion-wallet` — `ows` local-first multi-chain wallet operations; and
+- `eregion-workflow-dev` — skill discovery/design setup plus Superpowers skill
+  authoring and diagnostic guidance.
+
+For one invocation:
+
+```bash
+EREGION_SKILL_PROFILES=eregion-ui,eregion-wallet pi
+```
+
+For every Pi session in a shell profile:
+
+```bash
+export EREGION_SKILL_PROFILES=eregion-ui,eregion-wallet
+```
+
+Use `EREGION_SKILL_PROFILES=all` to enable every optional profile. Unknown or
+blank values leave only `eregion-core` active. Profiles do not supersede a
+same-named project or global skill; Pi continues to prefer that higher-priority
+copy.
 
 ### Conversation manner
 
@@ -282,8 +314,10 @@ devices that already have the old global setup.
 
 Themes are declared as package resources in `package.json`. Skills are added
 through the entrypoint's `resources_discover` hook after project/global skills
-are known, so bundled skills are used only as collision-safe fallbacks. Existing
-project/global skills and themes therefore do not collide with this package.
+are known. Eregion always adds its `eregion-core` profile and adds only the
+optional profiles named by `EREGION_SKILL_PROFILES`; every bundled skill remains
+a collision-safe fallback. Existing project/global skills and themes therefore
+do not collide with this package.
 
 If you have old manually copied project resources from an earlier version,
 remove the duplicate copies before installing the package:

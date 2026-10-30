@@ -25,7 +25,7 @@ test("manual documentation pass stays in the invoking session and targets the cu
 });
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const publicDocs = ["README.md", "extensions/eregion/one-for-all/docs.md", "skills/using-eregion/reference/workflows.md", "skills/using-eregion/reference/extensions.md"];
+const publicDocs = ["README.md", "extensions/eregion/one-for-all/docs.md", "skills/profiles/eregion-core/using-eregion/reference/workflows.md", "skills/profiles/eregion-core/using-eregion/reference/extensions.md"];
 
 test("Claude delegation documentation shows an executable configuration with every role and flag", () => {
 	const readme = read("README.md");
@@ -58,5 +58,5 @@ test("Claude delegation documentation states defaults, safety, session and revie
 		assert.match(text, /models[^.]*efforts[^.]*Pi|Pi[^.]*models[^.]*efforts/i);
 		assert.match(text, /CLAUDE\.md|MCP/);
 	}
-	assert.match(read("skills/using-eregion/reference/workflows.md"), /--provider/);
+	assert.match(read("skills/profiles/eregion-core/using-eregion/reference/workflows.md"), /--provider/);
 });

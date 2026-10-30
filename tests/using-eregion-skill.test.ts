@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { missingSkillPaths } from "../extensions/eregion/resources.js";
 
-const skillRoot = path.resolve(import.meta.dirname, "..", "skills", "using-eregion");
+const skillRoot = path.resolve(import.meta.dirname, "..", "skills", "profiles", "eregion-core", "using-eregion");
 const references = [
 	"repository-map.md",
 	"workflows.md",

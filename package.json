@@ -10,7 +10,6 @@
   "pi": {
     "extensions": [
       "./extensions/eregion/index.ts",
-      "./third_party/superpowers/.pi/extensions/superpowers.ts",
       "./extensions/eregion/pi-web-search.ts"
     ],
     "skills": [],

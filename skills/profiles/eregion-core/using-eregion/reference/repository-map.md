@@ -29,7 +29,7 @@ For package behaviour, use this priority order:
 | `extensions/eregion/openrouter-dynamic-models/` | On-demand OpenRouter model-catalog refresh | Model selector or workflow model resolution |
 | `agents/` | Role prompts for designer, planners, builder, tester, reviewer, Docs agent | Altering role boundaries or instructions |
 | `workflows/` | JSON workflow presets, models, effort, phase wiring | Selecting or changing a workflow preset |
-| `skills/` | Eregion-owned fallback skills | A skill should be added or changed |
+| `skills/profiles/` | Eregion-owned core and opt-in fallback skill profiles | A skill or profile should be added or changed |
 | `prompts/` | Slash-command prompt resources | Changing `/brainstorm` |
 | `themes/` | Packaged Pi themes | Theme work |
 | `config/` | Optional default settings and model registry snapshot | Local model defaults/registry |
@@ -54,13 +54,23 @@ mechanism for overriding a project’s chosen practice.
 
 ## Bundled skills and prompts
 
-Eregion ships a task-specific `pbt` workflow skill, `using-worktrunk`, UI/UX
-skills (`frontend-design` plus focused design modifiers), `ows` for local-first
-multi-chain wallet operations, and `find-skills`/`teach-impeccable` support
-skills. Select them by their metadata and load only the skill applicable to the
-request; `using-eregion` is orientation, not a replacement for their procedures.
-It also packages the read-only, question-led `/brainstorm` prompt, which writes
-a final brief only on explicit finalisation.
+`eregion-core` is always advertised and contains the task-specific `pbt`
+workflow skill, `using-worktrunk`, and `using-eregion`. The entrypoint also
+loads the core Superpowers process skills required for normal planning, build,
+test, debugging, review, and completion work. Optional profiles remain bundled
+but are not advertised until named in the comma-separated
+`EREGION_SKILL_PROFILES` environment variable: `eregion-ui` provides
+`frontend-design` plus focused UI/UX modifiers; `eregion-wallet` provides `ows`
+for local-first multi-chain wallet operations; and `eregion-workflow-dev`
+provides `find-skills`, `teach-impeccable`, and specialist Superpowers
+maintenance guidance. `EREGION_SKILL_PROFILES=all` enables every optional
+profile. Project/global same-name skills still take precedence over any profile
+copy.
+
+Select skills by their metadata and load only the skill applicable to the
+request; `using-eregion` is orientation, not a replacement for their
+procedures. Eregion also packages the read-only, question-led `/brainstorm`
+prompt, which writes a final brief only on explicit finalisation.
 
 ## Workflow architecture at a glance
 
