@@ -611,7 +611,10 @@ test("--pc selects Claude for every role and is stripped from a new workflow req
 	const { ctx, notices } = makeContext(cwd);
 	const { pi, commands } = makeAPI();
 	oneForAllExtension(pi);
-	await withProviderEnv(fakeVersionBinary(cwd), () => commands.get("pbt")!.handler("--pc add feature", ctx));
+	await withProviderEnv(fakeVersionBinary(cwd), async () => {
+		await commands.get("pbt")!.handler("--pc add feature", ctx);
+		await waitForTerminalWorkflow(cwd);
+	});
 	assert.deepEqual(notices.filter((notice) => /Usage/.test(notice.text)), []);
 	const state = listStates(cwd)[0]!;
 	assert.equal(state.request, "add feature");
