@@ -38,7 +38,7 @@ function child(cwd: string, sessionPath?: string, hasUI = true) {
 	let handler: (event: unknown, ctx: unknown) => Promise<{ block: boolean; reason: string } | undefined>;
 	let aborts = 0;
 	guardrails({
-		on: (_name: string, callback: typeof handler) => { handler = callback; },
+		on: (name: string, callback: typeof handler) => { if (name === "tool_call") handler = callback; },
 		registerCommand() {},
 	} as unknown as ExtensionAPI);
 	const ctx = {
