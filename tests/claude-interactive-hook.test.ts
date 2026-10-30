@@ -12,6 +12,7 @@ test("creates private interactive Claude settings and accepts only its nonce-bou
 	try {
 		const artifacts = createClaudeInteractivePhaseArtifacts({
 			runDirectory: cwd,
+			sessionId: "builder-session",
 			endpoint: { socketPath: "/tmp/relay.sock", token: "secret-token" },
 			cwd: "/project",
 			workflow: "PBT",
@@ -27,7 +28,9 @@ test("creates private interactive Claude settings and accepts only its nonce-bou
 		assert.equal(readClaudeInteractiveHandoff(artifacts.handoffPath, artifacts.nonce), JSON.stringify({ phase: "build", summary: "done" }));
 		assert.throws(() => readClaudeInteractiveHandoff(artifacts.handoffPath, "stale"), /nonce/i);
 		artifacts.cleanup();
-		assert.equal(fs.existsSync(artifacts.settingsPath), false);
+		assert.equal(fs.existsSync(artifacts.settingsPath), true);
+		assert.equal(fs.existsSync(artifacts.handoffPath), false);
+		assert.equal(JSON.parse(fs.readFileSync(artifacts.metadataPath, "utf8")).endpoint, undefined);
 	} finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 

@@ -12,8 +12,18 @@ export interface ClaudeInteractiveArtifacts {
 	cleanup(): void;
 }
 
+/** Replace discovery data atomically so a live hook never reads a half-written endpoint. */
+function writePrivateJson(filename: string, value: unknown): void {
+	const temporary = `${filename}.${randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+		fs.renameSync(temporary, filename);
+	} finally { fs.rmSync(temporary, { force: true }); }
+}
+
 export function createClaudeInteractivePhaseArtifacts(options: {
 	runDirectory: string;
+	sessionId: string;
 	endpoint: GuardrailRelayEndpoint;
 	cwd: string;
 	workflow: string;
@@ -24,16 +34,25 @@ export function createClaudeInteractivePhaseArtifacts(options: {
 	const directory = path.join(options.runDirectory, "claude-interactive");
 	fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const base = `${options.role}-${options.phase}-${nonce}`.replace(/[^a-zA-Z0-9._-]/g, "_");
-	const metadataPath = path.join(directory, `${base}.hook.json`);
-	const settingsPath = path.join(directory, `${base}.settings.json`);
+	// Claude loads its hook command once. Reused turns must discover each new
+	// phase through the same per-session path, not a discarded phase nonce.
+	const sessionBase = `${options.role}-${options.sessionId}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+	const metadataPath = path.join(directory, `${sessionBase}.hook.json`);
+	const settingsPath = path.join(directory, `${sessionBase}.settings.json`);
 	const handoffPath = path.join(directory, `${base}.handoff.json`);
 	const hookPath = fileURLToPath(new URL("./claude-interactive-hook.mjs", import.meta.url));
-	fs.writeFileSync(metadataPath, JSON.stringify({ endpoint: options.endpoint, cwd: options.cwd, workflow: options.workflow, role: options.role, phase: options.phase }), { mode: 0o600 });
-	fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: `node ${JSON.stringify(hookPath)} ${JSON.stringify(metadataPath)}`, timeout: 35 }] }] } }), { mode: 0o600 });
+	const metadata = { nonce, cwd: options.cwd, workflow: options.workflow, role: options.role, phase: options.phase };
+	writePrivateJson(metadataPath, { ...metadata, endpoint: options.endpoint });
+	writePrivateJson(settingsPath, { hooks: { PermissionRequest: [{ hooks: [{ type: "command", command: `node ${JSON.stringify(hookPath)} ${JSON.stringify(metadataPath)}`, timeout: 35 }] }] } });
 	return {
 		settingsPath, metadataPath, handoffPath, nonce,
 		cleanup: () => {
-			for (const filename of [settingsPath, metadataPath, handoffPath]) fs.rmSync(filename, { force: true });
+			fs.rmSync(handoffPath, { force: true });
+			// Keep the loaded hook valid, but remove its credential between turns.
+			// Delayed cleanup must not deactivate a newer phase of this session.
+			let current: { nonce?: string };
+			try { current = JSON.parse(fs.readFileSync(metadataPath, "utf8")); } catch { return; }
+			if (current?.nonce === nonce) writePrivateJson(metadataPath, metadata);
 		},
 	};
 }

@@ -661,11 +661,17 @@ Behaviour to know:
   agent. You may type directly in that durable Claude session; Pi waits for it
   to become idle and consume a valid phase handoff before automatically moving
   the workflow on.
-- **Durable sessions.** The first turn creates a Claude session ID per role; later
-  repair turns and workflow resumes start a new process with `--resume <id>` on
-  that same conversation. `/…-cleanup` removes Eregion's local Claude event and
-  bridge files but cannot delete the Claude Code transcript, which Claude manages
-  globally; the ID stays in the state and report.
+- **Durable sessions.** The first turn creates a Claude session ID per role.
+  Inside Herdr, later repair turns reuse the live Claude process; a missing
+  process is restarted with `--resume <id>` on that same conversation. Outside
+  Herdr, each later turn starts a new process with `--resume <id>`. The interactive
+  hook settings and discovery path stay stable for that run/role/session, while
+  each phase atomically refreshes the relay endpoint and phase label. Phase
+  cleanup removes the relay credential, not the loaded hook; requests between
+  phases fail closed. Handoff paths and nonces remain unique per phase.
+  `/…-cleanup` removes Eregion's local Claude event and bridge files but cannot
+  delete the Claude Code transcript, which Claude manages globally; the ID stays
+  in the state and report.
 - **No bypass, fail closed.** Eregion never passes `bypassPermissions` or
   `--dangerously-skip-permissions`, and rejects `acceptEdits`, `auto`, and
   `bypassPermissions` in configuration. Claude permission requests are shown in

@@ -221,6 +221,62 @@ esac
 	assert.equal(fs.existsSync(calls), false);
 });
 
+test("a live interactive Builder keeps its startup hook connected to Pi across a repair turn", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-live-claude-reuse-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const { bin } = fakeClaude(directory);
+	const herdrBin = path.join(directory, "bin");
+	const startupFile = path.join(directory, "loaded-hook.json");
+	const permissionLog = path.join(directory, "hook-results.jsonl");
+	fs.mkdirSync(herdrBin);
+	// Only Herdr/Claude are substituted. Each prompt runs the original loaded
+	// hook command against Eregion's real socket relay and parent selector.
+	fs.writeFileSync(path.join(herdrBin, "herdr"), `#!${process.execPath}
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const startupFile = ${JSON.stringify(startupFile)};
+let agent = { agent_status: "idle", pane_id: "live-pane", tab_id: "live-tab" };
+if (args[0] === "tab" && args[1] === "create") {
+  console.log(JSON.stringify({ result: { tab: { tab_id: "live-tab" }, root_pane: { pane_id: "live-pane" } } }));
+  process.exit(0);
+}
+if (args[0] === "agent" && args[1] === "get" && !fs.existsSync(startupFile)) agent = {};
+if (args[0] === "agent" && args[1] === "start") {
+  if (fs.existsSync(startupFile)) throw new Error("The live Claude process must not be restarted");
+  const settings = JSON.parse(fs.readFileSync(args[args.indexOf("--settings") + 1], "utf8"));
+  fs.writeFileSync(startupFile, JSON.stringify(settings.hooks.PermissionRequest[0].hooks[0].command));
+}
+if (args[0] === "agent" && args[1] === "prompt") {
+  const command = JSON.parse(fs.readFileSync(startupFile, "utf8"));
+  const result = spawnSync(command, { shell: true, encoding: "utf8", input: JSON.stringify({ hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command: "cat /etc/hosts" } }), timeout: 5000 });
+  fs.appendFileSync(${JSON.stringify(permissionLog)}, JSON.stringify({ code: result.status, stdout: result.stdout }) + "\\n");
+  const task = args[3];
+  const handoff = task.match(/ to ([^ ]+\\.handoff\\.json)/)[1];
+  const nonce = task.match(/"nonce":"([^"]+)"/)[1];
+  fs.writeFileSync(handoff, JSON.stringify({ nonce, handoff: { phase: "build", summary: "interactive reuse fixture" } }));
+}
+console.log(JSON.stringify({ result: { agent } }));
+`);
+	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
+	const records: any[] = [];
+	const titles: string[] = [];
+	const permissionContext = { hasUI: true, signal: new AbortController().signal, ui: { select: async (title: string) => { titles.push(title); return "Allow this once"; } } };
+	const extra = { tui: { runId: "run-live-reuse", agentKey: "builder", tabLabel: "builder" }, permissionContext, onSession: (record: unknown) => records.push(record) };
+	await withEnv({ CLAUDE_CODE_BIN: bin, PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
+		const first = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, extra) as never);
+		assert.equal(first.exitCode, 0, first.errorMessage);
+		const second = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session: records.at(-1) }, { ...extra, phase: "build-1-lint-repair" }) as never);
+		assert.equal(second.exitCode, 0, second.errorMessage);
+	});
+	assert.equal(titles.length, 2, "each phase must reach the parent permission UI");
+	assert.match(titles[1], /builder · build-1-lint-repair\n/);
+	const replies = fs.readFileSync(permissionLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+	assert.deepEqual(replies.map((reply) => reply.code), [0, 0]);
+	assert.deepEqual(replies.map((reply) => JSON.parse(reply.stdout).hookSpecificOutput.decision.behavior), ["allow", "allow"]);
+	assert.equal(records[0].sessionId, records.at(-1).sessionId);
+});
+
 function stubContext(cwd: string) {
 	const pi = { appendEntry() {}, sendMessage() {} };
 	const ctx = { cwd, hasUI: false, mode: "print", modelRegistry: { find: () => undefined, hasConfiguredAuth: () => false, getAvailable: () => [] }, sessionManager: { getSessionFile: () => undefined }, ui: {} };

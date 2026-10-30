@@ -193,7 +193,7 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 	const runDirectory = path.dirname(options.activityLogPath);
 	const emit = (event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">) => options.onProgress?.({ timestamp: Date.now(), agent: options.agentName, phase: options.phase, ...event });
 	const relay = await startGuardrailRelay({ ctx: options.permissionContext, label: `${options.permissionWorkflow || "PBT"} · ${options.agentName} · ${options.phase}`, signal: options.signal });
-	const artifacts = createClaudeInteractivePhaseArtifacts({ runDirectory, endpoint: relay.endpoint, cwd: options.cwd, workflow: options.permissionWorkflow || "PBT", role: options.role || options.agentName, phase: options.phase });
+	const artifacts = createClaudeInteractivePhaseArtifacts({ runDirectory, sessionId, endpoint: relay.endpoint, cwd: options.cwd, workflow: options.permissionWorkflow || "PBT", role: options.role || options.agentName, phase: options.phase });
 	let tabId = options.execution.session?.herdrTabId;
 	let paneId = options.execution.session?.herdrPaneId;
 	const checkpoint = (status: AgentSessionRecord["status"]) => options.onSession?.({ provider: "claude", role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, herdrAgentName: agentName, herdrTabId: tabId, herdrPaneId: paneId, updatedAt: Date.now() });
@@ -241,7 +241,7 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		if (agentName) await herdrAgentInterrupt(agentName);
 		if (tabId) await herdrTabRename(tabId, `✗ ${label}`);
 		emit({ kind: "failed", message: result.errorMessage });
-	} finally { artifacts.cleanup(); relay.close(); }
+	} finally { relay.close(); artifacts.cleanup(); }
 	return result;
 }
 
