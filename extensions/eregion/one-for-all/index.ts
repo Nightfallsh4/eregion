@@ -288,6 +288,17 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		}, 500);
 	}
 
+	/**
+	 * Slash-command handlers must return after a workflow has registered its
+	 * active run. Otherwise Pi keeps the command turn occupied and cannot
+	 * dispatch `/pbt-stop` (or any other workflow control) until completion.
+	 */
+	function startInBackground(ctx: ExtensionCommandContext, operation: () => Promise<unknown>): void {
+		void operation().catch((error) => {
+			ctx.ui.notify(`Workflow could not start: ${compactErrorMessage(error)}`, "error");
+		});
+	}
+
 	async function startDefinition(definition: WorkflowDefinition, request: string, ctx: ExtensionCommandContext, documentationRequested = false, executionOverrides: ExecutionOverrides = {}): Promise<void> {
 		// Each orchestrator delivers its final report through the replaceable UI.
 		// Do not pass diagnostics through Pi's permanent notification layer.
@@ -349,7 +360,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /pbt [--interactive] [--docs] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		await startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides);
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
 	}
 
 	async function startBCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -359,7 +370,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /b [--docs] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		await startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides);
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
 	}
 
 	async function startDpbtCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -369,7 +380,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /dpbt [--interactive] [--docs] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		await startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides);
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
 	}
 
 	async function startReviewCommand(workflow: "pbr" | "dpbr", args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -379,7 +390,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /${workflow} [--interactive] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		await startDefinition(definition, parsed.request, ctx, false, parsed.executionOverrides);
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, false, parsed.executionOverrides));
 	}
 
 	async function startGenericCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -391,7 +402,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /flow <workflow-id> [--interactive] [--docs] ${PROVIDER_USAGE} <request>\nAvailable workflows:\n${formatWorkflowCatalog(loadWorkflowDefinitions(ctx.cwd)).join("\n")}`, "warning");
 			return;
 		}
-		await startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides);
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
 	}
 
 	pi.registerCommand("pbt", {
@@ -432,7 +443,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				if (!state || !isResumableState(state)) { ctx.ui.notify(`No resumable ${workflow.toUpperCase()} run found.`, "warning"); return; }
 				if (activeRuns.has(state.runId)) { ctx.ui.notify(`${state.runId} is already running.`, "warning"); return; }
 				const definition = resolveWorkflow(ctx.cwd, state.workflowId || workflow);
-				await runReviewWorkflow(pi, ctx, state.request, state.interactive, state.maxIterations, undefined, state, state.workflowId || workflow, workflow === "dpbr", definition?.models, definition?.efforts);
+				startInBackground(ctx, () => runReviewWorkflow(pi, ctx, state.request, state.interactive, state.maxIterations, undefined, state, state.workflowId || workflow, workflow === "dpbr", definition?.models, definition?.efforts));
 			},
 		});
 		pi.registerCommand(`${workflow}-status`, {
@@ -564,7 +575,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			}
 			ctx.ui.notify(`Resuming DPBT ${state.runId} from ${state.phase || "pending phase"}…`, "info");
 			const definition = resolveWorkflow(ctx.cwd, state.workflowId || "dpbt");
-			await runWorkflow(pi, ctx, state.request, state.interactive, state.maxIterations, undefined, state, resetIteration, state.workflowId || "dpbt", true, definition?.models, state.documentationRequested, definition?.efforts);
+			startInBackground(ctx, () => runWorkflow(pi, ctx, state.request, state.interactive, state.maxIterations, undefined, state, resetIteration, state.workflowId || "dpbt", true, definition?.models, state.documentationRequested, definition?.efforts));
 		},
 	});
 
@@ -585,7 +596,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			}
 			ctx.ui.notify(`Resuming just-build ${state.runId} from ${state.phase || "pending phase"}…`, "info");
 			const definition = resolveWorkflow(ctx.cwd, state.workflowId || "b");
-			await runBuildWorkflow(pi, ctx, state.request, state.maxLintRepairs || definition?.maxIterations || MAX_ITERATIONS, undefined, state, resetIteration, state.workflowId || "b", definition?.models, state.documentationRequested, definition?.efforts);
+			startInBackground(ctx, () => runBuildWorkflow(pi, ctx, state.request, state.maxLintRepairs || definition?.maxIterations || MAX_ITERATIONS, undefined, state, resetIteration, state.workflowId || "b", definition?.models, state.documentationRequested, definition?.efforts));
 		},
 	});
 
@@ -606,7 +617,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			}
 			ctx.ui.notify(`Resuming ${state.runId} from ${state.phase || "pending phase"}${resetIteration ? " with a reset iteration budget" : ""}…`, "info");
 			const definition = resolveWorkflow(ctx.cwd, state.workflowId || "pbt-simple");
-			await runWorkflow(pi, ctx, state.request, state.interactive, state.maxIterations, undefined, state, resetIteration, state.workflowId || "pbt-simple", state.workflowName === "dpbt" || Boolean(state.design), definition?.models, state.documentationRequested, definition?.efforts);
+			startInBackground(ctx, () => runWorkflow(pi, ctx, state.request, state.interactive, state.maxIterations, undefined, state, resetIteration, state.workflowId || "pbt-simple", state.workflowName === "dpbt" || Boolean(state.design), definition?.models, state.documentationRequested, definition?.efforts));
 		},
 	});
 

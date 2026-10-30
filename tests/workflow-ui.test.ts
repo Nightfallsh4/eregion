@@ -9,7 +9,7 @@ import { visibleWidth } from "@mariozechner/pi-tui";
 import oneForAllExtension from "../extensions/eregion/one-for-all/index.js";
 import { runWorkflow } from "../extensions/eregion/one-for-all/orchestrator.js";
 import { buildFinalReport, deliverWorkflowOutput, finishReport } from "../extensions/eregion/one-for-all/report.js";
-import { inspectState, listStates, saveState } from "../extensions/eregion/one-for-all/state.js";
+import { activeRuns, inspectState, listStates, saveState } from "../extensions/eregion/one-for-all/state.js";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
 import { updateUI } from "../extensions/eregion/one-for-all/ui.js";
 import { compactErrorMessage, sanitizeTerminalText } from "../extensions/eregion/one-for-all/util.js";
@@ -40,6 +40,29 @@ function makeContext(cwd = os.tmpdir(), hasUI = true) {
 		},
 	} as unknown as ExtensionCommandContext;
 	return { ctx, notices, getWidget: () => { assert.ok(widget); return widget; } };
+}
+
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForTerminalWorkflow(cwd: string, timeoutMs = 5_000): Promise<WorkflowState> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const state = listStates(cwd)[0];
+		if (state && !["running", "awaiting-clarification", "awaiting-design-review"].includes(state.status)) return state;
+		await delay(25);
+	}
+	throw new Error(`Workflow in ${cwd} did not reach a terminal state within ${timeoutMs} ms`);
+}
+
+async function waitForWorkflowExit(runId: string, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!activeRuns.has(runId)) return;
+		await delay(25);
+	}
+	throw new Error(`Workflow ${runId} remained active after ${timeoutMs} ms`);
 }
 
 function makeAPI() {
@@ -495,6 +518,44 @@ for (const [command, args, resume] of [
 	});
 }
 
+test("/pbt returns while its workflow runs so /pbt-stop can abort it", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-stop-running-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+	fs.writeFileSync(path.join(cwd, ".pi", "quality.json"), JSON.stringify({ commands: { ok: "true" }, required: ["ok"] }));
+	const binDirectory = path.join(cwd, "bin");
+	fs.mkdirSync(binDirectory);
+	const piBinary = path.join(binDirectory, "pi");
+	fs.writeFileSync(piBinary, `#!${process.execPath}\nprocess.on("SIGTERM", () => process.exit(0));\nsetInterval(() => {}, 1_000);\n`);
+	fs.chmodSync(piBinary, 0o755);
+	const { ctx } = makeContext(cwd);
+	const { pi, commands } = makeAPI();
+	oneForAllExtension(pi);
+	const previous = { path: process.env.PATH, herdr: process.env.PBT_FLOW_HERDR, script: process.argv[1] };
+	process.env.PATH = `${binDirectory}:${previous.path || ""}`;
+	process.env.PBT_FLOW_HERDR = "off";
+	// Force the child runner to use the controlled `pi` binary rather than
+	// recursively invoking this test file as Pi's executable.
+	process.argv[1] = path.join(cwd, "not-a-pi-entrypoint");
+	const started = commands.get("pbt")!.handler("keep running", ctx);
+	const runId = listStates(cwd)[0]?.runId;
+	try {
+		const returnedPromptly = await Promise.race([started.then(() => true), delay(500).then(() => false)]);
+		assert.equal(returnedPromptly, true, "/pbt must release the command loop while its workflow is active");
+		const running = listStates(cwd)[0]!;
+		assert.equal(running.status, "running");
+		await commands.get("pbt-stop")!.handler(running.runId, ctx);
+		assert.equal(listStates(cwd)[0]!.status, "aborted");
+	} finally {
+		await commands.get("pbt-stop")!.handler("", ctx);
+		if (runId) await waitForWorkflowExit(runId);
+		await started;
+		if (previous.path === undefined) delete process.env.PATH; else process.env.PATH = previous.path;
+		if (previous.herdr === undefined) delete process.env.PBT_FLOW_HERDR; else process.env.PBT_FLOW_HERDR = previous.herdr;
+		process.argv[1] = previous.script;
+	}
+});
+
 function fakeVersionBinary(directory: string): string {
 	const bin = path.join(directory, "fake-claude.mjs");
 	// Project quality config lets the run reach executor resolution; the fake CLI only answers --version.
@@ -529,7 +590,10 @@ for (const [command, workflowId] of [["pbt", "pbt-simple"], ["dpbt", "dpbt"], ["
 		const { pi, commands } = makeAPI();
 		oneForAllExtension(pi);
 		const [name, ...rest] = command.split(" ");
-		await withProviderEnv(fakeVersionBinary(cwd), () => commands.get(name!)!.handler([...rest, "--provider", "claude", "--provider-reviewer", "pi", "--provider-get-docs", "pi", "add", "feature"].join(" "), ctx));
+		await withProviderEnv(fakeVersionBinary(cwd), async () => {
+			await commands.get(name!)!.handler([...rest, "--provider", "claude", "--provider-reviewer", "pi", "--provider-get-docs", "pi", "add", "feature"].join(" "), ctx);
+			await waitForTerminalWorkflow(cwd);
+		});
 		assert.deepEqual(notices.filter((notice) => /Usage/.test(notice.text)), []);
 		const state = listStates(cwd)[0]!;
 		assert.equal(state.workflowId, workflowId);
@@ -561,7 +625,10 @@ test("provider flags coexist with --interactive and --docs", async (t) => {
 	const { ctx } = makeContext(cwd);
 	const { pi, commands } = makeAPI();
 	oneForAllExtension(pi);
-	await withProviderEnv(fakeVersionBinary(cwd), () => commands.get("pbt")!.handler("--interactive --provider claude --provider-tester pi --docs add feature", ctx));
+	await withProviderEnv(fakeVersionBinary(cwd), async () => {
+		await commands.get("pbt")!.handler("--interactive --provider claude --provider-tester pi --docs add feature", ctx);
+		await waitForTerminalWorkflow(cwd);
+	});
 	const state = listStates(cwd)[0]!;
 	assert.equal(state.interactive, true);
 	assert.equal(state.documentationRequested, true);
