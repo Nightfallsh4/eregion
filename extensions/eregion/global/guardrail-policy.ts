@@ -1,6 +1,7 @@
 /** Shared guardrail policy: path/bash classification, prompt rendering, and grant application. */
-import { resolve, normalize, basename, dirname, join } from "node:path";
-import { realpathSync, existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { resolve, normalize, basename, dirname, isAbsolute, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { realpathSync, existsSync, readFileSync, mkdirSync, statSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 
 // ─────────────────────────────────────────────────────
@@ -121,6 +122,49 @@ export function addWhitelistedPath(scope: "global" | "project", path: string, cw
 	} catch (error) {
 		try { unlinkSync(temporary); } catch { /* Nothing to clean up */ }
 		throw error;
+	}
+}
+
+function isDirectWorktrunkCreate(command: string): boolean {
+	if (/[;&|`$()<>\n]/.test(command)) return false;
+	const tokens = command.trim().split(/\s+/);
+	if (tokens[0] !== "wt" || tokens[1] !== "switch") return false;
+	const creates = tokens.includes("--create") || tokens.includes("-c");
+	const json = tokens.includes("--format=json") || tokens.some((token, index) => token === "--format" && tokens[index + 1] === "json");
+	return creates && json;
+}
+
+function createdWorktreePath(output: string): string | undefined {
+	for (const line of output.split(/\r?\n/)) {
+		try {
+			const result: unknown = JSON.parse(line);
+			if (result && typeof result === "object" && (result as { action?: unknown }).action === "created" && typeof (result as { path?: unknown }).path === "string") {
+				return (result as { path: string }).path;
+			}
+		} catch { /* Ignore non-JSON tool output. */ }
+	}
+	return undefined;
+}
+
+function linkedWorktreePaths(cwd: string): Set<string> {
+	const output = execFileSync("git", ["-C", cwd, "worktree", "list", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+	return new Set(output.split(/\r?\n/)
+		.filter((line) => line.startsWith("worktree "))
+		.map((line) => realpathSync(line.slice("worktree ".length))));
+}
+
+/** Persist access for a newly-created, verified linked Worktrunk worktree. */
+export function grantCreatedWorktrunkPath(command: string, output: string, cwd: string): string | undefined {
+	if (!isDirectWorktrunkCreate(command)) return undefined;
+	const path = createdWorktreePath(output);
+	if (!path || !isAbsolute(path)) return undefined;
+	try {
+		const target = realpathSync(path);
+		if (!statSync(join(target, ".git")).isFile() || !linkedWorktreePaths(cwd).has(target)) return undefined;
+		addWhitelistedPath("project", target, cwd);
+		return target;
+	} catch {
+		return undefined;
 	}
 }
 

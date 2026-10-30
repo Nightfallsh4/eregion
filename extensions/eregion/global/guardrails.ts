@@ -33,11 +33,12 @@
 
 import {
 	type ExtensionAPI,
+	isBashToolResult,
 	isToolCallEventType,
 } from "@mariozechner/pi-coding-agent";
 import { resolve } from "node:path";
 import { readGuardrailRelay, requestGuardrailPermission, selectGuardrailPermission } from "./guardrails-relay.js";
-import { addWhitelistedPath, applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "./guardrail-policy.js";
+import { addWhitelistedPath, applyGuardrailChoice, classifyGuardrailRequest, grantCreatedWorktrunkPath, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "./guardrail-policy.js";
 
 export default function (pi: ExtensionAPI) {
 	pi.registerCommand("guardrails-allow", {
@@ -71,6 +72,14 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		if (isToolCallEventType("bash", event)) return guard(ctx, "bash", { command: event.input.command });
+		return undefined;
+	});
+
+	pi.on("tool_result", (event, ctx) => {
+		if (!isBashToolResult(event) || event.isError) return undefined;
+		const output = event.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+		const granted = grantCreatedWorktrunkPath(event.input.command, output, ctx.cwd);
+		if (granted && ctx.hasUI) ctx.ui.notify(`Guardrails granted project access to new worktree: ${granted}`, "info");
 		return undefined;
 	});
 }

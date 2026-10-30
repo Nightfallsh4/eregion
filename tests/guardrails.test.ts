@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,12 +9,16 @@ import guardrails from "../extensions/eregion/global/guardrails.js";
 
 function harness(cwd: string) {
 	let toolCall: (event: unknown, ctx: unknown) => Promise<unknown>;
+	let toolResult: (event: unknown, ctx: unknown) => Promise<unknown>;
 	let allow: (args: string, ctx: unknown) => Promise<void>;
 	const choices: string[] = [];
 	const notices: string[] = [];
 	let prompts = 0;
 	guardrails({
-		on: (_name: string, handler: typeof toolCall) => { toolCall = handler; },
+		on: (name: string, handler: typeof toolCall) => {
+			if (name === "tool_call") toolCall = handler;
+			if (name === "tool_result") toolResult = handler;
+		},
 		registerCommand: (_name: string, command: { handler: typeof allow }) => { allow = command.handler; },
 	} as unknown as ExtensionAPI);
 	const ctx = {
@@ -27,6 +32,10 @@ function harness(cwd: string) {
 		choices, notices, get prompts() { return prompts; },
 		allow: (args: string) => allow(args, ctx),
 		call: (toolName: string, input: Record<string, unknown>) => toolCall({ toolName, input }, ctx),
+		result: (command: string, output: string, isError = false) => {
+			if (!toolResult) throw new Error("Guardrails did not register a tool_result handler");
+			return toolResult({ toolName: "bash", input: { command }, content: [{ type: "text", text: output }], isError }, ctx);
+		},
 	};
 }
 
@@ -55,6 +64,46 @@ test("project whitelist persists for the current project and covers descendants,
 		const sibling = harness(cwd);
 		sibling.choices.push("Reject");
 		assert.ok((await sibling.call("read", { path: "secrets-other/credentials.json" })));
+	} finally {
+		if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = old;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("automatically whitelists a verified Worktrunk-created worktree and rejects unverified results", async () => {
+	const root = mkdtempSync(join(tmpdir(), "guardrails-worktree-test-"));
+	const old = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+	try {
+		const source = join(root, "source");
+		const target = join(root, "target");
+		mkdirSync(source);
+		const git = (...args: string[]) => execFileSync("git", ["-C", source, ...args], { stdio: "pipe" });
+		git("init", "-q");
+		git("config", "user.email", "guardrails@example.test");
+		git("config", "user.name", "Guardrails Test");
+		writeFileSync(join(source, "tracked.txt"), "initial\n");
+		git("add", "tracked.txt");
+		git("commit", "-qm", "initial");
+		git("worktree", "add", "-qb", "feature", target);
+
+		const created = harness(source);
+		const output = JSON.stringify({ action: "created", path: target });
+		assert.equal(await created.result("wt switch --create feature --format=json", output), undefined);
+		const canonicalTarget = realpathSync(target);
+		assert.deepEqual(JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")), { whitelist: [canonicalTarget] });
+		assert.equal(await harness(source).call("read", { path: canonicalTarget }), undefined);
+		assert.equal(await harness(source).call("write", { path: join(canonicalTarget, "new.txt") }), undefined);
+		assert.equal(await harness(source).call("edit", { path: join(canonicalTarget, "tracked.txt") }), undefined);
+
+		const unchanged = readFileSync(join(source, ".pi/guardrails.json"), "utf8");
+		assert.equal(await harness(source).result("wt switch --create ignored", output), undefined);
+		assert.equal(await harness(source).result("wt switch --create ignored --format=json", "not json"), undefined);
+		assert.equal(await harness(source).result("wt switch --create ignored --format=json", output, true), undefined);
+		assert.equal(await harness(source).result("wt switch --create ignored --format=json", JSON.stringify({ action: "created", path: join(root, "not-a-worktree") })), undefined);
+		assert.equal(readFileSync(join(source, ".pi/guardrails.json"), "utf8"), unchanged);
+		assert.ok(!existsSync(join(source, ".pi/guardrails-unverified.json")));
 	} finally {
 		if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = old;
