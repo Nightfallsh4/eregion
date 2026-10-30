@@ -225,12 +225,10 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		checkpoint("running");
 		await herdrTabRename(tabId!, `⟳ ${label}`);
 		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;
-		let settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
+		const settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
 		if (settled.agent_status === "blocked") {
-			emit({ kind: "started", message: "Claude is waiting for workspace trust in its Herdr terminal. Approve it there once; Pi will resend this phase automatically." });
+			emit({ kind: "started", message: "Claude is waiting for workspace trust in its Herdr terminal. Approve it there once; the submitted phase will continue automatically." });
 			await waitForClaudeIdleAfterTrust(agentName, TIMEOUT_MS, options.signal);
-			settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
-			if (settled.agent_status === "blocked") throw new Error("Interactive Claude remained blocked after workspace-trust recovery; inspect its Herdr terminal");
 		}
 		await new Promise((resolve) => setTimeout(resolve, 750));
 		result.output = readClaudeInteractiveHandoff(artifacts.handoffPath, artifacts.nonce);

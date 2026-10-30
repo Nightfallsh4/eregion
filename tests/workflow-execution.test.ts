@@ -155,7 +155,7 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 	});
 });
 
-test("runSubagent starts an actual interactive Claude Herdr agent while Pi owns permissions", async (t) => {
+test("runSubagent waits for the original Claude turn after workspace trust instead of submitting it again", async (t) => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-herdr-claude-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
@@ -172,14 +172,25 @@ case "$1 $2" in
     printf '%s\\n' '{"result":{"agent":{}}}' ;;
   'agent prompt')
     marker=${JSON.stringify(path.join(directory, "trust-prompt-seen"))}
-    if [ ! -f "$marker" ]; then touch "$marker"; printf '%s\\n' '{"result":{"agent":{"agent_status":"blocked"}}}'; exit 0; fi
+    task_marker=${JSON.stringify(path.join(directory, "trust-prompt-task"))}
+    if [ ! -f "$marker" ]; then printf '%s' "$4" > "$task_marker"; touch "$marker"; printf '%s\\n' '{"result":{"agent":{"agent_status":"blocked"}}}'; exit 0; fi
     task="$4"
     handoff=$(printf '%s' "$task" | sed -n 's/.* to \\([^ ]*\\.handoff\\.json\\).*/\\1/p')
     nonce=$(printf '%s' "$task" | sed -n 's/.*"nonce":"\\([^"]*\\)".*/\\1/p')
     mkdir -p "$(dirname "$handoff")"
     printf '{"nonce":"%s","handoff":{"phase":"build","summary":"interactive fake"}}' "$nonce" > "$handoff"
     printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
-  'agent get') printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
+  'agent get')
+    task_marker=${JSON.stringify(path.join(directory, "trust-prompt-task"))}
+    if [ -f "$task_marker" ]; then
+      task=$(cat "$task_marker")
+      handoff=$(printf '%s' "$task" | sed -n 's/.* to \\([^ ]*\\.handoff\\.json\\).*/\\1/p')
+      nonce=$(printf '%s' "$task" | sed -n 's/.*"nonce":"\\([^"]*\\)".*/\\1/p')
+      mkdir -p "$(dirname "$handoff")"
+      printf '{"nonce":"%s","handoff":{"phase":"build","summary":"interactive fake"}}' "$nonce" > "$handoff"
+      rm "$task_marker"
+    fi
+    printf '%s\\n' '{"result":{"agent":{"agent_status":"idle"}}}' ;;
   'agent wait') printf '%s\\n' '{"error":{"message":"trust recovery must poll current state, not wait for a future lifecycle transition"}}' >&2; exit 1 ;;
   *) printf '%s\\n' '{"result":{"agent":{}}}' ;;
 esac
@@ -204,7 +215,7 @@ esac
 	assert.equal((log.match(/^agent start .*--kind claude/gm) || []).length, 3);
 	assert.match(log, /--resume [0-9a-f-]+/i);
 	assert.doesNotMatch(log, /^agent wait /m);
-	assert.equal((log.match(/^agent prompt /gm) || []).length, 3);
+	assert.equal((log.match(/^agent prompt /gm) || []).length, 2);
 	assert.doesNotMatch(log, /--print|--background|--bg/);
 	assert.equal(fs.existsSync(path.join(directory, "run", "claude-builder.events.jsonl")), false);
 	assert.equal(fs.existsSync(calls), false);
