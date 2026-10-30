@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
@@ -65,6 +66,50 @@ async function until(predicate: () => boolean) {
 	}
 	assert.fail("Timed out waiting for relay activity");
 }
+
+function requestInteractiveClaudePermission(
+	endpoint: { socketPath: string; token: string },
+	interactiveClaude: { toolName: string; toolInput: Record<string, unknown>; cwd: string; workflow: string; role: string; phase: string },
+): Promise<{ behavior: string }> {
+	return new Promise((resolve, reject) => {
+		const socket = createConnection(endpoint.socketPath);
+		let buffer = "";
+		socket.setEncoding("utf8");
+		socket.on("connect", () => socket.write(JSON.stringify({ token: endpoint.token, interactiveClaude }) + "\n"));
+		socket.on("data", (chunk) => {
+			buffer += chunk;
+			if (!buffer.includes("\n")) return;
+			try { resolve(JSON.parse(buffer).decision); } catch (error) { reject(error); }
+			socket.end();
+		});
+		socket.on("error", reject);
+	});
+}
+
+
+test("interactive Claude automatically receives project-local access and scopes external approvals through guardrails", async (t) => {
+	const cwd = fixture(t);
+	let prompts = 0;
+	const server = await relay(t, parent(async (title, choices) => {
+		prompts++;
+		assert.match(title, /Bash command — outside working directory/);
+		assert.match(title, /Command:.*cat \/etc\/hosts/);
+		assert.deepEqual(choices, GUARDRAIL_CHOICES);
+		return "Allow this once";
+	}), "PBT · Phase: build · Agent: builder");
+	const local = await requestInteractiveClaudePermission(server.endpoint, {
+		toolName: "Read", toolInput: { file_path: ".env" }, cwd,
+		workflow: "PBT", role: "builder", phase: "build",
+	});
+	assert.equal(local.behavior, "allow");
+	assert.equal(prompts, 0);
+	const external = await requestInteractiveClaudePermission(server.endpoint, {
+		toolName: "Bash", toolInput: { command: "cat /etc/hosts" }, cwd,
+		workflow: "PBT", role: "builder", phase: "build",
+	});
+	assert.equal(external.behavior, "allow");
+	assert.equal(prompts, 1);
+});
 
 for (const workflow of ["PBT", "DPBT"]) {
 	for (const [phase, agent] of [["design", "designer"], ["plan", "planner"], ["build", "builder"], ["test authoring", "tester"], ["test verification", "tester"]]) {

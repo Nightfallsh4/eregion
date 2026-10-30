@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { test, type TestContext } from "node:test";
 import { runClaudeSubagent } from "../extensions/eregion/one-for-all/claude-subagent.js";
 import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt } from "../extensions/eregion/global/guardrail-policy.js";
+import { GUARDRAIL_CHOICES } from "../extensions/eregion/global/guardrails-relay.js";
 import { encodeClaudeControlResponse, parseClaudeControlRequest } from "../extensions/eregion/one-for-all/claude-protocol.js";
 
 const fixture = path.join(path.dirname(new URL(import.meta.url).pathname), "claude-fixture.mjs");
@@ -71,45 +72,68 @@ test("shared policy classifies sensitive/outside paths and keeps choice semantic
 	} finally { fs.rmSync(cwd, { recursive: true, force: true }); }
 });
 
-test("allowed native request is shown with workflow context and answered by its request id", async (t) => {
-	const cwd = setup(t, [request("a1", "Edit", { file_path: "src/a.ts" })]);
-	const { promise, prompts } = run(cwd, { pick: () => "Allow this once" });
+test("project-local Claude reads, writes, edits, and commands are allowed without prompting", async (t) => {
+	const cwd = setup(t, [
+		request("r1", "Read", { file_path: "src/a.ts" }),
+		request("w1", "Write", { file_path: "src/a.ts", content: "text" }),
+		request("e1", "Edit", { file_path: "src/a.ts", old_string: "old", new_string: "new" }),
+		request("s1", "Read", { file_path: ".env" }),
+		request("b1", "Bash", { command: "printf local > src/a.ts" }),
+	]);
+	const { promise, prompts } = run(cwd, { pick: () => { throw new Error("project-local Claude operations must not open a permission prompt"); } });
 	const result = await promise;
 	assert.equal(result.exitCode, 0);
-	assert.deepEqual(handoff(result.output).map((r) => [r.id, r.behavior]), [["a1", "allow"]]);
-	assert.match(prompts[0], /PBT run/);
-	assert.match(prompts[0], /builder/);
-	assert.match(prompts[0], /Edit/);
-	assert.match(prompts[0], /src\/a\.ts/);
+	assert.deepEqual(handoff(result.output).map((r) => [r.id, r.behavior]), [["r1", "allow"], ["w1", "allow"], ["e1", "allow"], ["s1", "allow"], ["b1", "allow"]]);
+	assert.deepEqual(prompts, []);
 });
 
-test("sensitive and outside Claude targets are classified before the parent prompt", async (t) => {
-	const cwd = setup(t, [request("s1", "Read", { file_path: ".env" }), request("o1", "Bash", { command: "cat /etc/hosts" })]);
+test("outside Claude targets show the operation, exact target, and reason before the parent prompt", async (t) => {
+	const cwd = setup(t, [request("r1", "Read", { file_path: "/etc/hosts" }), request("b1", "Bash", { command: "cat /etc/hosts" })]);
 	const { promise, prompts } = run(cwd, { pick: () => "Allow this once" });
 	await promise;
-	assert.match(prompts[0], /sensitive: \.env file/);
-	assert.match(prompts[1], /outside working directory/);
+	assert.match(prompts[0], /Read file — outside working directory/);
+	assert.match(prompts[0], /Target path:.*\/etc\/hosts/);
+	assert.match(prompts[0], /Path:.*\/etc\/hosts/);
+	assert.match(prompts[1], /Bash command — outside working directory/);
+	assert.match(prompts[1], /Target path:.*\/etc\/hosts/);
+	assert.match(prompts[1], /Command:.*cat \/etc\/hosts/);
 });
 
-test("Claude prompts only offer one-shot choices and never persist grants", async (t) => {
-	const cwd = setup(t, [request("p1", "Read", { file_path: ".env" })]);
+test("external Claude prompts offer the full guardrail grant scopes", async (t) => {
+	const cwd = setup(t, [request("p1", "Read", { file_path: "/etc/hosts" })]);
 	let offered: string[] = [];
 	const { promise } = run(cwd, { pick: (_title: string, choices: string[]) => { offered = choices; return "Allow this once"; } });
 	await promise;
-	assert.deepEqual(offered, ["Allow this once", "Reject", "Reject and stop execution"]);
+	assert.deepEqual(offered, GUARDRAIL_CHOICES);
 	assert.equal(fs.existsSync(path.join(cwd, ".pi")), false);
 	assert.equal(fs.existsSync(path.join(cwd, "agent", "guardrails.json")), false);
 });
 
+test("a project grant for an external Claude path is reused without another prompt", async (t) => {
+	const cwd = setup(t, []);
+	const approved = path.join(path.dirname(cwd), "approved.txt");
+	process.env.CLAUDE_FIXTURE_REQUESTS = JSON.stringify([request("g1", "Read", { file_path: approved })]);
+	let prompts = 0;
+	const first = await run(cwd, { pick: () => { prompts++; return "Allow and add path to project whitelist"; } }).promise;
+	assert.equal(first.exitCode, 0);
+	process.env.CLAUDE_FIXTURE_REQUESTS = JSON.stringify([request("g2", "Read", { file_path: approved })]);
+	const second = await run(cwd, { pick: () => { prompts++; throw new Error("project grant must prevent another prompt"); } }).promise;
+	assert.equal(second.exitCode, 0);
+	assert.equal(prompts, 1);
+	assert.deepEqual(handoff(first.output).map((entry) => entry.behavior), ["allow"]);
+	assert.deepEqual(handoff(second.output).map((entry) => entry.behavior), ["allow"]);
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "guardrails.json"), "utf8")), { whitelist: [approved] });
+});
+
 test("reject denies only that request and lets the phase continue", async (t) => {
-	const cwd = setup(t, [request("r1", "Bash", { command: "ls" })]);
+	const cwd = setup(t, [request("r1", "Bash", { command: "cat /etc/hosts" })]);
 	const result = await run(cwd, { pick: () => "Reject" }).promise;
 	assert.equal(result.exitCode, 0);
 	assert.equal(handoff(result.output)[0].behavior, "deny");
 });
 
 test("reject and stop denies and fails the phase", async (t) => {
-	const cwd = setup(t, [request("x1", "Bash", { command: "ls" })], "hang");
+	const cwd = setup(t, [request("x1", "Bash", { command: "cat /etc/hosts" })], "hang");
 	const result = await run(cwd, { pick: () => "Reject and stop execution" }).promise;
 	assert.notEqual(result.exitCode, 0);
 	assert.match(result.errorMessage || "", /stop/i);
@@ -117,7 +141,7 @@ test("reject and stop denies and fails the phase", async (t) => {
 
 for (const [name, pick] of [["selector cancellation", () => undefined], ["unknown choice", () => "Allow forever"]] as const) {
 	test(`${name} denies and fails the phase`, async (t) => {
-		const cwd = setup(t, [request("c1", "Bash", { command: "ls" })]);
+		const cwd = setup(t, [request("c1", "Bash", { command: "cat /etc/hosts" })]);
 		const result = await run(cwd, { pick }).promise;
 		assert.notEqual(result.exitCode, 0);
 		assert.match(result.errorMessage || "", /permission/i);
@@ -125,7 +149,7 @@ for (const [name, pick] of [["selector cancellation", () => undefined], ["unknow
 }
 
 test("missing parent UI denies and fails the phase", async (t) => {
-	const cwd = setup(t, [request("n1", "Bash", { command: "ls" })]);
+	const cwd = setup(t, [request("n1", "Bash", { command: "cat /etc/hosts" })]);
 	for (const permissionContext of [undefined, { hasUI: false, ui: { select: async () => "Allow this once" } }]) {
 		const result = await run(cwd, permissionContext === undefined ? undefined : { ...permissionContext, pick: () => "Allow this once" }).promise;
 		assert.notEqual(result.exitCode, 0);
@@ -143,7 +167,7 @@ test("protocol mismatch and invalid payloads are denied and fail the phase", asy
 });
 
 test("child abort denies the pending request and aborts the phase", async (t) => {
-	const cwd = setup(t, [request("b1", "Bash", { command: "ls" })], "hang");
+	const cwd = setup(t, [request("b1", "Bash", { command: "cat /etc/hosts" })], "hang");
 	const run1 = run(cwd, { pick: (_t: string, _c: string[], opts: { signal: AbortSignal }) => new Promise((resolve) => opts.signal.addEventListener("abort", () => resolve(undefined))) });
 	setTimeout(() => run1.controller.abort(), 300);
 	const result = await run1.promise;
@@ -152,7 +176,7 @@ test("child abort denies the pending request and aborts the phase", async (t) =>
 });
 
 test("parallel requests are queued deterministically and answered independently", async (t) => {
-	const cwd = setup(t, [request("q1", "Bash", { command: "ls" }), request("q2", "Edit", { file_path: "b.ts" })]);
+	const cwd = setup(t, [request("q1", "Bash", { command: "cat /etc/hosts" }), request("q2", "Edit", { file_path: "/etc/hosts" })]);
 	let active = 0;
 	let overlap = false;
 	const picks = ["Reject", "Allow this once"];
@@ -163,7 +187,7 @@ test("parallel requests are queued deterministically and answered independently"
 });
 
 test("journal keeps redacted decision metadata, not raw request payloads", async (t) => {
-	const cwd = setup(t, [request("j1", "Bash", { command: "echo SUPERSECRETVALUE" })]);
+	const cwd = setup(t, [request("j1", "Bash", { command: "cat /etc/hosts # SUPERSECRETVALUE" })]);
 	await run(cwd, { pick: () => "Allow this once" }).promise;
 	const journal = fs.readFileSync(path.join(cwd, "claude-builder.events.jsonl"), "utf8");
 	assert.doesNotMatch(journal, /SUPERSECRETVALUE/);

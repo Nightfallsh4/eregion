@@ -73,7 +73,7 @@ const WorkflowStartParams = Type.Object({
 	providerReviewer: ProviderParameter("Executor for the Reviewer in this new run"),
 	providerDocumentation: ProviderParameter("Executor for the Documentation agent in this new run"),
 	providerGetDocs: ProviderParameter("Executor for the Get-Docs agent in this new run"),
-	claudeAuto: Type.Optional(Type.Boolean({ description: "Explicitly let Claude auto-approve its own ordinary tool operations for this new Claude-provider run", default: false })),
+	claudeAuto: Type.Optional(Type.Boolean({ description: "Deprecated compatibility flag; Eregion automatically approves project-local Claude operations and guardrails external access", default: false })),
 });
 
 const WorkflowStatusParams = Type.Object({

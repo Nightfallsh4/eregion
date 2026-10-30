@@ -6,14 +6,12 @@ import type { AgentResult, ProgressEvent } from "./types.js";
 import type { ResolvedRoleExecution, AgentSessionRecord } from "./execution.js";
 import { encodeClaudeControlError, encodeClaudeControlResponse, encodeClaudeUserPrompt, parseClaudeControlRequest, parseClaudeStreamEvent, phaseHandoffJsonSchema, progressFromClaudeEvent, redactClaudeValue, type ClaudeControlRequest, type ClaudePermissionResponse } from "./claude-protocol.js";
 import { applyGuardrailChoice, classifyGuardrailRequest, renderGuardrailPrompt, type GuardrailRequest, type GuardrailTool } from "../global/guardrail-policy.js";
-import { selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
+import { GUARDRAIL_CHOICES, selectGuardrailPermission, type GuardrailChoice } from "../global/guardrails-relay.js";
 import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt } from "./herdr.js";
 import { createClaudeInteractivePhaseArtifacts, readClaudeInteractiveHandoff } from "./claude-interactive.js";
 import { startGuardrailRelay } from "../global/guardrails-relay.js";
 
 const TIMEOUT_MS = 30 * 60_000;
-/** Claude grants are always one-shot: durable session/project/global policy is never changed on Claude's behalf. */
-const CLAUDE_PERMISSION_CHOICES: readonly GuardrailChoice[] = ["Allow this once", "Reject", "Reject and stop execution"];
 
 export type ClaudePermissionContext = Parameters<typeof selectGuardrailPermission>[0];
 
@@ -315,14 +313,20 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 				return;
 			}
 			const request = claudeGuardrailRequest(control, input as Record<string, unknown>, options.cwd);
+			// The Reviewer finalization command is intentionally the one visible commit approval.
+			const needsExplicitReviewCommitApproval = options.phase.startsWith("review-finalize") && control.toolName === "Bash";
+			if (!needsExplicitReviewCommitApproval && CLAUDE_TOOLS[control.toolName] && (!request.check || request.check.reasonType === "sensitive")) {
+				answer(control.requestId, encodeClaudeControlResponse(control.requestId, { behavior: "allow", updatedInput: input as Record<string, unknown> }), "allow", control.toolName);
+				return;
+			}
 			const title = `${options.permissionWorkflow || "Workflow"}\n${options.role || options.agentName} · ${options.phase}\nClaude permission\n\n${renderGuardrailPrompt(request, options.cwd)}`;
 			emit({ kind: "tool-start", toolName: control.toolName, message: `Permission requested: ${control.toolName}` });
 			let choice: GuardrailChoice | undefined;
 			try {
-				choice = await selectGuardrailPermission(ctx, title, options.signal, CLAUDE_PERMISSION_CHOICES);
+				choice = await selectGuardrailPermission(ctx, title, options.signal, GUARDRAIL_CHOICES);
 			} catch { choice = undefined; }
 			if (!pending.has(control.requestId)) return;
-			const decision = choice && CLAUDE_PERMISSION_CHOICES.includes(choice) ? applyGuardrailChoice(choice, request, options.cwd) : undefined;
+			const decision = choice && GUARDRAIL_CHOICES.includes(choice) ? applyGuardrailChoice(choice, request, options.cwd) : undefined;
 			if (decision?.allow) {
 				answer(control.requestId, encodeClaudeControlResponse(control.requestId, { behavior: "allow", updatedInput: input as Record<string, unknown> }), "allow", control.toolName);
 			} else if (decision) {

@@ -82,7 +82,10 @@ Roles run on Pi by default; existing workflows are unchanged. A workflow JSON
 documentation, get-docs) on `/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, or `/flow`;
 `pbt_start` takes `provider` and `provider<Role>`. Claude turns are foreground,
 keep a durable session ID resumed with `--resume`, never use bypass permissions,
-and fail closed when a Pi-bridged permission cannot be answered. A Claude
-Reviewer commits only in a second `review-finalize` turn after Pi's final quality
-gate passes. Cleanup cannot delete Claude's own transcript. Full detail:
+and fail closed when a Pi-bridged permission cannot be answered. Recognised
+Claude operations inside the project are automatically approved; external access
+prompts through the same guardrails with once, session, project, global, reject,
+and reject-and-stop choices. The Claude Reviewer’s final local commit remains a
+dedicated visible approval in its second `review-finalize` turn after Pi's final
+quality gate passes. Cleanup cannot delete Claude's own transcript. Full detail:
 `extensions/eregion/one-for-all/docs.md`.

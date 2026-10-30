@@ -42,9 +42,9 @@ test("resolves a default executor, role override, Claude options, and command ov
 	assert.equal(resolved.claude.tester, undefined);
 });
 
-test("an explicit Claude-auto override persists Claude autonomous permission mode for every Claude role", () => {
+test("project-local automatic approvals retain Claude host permission mode for external guardrails", () => {
 	const resolved = resolveExecution(definition({ execution: { default: "claude" } }), { claudeAuto: true });
-	for (const role of roles) assert.equal(resolved.claude[role]?.permissionMode, "dontAsk");
+	for (const role of roles) assert.equal(resolved.claude[role]?.permissionMode, "manual");
 	assert.throws(() => resolveExecution(definition(), { claudeAuto: true }), /requires at least one Claude executor/i);
 });
 

@@ -14,7 +14,7 @@ export interface ClaudeExecutionOptions {
 export type ExecutionConfiguration = Partial<Record<SubagentRole | "default", SubagentExecutor>>;
 export type ClaudeConfiguration = Partial<Record<SubagentRole | "default", ClaudeExecutionOptions>>;
 export type ExecutionOverrides = Partial<Record<SubagentRole | "default", SubagentExecutor>> & {
-	/** Explicit one-run opt-in: Claude owns its own ordinary tool approvals. */
+	/** Deprecated compatibility flag; Eregion now auto-approves project-local Claude operations by default. */
 	claudeAuto?: boolean;
 };
 
@@ -150,7 +150,9 @@ export function resolveExecution(
 			claude[role] = {
 				...definition.claude?.default,
 				...definition.claude?.[role],
-				permissionMode: claudeAuto ? "dontAsk" : definition.claude?.[role]?.permissionMode || definition.claude?.default?.permissionMode || "manual",
+				// Keep Claude's host permission channel active: Eregion automatically approves
+				// recognised project-local operations and applies guardrails to external ones.
+				permissionMode: definition.claude?.[role]?.permissionMode || definition.claude?.default?.permissionMode || "manual",
 			};
 		}
 	}

@@ -139,9 +139,16 @@ export async function startGuardrailRelay(options: {
 				const mapping = map[interactive.toolName];
 				const raw = mapping?.keys.map((key) => input[key]).find((value) => typeof value === "string") as string | undefined;
 				const classified = mapping ? classifyGuardrailRequest(mapping.tool === "bash" ? { tool: "bash", command: raw } : { tool: mapping.tool, path: raw }, interactive.cwd) : null;
-				const guardrail: GuardrailRequest = classified || { operation: `Claude ${interactive.toolName} request`, check: null, context: [] };
+				// The Reviewer finalization command is intentionally the one visible commit approval.
+				const needsExplicitReviewCommitApproval = interactive.phase.startsWith("review-finalize") && interactive.toolName === "Bash";
+				if (!needsExplicitReviewCommitApproval && mapping && (!classified || classified.check?.reasonType === "sensitive")) {
+					if (!socket.destroyed) socket.end(JSON.stringify({ decision: { behavior: "allow", updatedInput: input } }) + "\n");
+					return;
+				}
+				const context = [`Claude tool:   ${interactive.toolName}`, raw ? `${mapping?.tool === "bash" ? "Command" : "Path"}:       ${raw}` : ""];
+				const guardrail: GuardrailRequest = classified ? { ...classified, context } : { operation: `Claude ${interactive.toolName} request`, check: null, context };
 				const title = `${interactive.workflow}\n${interactive.role} · ${interactive.phase}\nClaude permission\n\n${renderGuardrailPrompt(guardrail, interactive.cwd)}`;
-				void selectGuardrailPermission(options.ctx, title, request.signal, ["Allow this once", "Reject", "Reject and stop execution"])
+				void selectGuardrailPermission(options.ctx, title, request.signal, GUARDRAIL_CHOICES)
 					.then((choice) => {
 						const outcome = applyGuardrailChoice(choice, guardrail, interactive.cwd);
 						const decision = outcome.allow ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: outcome.reason || "Denied by Pi guardrails", ...(outcome.stop ? { interrupt: true } : {}) };

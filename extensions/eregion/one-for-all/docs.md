@@ -630,6 +630,17 @@ from the `claude` block. Project definitions merge over the bundled ones and
 inherit omitted settings; an invalid executor, option, or role fails startup
 instead of falling back to Pi.
 
+**Claude guardrails are automatic inside the project.** Eregion keeps Claude's
+host-permission channel active, then automatically allows recognised local Read,
+Write, Edit, Bash, and discovery operations—including local sensitive files. An
+operation that reaches outside the current project (or executes a `/tmp` file)
+opens a parent-side guardrail showing the operation, exact target or command,
+and reason. You may allow it once, for the session, for this project, or globally;
+reject and reject-and-stop remain available. The Claude Reviewer’s final local
+commit still requires its dedicated visible approval. Do not configure `dontAsk`
+when you want this external-access boundary, because Claude would not send
+Eregion the permission request. The legacy `--claude-auto` flag is no longer needed.
+
 For one new run, override the configuration without editing files. The commands
 `/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, and `/flow` accept `--provider pi|claude`
 (the run default) and the per-role flags `--provider-designer`,
