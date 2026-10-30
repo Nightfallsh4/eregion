@@ -1,0 +1,6 @@
+{
+  "commands": {
+    "verify": "bun run verify:all"
+  },
+  "required": ["verify"]
+}

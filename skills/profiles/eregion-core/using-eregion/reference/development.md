@@ -43,23 +43,39 @@ convention. Keep package-owned code in `extensions/eregion/`; project-local
 
 ## Verification
 
-Tests are standalone `node:test` TypeScript files in `tests/`; this repository
-does not declare an `npm test` script or a test-runner dependency. Use the
-project’s established TypeScript-capable Node/Pi test invocation when available,
-and run the relevant focused test before the wider suite. A plain Node 26 run
-can execute tests that import only Node modules; tests importing Eregion
-TypeScript through `.js` specifiers require the repository’s TypeScript-aware
-execution environment.
+Bun **1.4.0** is Eregion’s pinned TypeScript-capable test and script runtime;
+`.bun-version` and `bun.lock` define the supported local and CI environment.
+Pi remains Node-hosted (Node.js 22.19 or newer) and the package smoke check
+therefore runs the Pi CLI directly. Install dependencies with Bun before
+running an individual command, or use the aggregate gate from a clean
+checkout:
+
+```bash
+bun run verify:all
+```
+
+The public verification interface is:
+
+| Command | Purpose |
+| --- | --- |
+| `bun run verify:unit` | Runs the complete Eregion TypeScript suite. Focus a regression with `bun run verify:unit -- tests/claude-subagent.test.ts`. |
+| `bun run verify:integration` | Runs canned Claude/Herdr-facing fixture tests without a real Claude CLI, credentials, network provider, or Herdr installation. |
+| `bun run verify:package-smoke` | Runs `bun install --frozen-lockfile` and an isolated `PI_CODING_AGENT_DIR="$(mktemp -d)" PI_OFFLINE=1 pi -e . --list-models` load check. |
+| `bun run verify:all` | Runs the smoke, complete suite, and integration commands; it is the CI and completion gate. |
+
+Eregion commits `.pi/quality.json` with `bun run verify:all` as its required
+command. Thus `/pbt`, `/pbr`, and `/b` run the same canonical gate while
+dogfooding this package.
 
 Before calling a change complete:
 
-1. Run the focused regression test and then the available wider test suite.
-2. Run the isolated package-load smoke test above.
-3. Confirm collision behaviour when changing entrypoint/resources: a
+1. Run the focused regression test and then `bun run verify:all`.
+2. Confirm collision behaviour when changing entrypoint/resources: a
    project/global override must win where intended, while the Butler persona
    remains package-wide.
-4. Confirm that examples use package-relative source paths and that no secret,
-   generated `acache/`, `.pi/`, or `node_modules/` artifact is added.
+3. Confirm that examples use package-relative source paths and that no secret,
+   generated `acache/`, untracked `.pi/` state, or `node_modules/` artifact is
+   added.
 
 ## Documentation boundaries
 

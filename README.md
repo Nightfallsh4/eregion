@@ -397,6 +397,33 @@ For a completely isolated test with no installed packages:
 PI_CODING_AGENT_DIR="$(mktemp -d)" PI_OFFLINE=1 pi -e . --list-models
 ```
 
+### Verification
+
+Eregion verifies itself with **Bun 1.4.0**, pinned in `.bun-version` and
+`bun.lock`. Pi remains a Node-hosted CLI (Node 22.19 or newer); the package
+smoke test deliberately runs Pi rather than trying to make Bun impersonate it.
+After cloning, run the completion gate used by CI:
+
+```bash
+bun run verify:all
+```
+
+The canonical commands are:
+
+- `bun run verify:unit` — complete Eregion TypeScript test suite. Pass a
+  specific test after `--` for a focused regression, for example
+  `bun run verify:unit -- tests/claude-subagent.test.ts`.
+- `bun run verify:integration` — deterministic Claude/Herdr-facing fixture
+  coverage; it never needs a real Claude login or Herdr installation.
+- `bun run verify:package-smoke` — frozen Bun installation plus an isolated,
+  offline `pi -e . --list-models` package-load check.
+- `bun run verify:all` — package smoke, complete suite, and integration gate;
+  use this for CI and completion evidence.
+
+`.pi/quality.json` makes `bun run verify:all` the required Eregion quality
+command. Consequently `/pbt`, `/pbr`, and `/b` dogfood the same gate instead
+of inventing an agent-specific substitute.
+
 When development is complete:
 
 ```bash

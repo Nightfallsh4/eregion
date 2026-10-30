@@ -7,6 +7,9 @@
 **/secrets
 **/secrets.json
 .pi/
+!.pi/
+.pi/*
+!.pi/quality.json
 acache/
 **/acache/
 node_modules/
