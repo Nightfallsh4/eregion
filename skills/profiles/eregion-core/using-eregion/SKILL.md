@@ -28,6 +28,6 @@ load every workflow document by habit.
 3. Read only the named source module after selecting it from the relevant
    reference. Vendored `third_party/superpowers/` is upstream material, not a
    convenient place for package-specific changes.
-4. `eregion-core` is the default profile. Inspect `resources.ts` when changing
-   opt-in `EREGION_SKILL_PROFILES` behaviour; never make optional skills global
-   merely because the catalogue is feeling lonely.
+4. Profile directories organise skill source only. Inspect `resources.ts` when
+   changing universal lazy discovery; preserve project/global same-name skill
+   precedence for every bundled Eregion skill.

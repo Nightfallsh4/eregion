@@ -62,37 +62,22 @@ installed location, so it works even when the consuming project has no `.pi/`
 configuration. A project can still override agents/workflows by creating
 `.pi/agents/` or `.pi/workflows/` files.
 
-### Skill profiles
+### Skill discovery
 
-`eregion-core` is always enabled. It supplies `using-eregion`, `pbt`,
-`using-worktrunk`, and the core Superpowers planning, implementation, testing,
-debugging, review, and completion skills. This is the deliberately compact
-catalogue for ordinary workflow-infrastructure work.
+Every bundled Eregion and Superpowers skill is discoverable in every session.
+The `skills/profiles/` directories (`eregion-core`, `eregion-ui`,
+`eregion-wallet`, and `eregion-workflow-dev`) organise the source material; they
+do not require activation or environment configuration.
 
-Enable specialist profiles only for sessions that need them with the
-comma-separated `EREGION_SKILL_PROFILES` environment variable:
+Pi advertises only each skill's name, concise routing description, and path at
+startup. It reads a skill's full `SKILL.md` instructions—and any references or
+assets it requests—only when that skill is relevant. Thus `frontend-design`,
+`ows`, and specialist workflow-maintenance skills remain discoverable without
+filling ordinary workflow sessions with their detailed instructions.
 
-- `eregion-ui` — the UI/design skill collection, including `frontend-design`;
-- `eregion-wallet` — `ows` local-first multi-chain wallet operations; and
-- `eregion-workflow-dev` — skill discovery/design setup plus Superpowers skill
-  authoring and diagnostic guidance.
-
-For one invocation:
-
-```bash
-EREGION_SKILL_PROFILES=eregion-ui,eregion-wallet pi
-```
-
-For every Pi session in a shell profile:
-
-```bash
-export EREGION_SKILL_PROFILES=eregion-ui,eregion-wallet
-```
-
-Use `EREGION_SKILL_PROFILES=all` to enable every optional profile. Unknown or
-blank values leave only `eregion-core` active. Profiles do not supersede a
-same-named project or global skill; Pi continues to prefer that higher-priority
-copy.
+Eregion registers every skill individually after checking for project/global
+same-name copies. Those higher-priority skills still win over bundled Eregion
+copies.
 
 ### Conversation manner
 

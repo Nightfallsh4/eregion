@@ -54,18 +54,14 @@ mechanism for overriding a project’s chosen practice.
 
 ## Bundled skills and prompts
 
-`eregion-core` is always advertised and contains the task-specific `pbt`
-workflow skill, `using-worktrunk`, and `using-eregion`. The entrypoint also
-loads the core Superpowers process skills required for normal planning, build,
-test, debugging, review, and completion work. Optional profiles remain bundled
-but are not advertised until named in the comma-separated
-`EREGION_SKILL_PROFILES` environment variable: `eregion-ui` provides
-`frontend-design` plus focused UI/UX modifiers; `eregion-wallet` provides `ows`
-for local-first multi-chain wallet operations; and `eregion-workflow-dev`
-provides `find-skills`, `teach-impeccable`, and specialist Superpowers
-maintenance guidance. `EREGION_SKILL_PROFILES=all` enables every optional
-profile. Project/global same-name skills still take precedence over any profile
-copy.
+Every bundled Eregion and Superpowers skill is advertised in each session.
+`skills/profiles/` remains an organisational layout: `eregion-core` holds the
+task-specific `pbt`, `using-worktrunk`, and `using-eregion`; `eregion-ui` holds
+`frontend-design` plus focused UI/UX modifiers; `eregion-wallet` holds `ows`;
+and `eregion-workflow-dev` holds `find-skills` and `teach-impeccable`. Pi adds
+only each skill's concise metadata at startup and loads its full instructions
+on demand. Project/global same-name skills still take precedence over Eregion
+profile copies.
 
 Select skills by their metadata and load only the skill applicable to the
 request; `using-eregion` is orientation, not a replacement for their
