@@ -55,7 +55,7 @@ const PROVIDER_FLAG_ROLES: Record<string, SubagentRole> = {
 	designer: "designer", planner: "planner", builder: "builder", tester: "tester", reviewer: "reviewer",
 	documentation: "documentation", "get-docs": "getDocs",
 };
-const PROVIDER_USAGE = "[--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
+const PROVIDER_USAGE = "[--pc] [--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
 
 const WorkflowStartParams = Type.Object({
 	request: Type.String({ description: "Feature request for the selected workflow" }),
@@ -326,6 +326,10 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			else if (part === "--claude-auto") { if (claudeAuto) return invalid; claudeAuto = true; }
 			else if (allowInteractive && part === "--interactive") interactive = true;
 			else if (part === "--interactive") return invalid;
+			else if (part === "--pc") {
+				if ("default" in executionOverrides) return invalid;
+				executionOverrides.default = "claude";
+			}
 			else if (part.startsWith("--provider")) {
 				// Every --provider* token is a provider flag: a malformed one must not leak into the request.
 				const key = part === "--provider" ? "default" : part.startsWith("--provider-") ? PROVIDER_FLAG_ROLES[part.slice("--provider-".length)] : undefined;

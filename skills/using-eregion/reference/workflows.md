@@ -77,7 +77,7 @@ Roles run on Pi by default; existing workflows are unchanged. A workflow JSON
 `execution` block (`default`, `designer`, `planner`, `builder`, `tester`,
 `reviewer`, `documentation`, `getDocs`: `pi` or `claude`) plus a `claude` block
 (`model`, `effort`, `permissionMode`) selects Claude Code per role; `models` and
-`efforts` stay Pi-only. For one new run use `--provider pi|claude` and
+`efforts` stay Pi-only. For one new run use `--pc` (short for `--provider claude`), `--provider pi|claude`, and
 `--provider-<role>` (designer, planner, builder, tester, reviewer,
 documentation, get-docs) on `/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, or `/flow`;
 `pbt_start` takes `provider` and `provider<Role>`. Claude turns are foreground,

@@ -541,6 +541,20 @@ for (const [command, workflowId] of [["pbt", "pbt-simple"], ["dpbt", "dpbt"], ["
 	});
 }
 
+test("--pc selects Claude for every role and is stripped from a new workflow request", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-shortcut-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const { ctx, notices } = makeContext(cwd);
+	const { pi, commands } = makeAPI();
+	oneForAllExtension(pi);
+	await withProviderEnv(fakeVersionBinary(cwd), () => commands.get("pbt")!.handler("--pc add feature", ctx));
+	assert.deepEqual(notices.filter((notice) => /Usage/.test(notice.text)), []);
+	const state = listStates(cwd)[0]!;
+	assert.equal(state.request, "add feature");
+	assert.equal(state.agentExecutors?.planner, "claude");
+	assert.equal(state.agentExecutors?.tester, "claude");
+});
+
 test("provider flags coexist with --interactive and --docs", async (t) => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-flags-mix-"));
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));

@@ -170,12 +170,12 @@ when you want this external-access boundary, because Claude would not send
 Eregion the permission request. The legacy `--claude-auto` flag is no longer needed.
 
 For one new run, override the configuration without editing files. The commands
-`/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, and `/flow` accept `--provider pi|claude`
-(the run default) and the per-role flags `--provider-designer`,
+`/pbt`, `/dpbt`, `/pbr`, `/dpbr`, `/b`, and `/flow` accept `--pc` (short for
+`--provider claude`), `--provider pi|claude` (the run default), and the per-role flags `--provider-designer`,
 `--provider-planner`, `--provider-builder`, `--provider-tester`,
 `--provider-reviewer`, `--provider-documentation`, and `--provider-get-docs`.
 Role flags beat `--provider`, flags beat project JSON, project JSON beats bundled
-JSON. For example `/b --provider claude add a settings page`. The `pbt_start`
+JSON. For example `/b --pc add a settings page`. The `pbt_start`
 tool takes the same choices as `provider`, `providerDesigner`, `providerPlanner`,
 `providerBuilder`, `providerTester`, `providerReviewer`, `providerDocumentation`,
 and `providerGetDocs`. The resolved executors and Claude settings are recorded
