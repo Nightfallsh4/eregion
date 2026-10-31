@@ -16,6 +16,8 @@ The extension exposes a workflow catalog. Use `/flows` to inspect available defi
 
 PBR/DPBR use one Builder plan with a required non-empty `## Acceptance Criteria` section. The Builder owns TDD and test changes, never commits, and a plan-only Reviewer evaluates the diff, criteria, tests, code quality, and every required quality command. Failures return only to the Builder. On success, the Reviewer uses its narrowly scoped Git stage/commit exception to make the final commit; the orchestrator reruns the quality profile and verifies that commit before completing the workflow.
 
+`/triage-run <run-id> [--json]` is the read-only forensic companion to the status/inspect commands. It correlates the run's state, activity, retained role sessions, redacted Claude journals, accepted handoffs, and saved session metadata without starting a model, workflow, Herdr process, or file write. The default concise report is for an operator; `--json` emits the same deterministic report object for tooling. Cleaned sessions/journals and legacy evidence gaps are reported as unavailable with their exact paths rather than guessed.
+
 ```
 /pbt <request>, /dpbt <request>, /b <request>, or pbt_start tool
         │
@@ -380,6 +382,7 @@ Each run writes to `acache/pbt-flow-runs/<run-id>/`:
 | `test.jsonl`     | pi            | Persistent tester session (authoring + verification; PBT/DPBT only)                        |
 | `docs.jsonl`     | pi            | Docs-agent session for an optional final `--docs` documentation phase                       |
 | `*.jsonl.guardrails-relay.json` | Subagent runner | Current private permission relay endpoint; refreshed on reuse/resume, removed by cleanup |
+| `/triage-run <run-id> [--json]` | Operator command | Reads the above durable evidence only; identifies exact available/missing paths and timestamps for escalation without an LLM |
 
 Plus the reserved `acache/plans/plan-<slug>.md`, written by the planner subagent.
 

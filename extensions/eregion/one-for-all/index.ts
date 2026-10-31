@@ -33,6 +33,7 @@ import { runWorkflow } from "./orchestrator.js";
 import { runReviewWorkflow } from "./review-orchestrator.js";
 import { isJustBuildState, runBuildWorkflow } from "./build-orchestrator.js";
 import { buildFinalReport, deliverWorkflowOutput } from "./report.js";
+import { renderTriageRunJson, renderTriageRunReport, TriageRunError, triageRun } from "./triage.js";
 import { cleanupRunResources } from "./cleanup.js";
 import { readProgress } from "./progress.js";
 import { activeRuns, inspectState, isResumableState, listStates, loadState, saveState, stateForArgument, summarizeState } from "./state.js";
@@ -510,6 +511,26 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			// A user message makes this a visible, interruptible turn in the current
 			// session. The user can use Pi's normal interrupt/steer/follow-up controls.
 			pi.sendUserMessage(buildQualitySetupTask(force));
+		},
+	});
+
+	pi.registerCommand("triage-run", {
+		description: "Read persisted workflow evidence without invoking a model or changing the run",
+		handler: async (args, ctx) => {
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const json = parts.at(-1) === "--json";
+			const runId = json ? parts[0] : parts[0];
+			if (!runId || parts.length !== (json ? 2 : 1)) {
+				ctx.ui.notify("Usage: /triage-run <run-id> [--json]", "warning");
+				return;
+			}
+			try {
+				const report = triageRun(ctx.cwd, runId);
+				deliverWorkflowOutput(pi, ctx, json ? renderTriageRunJson(report) : renderTriageRunReport(report), "workflow-triage-report", report);
+			} catch (error) {
+				const message = error instanceof TriageRunError ? error.message : `Could not triage workflow run: ${compactErrorMessage(error)}`;
+				ctx.ui.notify(message, "warning");
+			}
 		},
 	});
 
