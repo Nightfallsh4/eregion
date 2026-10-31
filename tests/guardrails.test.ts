@@ -97,7 +97,25 @@ test("automatically whitelists a verified Worktrunk-created worktree and rejects
 		assert.equal(await harness(source).call("write", { path: join(canonicalTarget, "new.txt") }), undefined);
 		assert.equal(await harness(source).call("edit", { path: join(canonicalTarget, "tracked.txt") }), undefined);
 
+		const wrappedTarget = join(root, "wrapped-target");
+		git("worktree", "add", "-qb", "wrapped", wrappedTarget);
+		assert.equal(await created.result(
+			"wt list --format=json >/dev/null && wt switch --create wrapped --format=json",
+			JSON.stringify({ action: "created", path: wrappedTarget }),
+		), undefined);
+		assert.deepEqual(JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")), {
+			whitelist: [canonicalTarget, realpathSync(wrappedTarget)],
+		});
+
+		const spoofedTarget = join(root, "spoofed-target");
+		git("worktree", "add", "-qb", "spoofed", spoofedTarget);
 		const unchanged = readFileSync(join(source, ".pi/guardrails.json"), "utf8");
+		assert.equal(await created.result(
+			"wt switch --create ignored --format=json || printf '%s\\n' '{\"action\":\"created\",\"path\":\"/spoofed\"}'",
+			JSON.stringify({ action: "created", path: spoofedTarget }),
+		), undefined);
+		assert.equal(readFileSync(join(source, ".pi/guardrails.json"), "utf8"), unchanged);
+
 		assert.equal(await harness(source).result("wt switch --create ignored", output), undefined);
 		assert.equal(await harness(source).result("wt switch --create ignored --format=json", "not json"), undefined);
 		assert.equal(await harness(source).result("wt switch --create ignored --format=json", output, true), undefined);

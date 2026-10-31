@@ -280,16 +280,17 @@ permission popup also offers **Allow and add path to project whitelist** and
 operation and persist the approved path. A whitelisted directory covers its
 contents, including sensitive files and scripts executed from `/tmp`.
 
-When an Eregion session creates a Worktrunk workspace with the direct command
+When an Eregion session creates a Worktrunk workspace with
 `wt switch --create <branch> --format=json`, Guardrails observes the successful
-result, canonicalises the reported path, and confirms it is a linked worktree
+result—including the standard `wt list --format=json >/dev/null && wt switch
+--create ... --format=json` preflight form—canonicalises the reported path, and
+confirms it is a linked worktree
 of the current Git repository. It then records that **exact** worktree
 directory in the current project's whitelist, permitting read, write, and edit
 operations on its descendants without another prompt. It never trusts a common
 parent directory, arbitrary JSON-shaped output, raw `git worktree` commands,
-shell-wrapped Worktrunk commands, or creation commands without `--format=json`.
-Use `/guardrails-allow project <path>` for any path outside that deliberately
-narrow automatic path.
+or creation commands without `--format=json`. Use `/guardrails-allow project
+<path>` for any path outside that deliberately narrow automatic path.
 
 Project entries are stored as absolute paths in `<project>/.pi/guardrails.json`;
 global entries go in `<agent-dir>/guardrails.json` (normally
