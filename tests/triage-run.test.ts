@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -49,6 +50,50 @@ test("triage reads a persisted run without modifying its artifacts", (t) => {
 	assert.equal(report.run.id, runId);
 	assert.equal(report.sources.find((source) => source.kind === "state")?.path, path.join(runDir, "state.json"));
 	assert.deepEqual(snapshot(cwd), before);
+});
+
+test("triage correlates durable state, activity, and role session evidence without exposing prompts", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-evidence-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const runId = "run-evidence";
+	const runDir = path.join(cwd, "acache", "workflow-runs", runId);
+	fs.mkdirSync(runDir, { recursive: true });
+	const state = {
+		...minimalState(runId),
+		failureReason: "Herdr used a stale pane after a startup timeout",
+		handoffs: [
+			{ phase: "plan", iteration: 1, summary: "planned", artifacts: [], decisions: [], completedAt: 1_700_000_010_000 },
+			{ phase: "test", testStage: "verification", iteration: 1, summary: "failed verification", artifacts: [], decisions: [], status: "fail", completedAt: 1_700_000_030_000 },
+			{ phase: "build", iteration: 2, summary: "fixed", artifacts: [], decisions: [], completedAt: 1_700_000_020_000 },
+		],
+		qualityRuns: [{ name: "unit", stage: "build", iteration: 1, attempt: 1, exitCode: 0, command: "bun test", stdout: "", stderr: "", completedAt: 1_700_000_015_000 }],
+		agentSessions: { planner: { provider: "pi", role: "planner", status: "completed", updatedAt: 1_700_000_025_000 } },
+	};
+	fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify(state));
+	fs.writeFileSync(path.join(runDir, "activity.jsonl"), [
+		JSON.stringify({ timestamp: 1_700_000_040_000, agent: "planner", phase: "plan", kind: "stderr", message: "shell startup failed" }),
+		JSON.stringify({ timestamp: 1_700_000_005_000, agent: "planner", phase: "plan", kind: "started", message: "started" }),
+	].join("\n") + "\n");
+	const prompt = "Task: inspect the implementation";
+	fs.writeFileSync(path.join(runDir, "planner.jsonl"), [
+		JSON.stringify({ timestamp: 1_700_000_006_000, type: "message", message: { role: "user", content: prompt } }),
+		JSON.stringify({ timestamp: 1_700_000_007_000, type: "message", message: { role: "assistant", content: [{ type: "text", text: "not a handoff" }] } }),
+		JSON.stringify({ timestamp: 1_700_000_008_000, type: "message", message: { role: "user", content: prompt } }),
+		"{malformed",
+	].join("\n") + "\n");
+
+	const report = triageRun(cwd, runId) as any;
+	const expectedHash = createHash("sha256").update(prompt).digest("hex");
+	assert.deepEqual(report.timeline.map((entry: any) => entry.timestamp), [...report.timeline.map((entry: any) => entry.timestamp)].sort());
+	assert.equal(report.lastSuccessfulDurableBoundary.phase, "build");
+	assert.equal(report.lastSuccessfulDurableBoundary.completedAt, "2023-11-14T22:13:40.000Z");
+	assert.deepEqual(report.submissions, [{ role: "planner", path: path.join(runDir, "planner.jsonl"), available: true, submissionCount: 2, retries: 1, promptHashes: [{ hash: expectedHash, count: 2 }] }]);
+	assert.match(JSON.stringify(report.failures), /stale-pane/);
+	assert.match(JSON.stringify(report.failures), /startup/);
+	assert.match(JSON.stringify(report.failures), /timeout/);
+	assert.match(JSON.stringify(report.handoffFailures), /malformed.*JSONL/i);
+	assert.doesNotMatch(JSON.stringify(report), new RegExp(prompt));
+	assert.equal(report.sources.find((source: any) => source.kind === "activity").path, path.join(runDir, "activity.jsonl"));
 });
 
 test("triage rejects unsafe IDs and state identity mismatches before reporting evidence", (t) => {
