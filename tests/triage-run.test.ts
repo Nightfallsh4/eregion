@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import type { ExtensionAPI, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
+import oneForAllExtension from "../extensions/eregion/one-for-all/index.js";
 import { renderTriageRunJson, renderTriageRunReport, triageRun } from "../extensions/eregion/one-for-all/triage.js";
 
 function snapshot(root: string): Map<string, { content: string; mtimeMs: number }> {
@@ -138,6 +140,37 @@ test("triage pairs Claude journal permissions and reports unavailable Claude evi
 function expectFileTimestamp(filePath: string): string {
 	return new Date(fs.statSync(filePath).mtimeMs).toISOString();
 }
+
+test("triage command delivers a structured JSON report and rejects invalid syntax without writing", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-command-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const runId = "run-command";
+	const runDir = path.join(cwd, "acache", "workflow-runs", runId);
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify(minimalState(runId)));
+	const before = snapshot(cwd);
+	const commands = new Map<string, { handler(args: string, ctx: ExtensionCommandContext): Promise<void> }>();
+	const messages: any[] = [];
+	const notices: string[] = [];
+	oneForAllExtension({
+		registerCommand(name: string, command: any) { commands.set(name, command); },
+		registerMessageRenderer() {},
+		registerTool() {},
+		on() {},
+		appendEntry() {},
+		sendMessage(message: unknown) { messages.push(message); },
+	} as unknown as ExtensionAPI);
+	const command = commands.get("triage-run");
+	assert.ok(command);
+	const ctx = { cwd, hasUI: true, ui: { notify(message: string) { notices.push(message); } } } as unknown as ExtensionCommandContext;
+	await command.handler(`${runId} --json`, ctx);
+	assert.equal(messages.at(-1)?.customType, "workflow-triage-report");
+	assert.equal(messages.at(-1)?.details.run.id, runId);
+	assert.match(messages.at(-1)?.content || "", /"schemaVersion": 1/);
+	for (const invalid of ["", `${runId} extra`, `${runId} --wat`, "missing-run"]) await command.handler(invalid, ctx);
+	assert.equal(notices.length, 4);
+	assert.deepEqual(snapshot(cwd), before);
+});
 
 test("triage rejects unsafe IDs and state identity mismatches before reporting evidence", (t) => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-unsafe-"));
