@@ -11,9 +11,10 @@ test("publishes the canonical Bun verification commands", () => {
 	assert.ok(scripts, "package scripts are required");
 	assert.equal(scripts["verify:unit"], "bun test");
 	assert.equal(
-		scripts["verify:integration"],
-		"bun test tests/claude-subagent.test.ts tests/claude-phase-lifecycle.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/claude-permission-bridge.test.ts tests/claude-review-workflow.test.ts",
+		scripts["verify:workflow-regression"],
+		"bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-phase-lifecycle.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
 	);
+	assert.equal(scripts["verify:integration"], "bun run verify:workflow-regression");
 	assert.equal(scripts["verify:package-smoke"], "bash scripts/verify-package-smoke.sh");
 	assert.equal(scripts["verify:all"], "bun run verify:package-smoke && bun run verify:unit && bun run verify:integration");
 	assert.equal(fs.readFileSync(path.join(root, ".bun-version"), "utf8").trim(), "1.4.0");
@@ -49,7 +50,7 @@ test("provisions CI with the canonical verification gate and documents local use
 		fs.readFileSync(path.join(root, "README.md"), "utf8"),
 		fs.readFileSync(path.join(root, "skills", "profiles", "eregion-core", "using-eregion", "reference", "development.md"), "utf8"),
 	].join("\n");
-	for (const command of ["verify:unit", "verify:integration", "verify:package-smoke", "verify:all"]) {
+	for (const command of ["verify:unit", "verify:workflow-regression", "verify:integration", "verify:package-smoke", "verify:all"]) {
 		assert.match(guidance, new RegExp(command));
 	}
 	assert.match(guidance, /bun run verify:unit -- tests\/claude-subagent\.test\.ts/);

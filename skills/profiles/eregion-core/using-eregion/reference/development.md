@@ -59,7 +59,8 @@ The public verification interface is:
 | Command | Purpose |
 | --- | --- |
 | `bun run verify:unit` | Runs the complete Eregion TypeScript suite. Focus a regression with `bun run verify:unit -- tests/claude-subagent.test.ts`. |
-| `bun run verify:integration` | Runs canned Claude/Herdr-facing fixture tests without a real Claude CLI, credentials, network provider, or Herdr installation. |
+| `bun run verify:workflow-regression` | Runs the deterministic Pi/Claude workflow release gate: permissions, handoffs, Herdr recovery, and executor contracts, without a real Claude CLI, credentials, network provider, or Herdr installation. |
+| `bun run verify:integration` | Compatibility alias for `bun run verify:workflow-regression`. |
 | `bun run verify:package-smoke` | Runs `bun install --frozen-lockfile` and an isolated `PI_CODING_AGENT_DIR="$(mktemp -d)" PI_OFFLINE=1 pi -e . --list-models` load check. |
 | `bun run verify:all` | Runs the smoke, complete suite, and integration commands; it is the CI and completion gate. |
 
