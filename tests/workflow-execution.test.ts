@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { executionForRole, resolveExecution } from "../extensions/eregion/one-for-all/execution.js";
+import { createClaudePhaseLifecycle } from "../extensions/eregion/one-for-all/claude-phase-lifecycle.js";
 import { loadWorkflowDefinitions, type WorkflowDefinition } from "../extensions/eregion/one-for-all/workflows.js";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
 
@@ -197,10 +198,17 @@ esac
 `);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
 	const records: any[] = [];
+	const lifecycleState = { workflowName: "b", request: "r", runId: "run-visible", planPath: "-", interactive: false, answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "running", startedAt: 1, completedAt: null } as WorkflowState;
+	const lifecycle = createClaudePhaseLifecycle(lifecycleState, () => {});
 	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_STDERR: "fixture Claude diagnostic", PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
 		const first = await runSubagent(
-			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, permissionContext: { hasUI: true, signal: new AbortController().signal, ui: { select: async () => "Reject" } }, onSession: (record: unknown) => records.push(record) }) as never,
+			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, permissionContext: { hasUI: true, signal: new AbortController().signal, ui: { select: async () => "Reject" } }, onSession: (record: unknown) => records.push(record), claudeLifecycle: lifecycle }) as never,
 		);
+		const turn = Object.values(lifecycleState.claudePhaseTurns || {})[0];
+		assert.equal(turn?.state, "handoff-written");
+		assert.equal(turn?.mode, "interactive-herdr");
+		assert.equal(turn?.submissionCount, 1);
+		assert.equal(turn?.handoffNonce?.length, 36);
 		assert.equal(first.exitCode, 0);
 		const session = records.at(-1);
 		assert.equal(session.herdrTabId, "claude-tab");
@@ -306,6 +314,12 @@ test("a configured Claude /b run persists its execution, reuses the Builder sess
 		const sessionId = persisted.agentSessions?.builder?.sessionId;
 		assert.ok(sessionId);
 		assert.equal(persisted.agentSessions?.builder?.status, "completed");
+		const phaseTurn = Object.values(persisted.claudePhaseTurns || {})[0];
+		assert.equal(phaseTurn?.role, "builder");
+		assert.equal(phaseTurn?.mode, "host-streamed");
+		assert.equal(phaseTurn?.state, "completed");
+		assert.equal(phaseTurn?.submissionCount, 1);
+		assert.match(phaseTurn?.taskHash || "", /^[a-f0-9]{64}$/);
 
 		persisted.handoffs = [];
 		persisted.status = "failed";
@@ -317,7 +331,9 @@ test("a configured Claude /b run persists its execution, reuses the Builder sess
 		assert.ok(argv[1]!.includes("--resume"));
 		assert.equal(argv[1]![argv[1]!.indexOf("--resume") + 1], sessionId);
 		assert.match(summarizeState(resumed), /executors:.*builder=claude/);
+		assert.match(summarizeState(resumed), /Claude phase turns:.*host-streamed.*submission 1/);
 		assert.match(buildFinalReport(resumed), /builder: claude .*completed/);
+		assert.match(buildFinalReport(resumed), /Claude phase turn: builder\/build-1: completed; host-streamed; submission 1; task [a-f0-9]{12}/);
 	});
 });
 

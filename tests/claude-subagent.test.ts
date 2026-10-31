@@ -4,6 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { buildClaudeSubagentArgs, runClaudeSubagent } from "../extensions/eregion/one-for-all/claude-subagent.js";
+import { createClaudePhaseLifecycle } from "../extensions/eregion/one-for-all/claude-phase-lifecycle.js";
+import { requireHandoff } from "../extensions/eregion/one-for-all/handoffs.js";
+import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
+
+function workflowState(): WorkflowState {
+	return {
+		workflowName: "b", request: "return a build handoff", runId: "run-claude-lifecycle", planPath: "-", interactive: false,
+		answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "running", startedAt: 1, completedAt: null,
+	};
+}
 
 function fixturePath(): string {
 	return path.join(path.dirname(new URL(import.meta.url).pathname), "claude-fixture.mjs");
@@ -73,6 +83,56 @@ test("streams Claude progress, persists its generated session, and resumes it", 
 		assert.equal(resumedResult.exitCode, 0);
 		assert.equal(resumed.sessions.at(-1).sessionId, session.sessionId);
 		assert.match(fs.readFileSync(path.join(cwd, "claude-builder.events.jsonl"), "utf8"), /fixture handoff/);
+	} finally {
+		if (previous === undefined) delete process.env.CLAUDE_CODE_BIN;
+		else process.env.CLAUDE_CODE_BIN = previous;
+	}
+});
+
+test("records a host Claude handoff as validated and completed only after the workflow accepts it", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-lifecycle-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	fs.writeFileSync(path.join(cwd, "agent.md"), "You are a test agent.");
+	const previous = process.env.CLAUDE_CODE_BIN;
+	fs.chmodSync(fixturePath(), 0o755);
+	process.env.CLAUDE_CODE_BIN = fixturePath();
+	try {
+		const workflow = workflowState();
+		const lifecycle = createClaudePhaseLifecycle(workflow, () => {});
+		const invocation = options(cwd);
+		(invocation.options as any).claudeLifecycle = lifecycle;
+		const result = await runClaudeSubagent(invocation.options);
+		const turn = Object.values(workflow.claudePhaseTurns || {})[0];
+		assert.equal(turn?.state, "handoff-written");
+		assert.equal(turn?.submissionCount, 1);
+		requireHandoff(result, "build", 1);
+		assert.equal(workflow.claudePhaseTurns?.[turn!.phaseTurnId]?.state, "completed");
+	} finally {
+		if (previous === undefined) delete process.env.CLAUDE_CODE_BIN;
+		else process.env.CLAUDE_CODE_BIN = previous;
+	}
+});
+
+test("does not replay a persisted submitted host Claude phase", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-no-replay-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	fs.writeFileSync(path.join(cwd, "agent.md"), "You are a test agent.");
+	const previous = process.env.CLAUDE_CODE_BIN;
+	fs.chmodSync(fixturePath(), 0o755);
+	process.env.CLAUDE_CODE_BIN = fixturePath();
+	try {
+		const workflow = workflowState();
+		const lifecycle = createClaudePhaseLifecycle(workflow, () => {});
+		const prepared = lifecycle.prepare({ role: "builder", phase: "build", task: "return a build handoff", mode: "host-streamed" });
+		lifecycle.transition(prepared.turn.phaseTurnId, "Claude-started");
+		lifecycle.transition(prepared.turn.phaseTurnId, "phase-prompt-submitted");
+		const invocation = options(cwd);
+		(invocation.options as any).claudeLifecycle = lifecycle;
+		const result = await runClaudeSubagent(invocation.options);
+		assert.notEqual(result.exitCode, 0);
+		assert.match(result.errorMessage || "", /already submitted|cannot be recovered|not replayed/i);
+		assert.equal(workflow.claudePhaseTurns?.[prepared.turn.phaseTurnId]?.state, "stopped");
+		assert.equal(workflow.claudePhaseTurns?.[prepared.turn.phaseTurnId]?.submissionCount, 1);
 	} finally {
 		if (previous === undefined) delete process.env.CLAUDE_CODE_BIN;
 		else process.env.CLAUDE_CODE_BIN = previous;

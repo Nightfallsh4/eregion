@@ -31,6 +31,7 @@ import type { AgentResult, ProgressEvent } from "./types.js";
 import { getAssistantText } from "./util.js";
 import { GUARDRAIL_RELAY_ENV, startGuardrailRelay, type GuardrailRelayEndpoint } from "../global/guardrails-relay.js";
 import type { AgentSessionRecord, ResolvedRoleExecution } from "./execution.js";
+import type { ClaudePhaseLifecycle } from "./claude-phase-lifecycle.js";
 import { runClaudeSubagent } from "./claude-subagent.js";
 
 export interface TuiSubagentContext {
@@ -72,6 +73,8 @@ export interface SubagentOptions {
   execution?: ResolvedRoleExecution;
   /** Called whenever a provider-owned session is allocated or finishes a turn. */
   onSession?: (record: AgentSessionRecord) => void;
+  /** Durable Claude-only phase lifecycle; absent preserves existing callers. */
+  claudeLifecycle?: ClaudePhaseLifecycle;
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
@@ -352,6 +355,7 @@ export async function runSubagent(
       onProgress: options.onProgress,
       onOutput: options.onOutput,
       onSession: options.onSession,
+      claudeLifecycle: options.claudeLifecycle,
       tui: options.tui,
     });
   }

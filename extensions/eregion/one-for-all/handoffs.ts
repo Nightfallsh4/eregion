@@ -341,11 +341,13 @@ export function requireHandoff(result: AgentResult, phase: PhaseHandoff["phase"]
 			`outputLength=${result.output?.length || 0}`,
 			`model=${result.model || "unknown"}`,
 		].join(", ");
-		throw new Error(
-			`${phase} subagent failed at iteration ${iteration}: ${preview} [${details}]`,
-		);
+		const reason = `${phase} subagent failed at iteration ${iteration}: ${preview} [${details}]`;
+		result.onHandoffFailed?.(reason);
+		throw new Error(reason);
 	}
-	return parseHandoff(result.output, phase, iteration) || fallbackHandoff(result.output, phase, iteration, planPath);
+	const handoff = parseHandoff(result.output, phase, iteration) || fallbackHandoff(result.output, phase, iteration, planPath);
+	result.onHandoffValidated?.();
+	return handoff;
 }
 
 /**

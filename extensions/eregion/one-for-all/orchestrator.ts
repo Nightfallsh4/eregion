@@ -48,7 +48,7 @@ import {
 import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
-import { activeRuns, applyResolvedExecution, assertPlanOutputsExist, createRunId, recordAgentSession, saveState } from "./state.js";
+import { activeRuns, applyResolvedExecution, assertPlanOutputsExist, createRunId, recordAgentSession, saveState, workflowClaudeLifecycle } from "./state.js";
 import { executionForRole, resolveExecution, type ExecutionOverrides } from "./execution.js";
 import { probeClaudeCli } from "./claude-subagent.js";
 import { resolveWorkflow } from "./workflows.js";
@@ -222,6 +222,7 @@ export async function runWorkflow(
 	// A resume uses its recorded topology; legacy state without it remains Pi-only.
 	if (!resumed) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides), probeClaudeCli);
 	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
+	const claudeLifecycle = workflowClaudeLifecycle(cwd, state, pi);
 	const recordSession: NonNullable<Parameters<typeof runSubagent>[0]["onSession"]> = (record) => recordAgentSession(cwd, state, pi, record);
 	saveState(cwd, state, pi);
 	let planHandoff: PhaseHandoff | undefined = hasPersistedPlanPaths
@@ -312,6 +313,7 @@ export async function runWorkflow(
 		effort: effortFor(agentName),
 		execution: subagentExecution(agentName),
 		onSession: recordSession,
+		claudeLifecycle,
 		permissionContext: ctx,
 		permissionWorkflow: useDesignReview ? "DPBT" : "PBT",
 		activityLogPath: state.activityLogPath!,

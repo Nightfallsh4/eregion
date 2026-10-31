@@ -17,7 +17,7 @@ import { buildJustBuildLintRepairTask, buildJustBuildTask } from "./prompts.js";
 import { finishReport } from "./report.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
-import { activeRuns, applyResolvedExecution, createRunId, recordAgentSession, saveState } from "./state.js";
+import { activeRuns, applyResolvedExecution, createRunId, recordAgentSession, saveState, workflowClaudeLifecycle } from "./state.js";
 import { executionForRole, resolveExecution, type AgentSessionRecord, type ExecutionOverrides } from "./execution.js";
 import { probeClaudeCli } from "./claude-subagent.js";
 import { resolveWorkflow } from "./workflows.js";
@@ -159,6 +159,7 @@ export async function runBuildWorkflow(
 	// fields resolves to Pi in executionForRole(), rather than adopting a changed config.
 	if (!resumed) applyResolvedExecution(state, resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides), probeClaudeCli);
 	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
+	const claudeLifecycle = workflowClaudeLifecycle(cwd, state, pi);
 	state.latestOutput = builderModel
 		? `Builder (${herdrTui ? "Herdr TUI tab" : "headless"}): ${builderModel}; effort: ${builderEffort}`
 		: `Builder: no authenticated model resolved; effort: ${builderEffort}`;
@@ -171,6 +172,7 @@ export async function runBuildWorkflow(
 		effort,
 		execution: subagentExecution(agentName),
 		onSession: (record: AgentSessionRecord) => recordAgentSession(cwd, state, pi, record),
+		claudeLifecycle,
 		permissionContext: ctx,
 		permissionWorkflow: "B",
 		activityLogPath: state.activityLogPath!,
