@@ -200,6 +200,52 @@ export interface DesignReviewState {
 	designHandoff?: PhaseHandoff;
 }
 
+export type ClaudePhaseTurnState =
+	| "created"
+	| "terminal-ready"
+	| "Claude-started"
+	| "phase-prompt-submitted"
+	| "waiting-for-permission"
+	| "waiting-for-workspace-trust"
+	| "working"
+	| "handoff-written"
+	| "handoff-validated"
+	| "completed"
+	| "failed"
+	| "stopped";
+
+export type ClaudeExecutorMode = "host-streamed" | "interactive-herdr";
+
+export interface ClaudePhaseTurnRetry {
+	timestamp: number;
+	reason: string;
+	previousTurnId?: string;
+}
+
+/** Durable, non-secret record of one Claude phase attempt. */
+export interface ClaudePhaseTurn {
+	phaseTurnId: string;
+	role: AgentSessionRecord["role"];
+	phase: string;
+	taskHash: string;
+	mode: ClaudeExecutorMode;
+	state: ClaudePhaseTurnState;
+	submissionCount: number;
+	createdAt: number;
+	updatedAt: number;
+	submittedAt?: number;
+	terminalAt?: number;
+	terminalReason?: string;
+	retryOf?: string;
+	retryHistory?: ClaudePhaseTurnRetry[];
+	sessionId?: string;
+	herdrAgentName?: string;
+	herdrTabId?: string;
+	herdrPaneId?: string;
+	handoffPath?: string;
+	handoffNonce?: string;
+}
+
 export interface WorkflowState {
 	/** Stable workflow runner namespace, for example `pbt`. */
 	workflowName: string;
@@ -268,6 +314,8 @@ export interface WorkflowState {
 	claudeOptions?: Record<string, ClaudeExecutionOptions>;
 	/** Provider-owned persistent role session checkpoints. */
 	agentSessions?: Record<string, AgentSessionRecord>;
+	/** Durable per-phase Claude execution ledger; absent on legacy and Pi-only runs. */
+	claudePhaseTurns?: Record<string, ClaudePhaseTurn>;
 	/** Claude CLI version captured by the provider capability probe. */
 	claudeCliVersion?: string;
 	/** Whether this run must finish with the optional documentation maintenance phase. */
