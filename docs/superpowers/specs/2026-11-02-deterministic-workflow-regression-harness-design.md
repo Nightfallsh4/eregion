@@ -10,10 +10,11 @@ Eregion's deterministic Claude/Pi workflow coverage is currently spread across t
   1. `tests/claude-permission-bridge.test.ts`
   2. `tests/guardrails-relay.test.ts`
   3. `tests/claude-subagent.test.ts`
-  4. `tests/claude-interactive-hook.test.ts`
-  5. `tests/claude-interactive-reuse.test.ts`
-  6. `tests/workflow-execution.test.ts`
-  7. `tests/claude-review-workflow.test.ts`
+  4. `tests/claude-phase-lifecycle.test.ts`
+  5. `tests/claude-interactive-hook.test.ts`
+  6. `tests/claude-interactive-reuse.test.ts`
+  7. `tests/workflow-execution.test.ts`
+  8. `tests/claude-review-workflow.test.ts`
 - Retain `verify:integration` as the public compatibility command, but make it delegate to `bun run verify:workflow-regression`. Thus direct integration runs and `verify:all` always execute precisely the named workflow gate rather than a hand-maintained second list.
 - The selected suites jointly assert all release scenarios:
   - Claude local Read/Write/Edit/Bash approvals, external-target prompt content, exact allow/reject/reject-and-stop responses, and cancellation denial (`claude-permission-bridge`).
@@ -21,6 +22,7 @@ Eregion's deterministic Claude/Pi workflow coverage is currently spread across t
   - Nonce-bound interactive handoffs plus malformed-input denial (`claude-interactive-hook`).
   - Reused Claude session relay continuity and safe cleanup across phases (`claude-interactive-reuse`).
   - Foreground Claude session creation, streamed handoff output, and resume (`claude-subagent`).
+  - Durable phase lifecycle persistence and completed-phase replay prevention (`claude-phase-lifecycle`).
   - Workspace-trust polling without task replay, closed-pane replacement with session resume, bounded shell-readiness retry, persisted execution topology, and Pi/Claude executor dispatch (`workflow-execution`).
   - Existing Claude review/finalize workflow coverage retained from `verify:integration` (`claude-review-workflow`).
 - Extend the manifest-contract regression test to pin the exact new command and its composition through `verify:integration` and `verify:all`.

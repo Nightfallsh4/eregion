@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Add `verify:workflow-regression`; it must invoke exactly the seven fixture suites in the approved design, in their recorded order.
+- Add `verify:workflow-regression`; it must invoke exactly the eight fixture suites in the approved design, in their recorded order.
 - `verify:integration` must remain available and delegate to `bun run verify:workflow-regression`.
 - `verify:all` remains the sole CI and quality-profile completion command.
 - The release gate must stay offline and use no real Claude login, provider request, or Herdr installation.
@@ -21,7 +21,7 @@
 ## Review Focus
 
 - **Manifest drift:** `verify:integration` must invoke the named release gate rather than a second inline test list; pin it in `tests/verification-environment.test.ts`.
-- **Scenario omission:** the command must include all seven approved fixture suites, including the relay and executor suites absent from the previous integration list while retaining the prior Claude runner and review suites; pin its exact command string in `tests/verification-environment.test.ts`.
+- **Scenario omission:** the command must include all eight approved fixture suites, including the relay and executor suites absent from the previous integration list while retaining the prior Claude runner, phase-lifecycle, and review suites; pin its exact command string in `tests/verification-environment.test.ts`.
 - **Canonical-gate regression:** `verify:all` must still compose smoke, unit, and integration verification in its existing order; retain its exact assertion in `tests/verification-environment.test.ts`.
 - **Discoverability gap:** both contributor documents must name and describe `verify:workflow-regression`; extend the guidance assertions in `tests/verification-environment.test.ts`.
 - **Determinism regression:** run the named target directly and confirm its fixture-only test suite passes without a real Claude or Herdr dependency.
@@ -37,7 +37,7 @@
 - Modify: `skills/profiles/eregion-core/using-eregion/reference/development.md:61-64`
 
 **Interfaces:**
-- Produces: `bun run verify:workflow-regression`, a deterministic Bun command that runs `claude-permission-bridge`, `guardrails-relay`, `claude-subagent`, `claude-interactive-hook`, `claude-interactive-reuse`, `workflow-execution`, and `claude-review-workflow` in that order.
+- Produces: `bun run verify:workflow-regression`, a deterministic Bun command that runs `claude-permission-bridge`, `guardrails-relay`, `claude-subagent`, `claude-phase-lifecycle`, `claude-interactive-hook`, `claude-interactive-reuse`, `workflow-execution`, and `claude-review-workflow` in that order.
 - Produces: `bun run verify:integration`, retained as an alias that delegates to `bun run verify:workflow-regression`.
 - Consumes: the existing `verify:all` composition and the five existing fixture suites; no production interface changes.
 
@@ -48,7 +48,7 @@ Add the expected exact script value:
 ```ts
 assert.equal(
   scripts["verify:workflow-regression"],
-  "bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
+  "bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-phase-lifecycle.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
 );
 assert.equal(scripts["verify:integration"], "bun run verify:workflow-regression");
 ```
@@ -63,7 +63,7 @@ Expected: FAIL because `verify:workflow-regression` does not yet exist and `veri
 
 - [ ] **Step 3: Implement the release-gate command and documentation**
 
-In `package.json`, add `verify:workflow-regression` with the exact seven-file `bun test` invocation from Step 1, in the approved order. Change `verify:integration` to `bun run verify:workflow-regression`, preserving `verify:all` unchanged.
+In `package.json`, add `verify:workflow-regression` with the exact eight-file `bun test` invocation from Step 1, in the approved order. Change `verify:integration` to `bun run verify:workflow-regression`, preserving `verify:all` unchanged.
 
 Add `verify:workflow-regression` to the README and development-reference verification command lists, describing it as the deterministic workflow/permission/handoff/executor release gate and preserving the existing integration compatibility wording.
 

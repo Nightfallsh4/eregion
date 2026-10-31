@@ -12,7 +12,7 @@ test("publishes the canonical Bun verification commands", () => {
 	assert.equal(scripts["verify:unit"], "bun test");
 	assert.equal(
 		scripts["verify:workflow-regression"],
-		"bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
+		"bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-phase-lifecycle.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
 	);
 	assert.equal(scripts["verify:integration"], "bun run verify:workflow-regression");
 	assert.equal(scripts["verify:package-smoke"], "bash scripts/verify-package-smoke.sh");
