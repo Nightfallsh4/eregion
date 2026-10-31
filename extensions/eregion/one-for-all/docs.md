@@ -672,6 +672,7 @@ Behaviour to know:
   `/…-cleanup` removes Eregion's local Claude event and bridge files but cannot
   delete the Claude Code transcript, which Claude manages globally; the ID stays
   in the state and report.
+- **Observable phase turns; no prompt replay.** `state.json` records each Claude phase turn's ID, task-hash prefix, executor mode, submission count, lifecycle state, session/Herdr identity, and terminal or retry reason. If a matching task hash has already been submitted and is non-terminal, Eregion polls or recovers the recorded interactive turn rather than submitting its prompt again. A foreground host-streamed child cannot survive a parent loss, so that turn is explicitly recorded as `stopped` rather than silently replayed. Interactive handoff paths/nonces are retained only as diagnostics; reports never print nonce values or task text.
 - **No bypass, fail closed.** Eregion never passes `bypassPermissions` or
   `--dangerously-skip-permissions`, and rejects `acceptEdits`, `auto`, and
   `bypassPermissions` in configuration. Claude permission requests are shown in

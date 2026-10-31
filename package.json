@@ -9,7 +9,7 @@
   "type": "module",
   "scripts": {
     "verify:unit": "bun test",
-    "verify:integration": "bun test tests/claude-subagent.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/claude-permission-bridge.test.ts tests/claude-review-workflow.test.ts",
+    "verify:integration": "bun test tests/claude-subagent.test.ts tests/claude-phase-lifecycle.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/claude-permission-bridge.test.ts tests/claude-review-workflow.test.ts",
     "verify:package-smoke": "bash scripts/verify-package-smoke.sh",
     "verify:all": "bun run verify:package-smoke && bun run verify:unit && bun run verify:integration"
   },
