@@ -251,6 +251,8 @@ export interface WorkflowState {
 	workflowName: string;
 	/** Catalog entry that created this run, for example `pbt-simple`. */
 	workflowId?: string;
+	/** Named model-and-effort tier selected when this run started. */
+	tier?: string;
 	request: string;
 	runId: string;
 	/** Legacy single-plan path retained so older persisted runs can be migrated. */

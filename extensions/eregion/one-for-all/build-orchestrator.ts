@@ -52,6 +52,7 @@ export async function runBuildWorkflow(
 	documentationRequested = false,
 	efforts?: SubagentEfforts,
 	overrides?: ExecutionOverrides,
+	tier?: string,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const resumed = Boolean(resumeState);
@@ -64,6 +65,7 @@ export async function runBuildWorkflow(
 	const state: WorkflowState = resumeState || {
 		workflowName: "b",
 		workflowId,
+		...(tier ? { tier } : {}),
 		request,
 		runId,
 		// WorkflowState remains compatible with PBT's plan-bearing state shape,
@@ -87,6 +89,7 @@ export async function runBuildWorkflow(
 	};
 	state.workflowName = "b";
 	state.workflowId = state.workflowId || workflowId;
+	state.tier = state.tier || tier;
 	state.maxIterations = 1;
 	state.maxLintRepairs = Math.max(state.maxLintRepairs || 1, repairLimit);
 	state.iterationCycle = state.iterationCycle || 0;
@@ -137,8 +140,8 @@ export async function runBuildWorkflow(
 	});
 	if (missingOpenRouterModel) await refreshOpenRouterModels(pi);
 
-	const resolvedModels = resolveSubagentModels(ctx, models);
-	const resolvedEfforts = resolveSubagentEfforts(efforts);
+	const resolvedModels = resolveSubagentModels(ctx, resumed && state.agentModels ? state.agentModels : models);
+	const resolvedEfforts = resolveSubagentEfforts(resumed && state.agentEfforts ? state.agentEfforts as SubagentEfforts : efforts);
 	const builderModel = resolvedModels.builder;
 	const builderEffort = resolvedEfforts.builder;
 	const getDocsModel = resolvedModels.getDocs;

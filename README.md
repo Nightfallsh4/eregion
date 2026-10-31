@@ -128,6 +128,23 @@ command itself at each quality barrier, captures its output, and routes
 failures to the persistent phase agent before proceeding. Run
 `/pbt-lint-setup --force` to re-evaluate an existing profile.
 
+### Workflow tiers
+
+A workflow chooses its phases; a **tier** chooses the Pi model and reasoning effort for each phase role. Bundled defaults are `fast` for focused `/b` work and `standard` for PBT, DPBT, PBR, and DPBR. Override the default for one new run with `--tier`:
+
+```text
+/b --tier fast update a deterministic fixture
+/pbt --tier standard add a settings validation rule
+/pbr --tier critical revise permission inheritance
+/flow dpbr --tier standard improve checkout validation
+```
+
+`fast` runs the Planner on Terra and every other role on Luna at medium effort. `standard` uses Terra for non-documentation roles and Luna for `getDocs` and the final Docs agent; Planner and Reviewer use high effort, while the other roles use medium. `critical` uses Sol for Planner, Terra for non-documentation roles, Luna for both document roles, and high effort throughout. The document roles are deliberately distinct: `getDocs` fetches dependency references and `documentation` updates project documentation.
+
+Use `fast` for narrow, deterministic maintenance such as repository inventory, documentation maintenance, run-artifact triage, formatting, and fixtures. Use `standard` for ordinary features and fixes. Use `critical` for architecture, security policy, protocol, persistent-state, release, or unresolved-failure work. A tier never adds or removes phases, changes the Pi/Claude executor, or changes required quality commands.
+
+A bundled `workflows/tiers.json` defines the policies. A project may override or add them in `.pi/workflows/tiers.json`, and set a workflow's default with its `tier` field. Role-specific `PBT_FLOW_MODEL_<ROLE>` and `PBT_FLOW_EFFORT_<ROLE>` environment variables still override the selected tier. The selected tier is recorded with the run, so resume retains it.
+
 PBT and DPBT reserve paired Builder and Tester plans under `acache/plans/`. The Planner must create both before the orchestrator starts Build/Test; invalid or missing output is returned to the Planner for correction. Builder reads only its implementation plan, while Tester reads only its scenario checklist and clears its conditions through passing verification. Normal workflow cleanup preserves both plans for inspection.
 
 `/pbr <request>` runs Plan → Builder-owned TDD → Reviewer. `/dpbr <request>` is the design-review counterpart. Their Planner writes one Builder plan with a non-empty `## Acceptance Criteria` section; the Builder creates/updates and verifies tests without committing. The read-only, plan-only Reviewer evaluates the Git diff, acceptance criteria, test coverage, and every required quality command. It returns defects only to the Builder; once all checks pass, it makes the final commit through a narrowly scoped stage/commit exception. The orchestrator then reruns the required quality commands and verifies that commit before completion.

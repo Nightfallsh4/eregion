@@ -4,25 +4,59 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { getSubagentEffort, getSubagentModel, resolveSubagentEfforts } from "../extensions/eregion/one-for-all/subagent.js";
-import { loadWorkflowDefinitions } from "../extensions/eregion/one-for-all/workflows.js";
+import { loadWorkflowDefinitions, loadWorkflowTiers, resolveWorkflowTier } from "../extensions/eregion/one-for-all/workflows.js";
 
-test("bundled workflows configure high effort for every subagent by default", (t) => {
-	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-workflow-effort-"));
+test("bundled tiers assign the approved models and efforts to every role", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-workflow-tier-"));
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-	const definitions = loadWorkflowDefinitions(cwd);
-	for (const definition of definitions) {
-		assert.equal(definition.efforts?.default, "high", `${definition.id} should default to high effort`);
+	const tiers = loadWorkflowTiers(cwd);
+	assert.deepEqual(tiers.get("fast"), {
+		name: "fast",
+		models: { default: "openai/gpt-5.6-luna", planner: "openai/gpt-5.6-terra" },
+		efforts: { default: "medium" },
+	});
+	assert.deepEqual(tiers.get("standard"), {
+		name: "standard",
+		models: { default: "openai/gpt-5.6-terra", documentation: "openai/gpt-5.6-luna", getDocs: "openai/gpt-5.6-luna" },
+		efforts: { default: "medium", planner: "high", reviewer: "high" },
+	});
+	assert.deepEqual(tiers.get("critical"), {
+		name: "critical",
+		models: { default: "openai/gpt-5.6-terra", planner: "openai/gpt-6.1-sol", documentation: "openai/gpt-5.6-luna", getDocs: "openai/gpt-5.6-luna" },
+		efforts: { default: "high" },
+	});
+});
+
+test("bundled workflows select fast for focused builds and standard otherwise", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-workflow-tier-default-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	for (const definition of loadWorkflowDefinitions(cwd)) {
+		assert.equal(definition.tier, definition.id === "b" ? "fast" : "standard", `${definition.id} should select its bundled tier`);
 	}
 });
 
-test("bundled workflows pin a Get-Docs model and effort", (t) => {
-	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-get-docs-workflow-effort-"));
+test("project tiers merge role overrides and legacy workflows keep direct configuration", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-workflow-tier-project-"));
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-	for (const definition of loadWorkflowDefinitions(cwd)) {
-		assert.ok(definition.models?.getDocs, `${definition.id} configures a Get-Docs model`);
-		assert.equal(definition.efforts?.getDocs, "high", `${definition.id} configures high Get-Docs effort`);
-		assert.equal(resolveSubagentEfforts(definition.efforts).getDocs, "high", `${definition.id} resolves Get-Docs effort`);
-	}
+	const workflowDirectory = path.join(cwd, ".pi", "workflows");
+	fs.mkdirSync(workflowDirectory, { recursive: true });
+	fs.writeFileSync(path.join(workflowDirectory, "tiers.json"), JSON.stringify({
+		standard: { models: { builder: "project/builder" }, efforts: { builder: "low" } },
+		maintenance: { models: { default: "project/maintenance" }, efforts: { default: "minimal" } },
+	}));
+	fs.writeFileSync(path.join(workflowDirectory, "pbt-simple.json"), JSON.stringify({
+		name: "pbt-simple", workflow: "pbt", runner: "pbt", models: { builder: "legacy/builder" }, efforts: { builder: "max" },
+	}));
+
+	const tiers = loadWorkflowTiers(cwd);
+	assert.deepEqual(tiers.get("standard")?.models, { default: "openai/gpt-5.6-terra", documentation: "openai/gpt-5.6-luna", getDocs: "openai/gpt-5.6-luna", builder: "project/builder" });
+	assert.deepEqual(tiers.get("standard")?.efforts, { default: "medium", planner: "high", reviewer: "high", builder: "low" });
+	assert.deepEqual(tiers.get("maintenance"), { name: "maintenance", models: { default: "project/maintenance" }, efforts: { default: "minimal" } });
+
+	const legacy = loadWorkflowDefinitions(cwd).find((definition) => definition.id === "pbt-simple")!;
+	assert.equal(legacy.tier, undefined);
+	assert.deepEqual(resolveWorkflowTier(cwd, legacy), { models: { builder: "legacy/builder" }, efforts: { builder: "max" } });
+	assert.match(resolveWorkflowTier(cwd, legacy, "missing").error || "", /unknown workflow tier/i);
 });
 
 test("Get-Docs model and effort environment overrides take precedence", () => {
@@ -51,7 +85,7 @@ test("Get-Docs model and effort environment overrides take precedence", () => {
 	}
 });
 
-test("bundled PBR and DPBR presets configure a Reviewer role", (t) => {
+test("bundled PBR and DPBR presets resolve the standard Reviewer policy", (t) => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-review-workflow-effort-"));
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	const definitions = loadWorkflowDefinitions(cwd);
@@ -59,8 +93,11 @@ test("bundled PBR and DPBR presets configure a Reviewer role", (t) => {
 		const definition = definitions.find((candidate) => candidate.id === id);
 		assert.ok(definition, `${id} is bundled`);
 		assert.ok(definition.runner === "pbr" || definition.runner === "dpbr", `${id} uses a review runner`);
-		assert.ok(definition.models?.reviewer, `${id} configures a Reviewer model`);
-		assert.equal(resolveSubagentEfforts(definition.efforts).reviewer, "high", `${id} resolves Reviewer effort`);
+		assert.deepEqual(resolveWorkflowTier(cwd, definition), {
+			tier: "standard",
+			models: { default: "openai/gpt-5.6-terra", documentation: "openai/gpt-5.6-luna", getDocs: "openai/gpt-5.6-luna" },
+			efforts: { default: "medium", planner: "high", reviewer: "high" },
+		});
 	}
 });
 
@@ -79,7 +116,7 @@ test("workflow effort configuration supports role and phase overrides", (t) => {
 
 	const definition = loadWorkflowDefinitions(cwd).find((candidate) => candidate.id === "pbt-simple")!;
 	assert.deepEqual(definition.efforts, { default: "low", planner: "xhigh", builder: "max" });
-	assert.equal(definition.models?.planner, "openai/gpt-6.1-sol", "project overrides retain bundled model defaults");
+	assert.equal(definition.models?.default, "openai/gpt-5.6-terra", "project overrides retain the bundled standard tier model");
 	assert.deepEqual(resolveSubagentEfforts(definition.efforts), {
 		designer: "low",
 		planner: "xhigh",

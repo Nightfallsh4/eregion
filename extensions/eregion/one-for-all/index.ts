@@ -42,7 +42,7 @@ import type { WorkflowState } from "./types.js";
 import { updateUI } from "./ui.js";
 import type { ExecutionOverrides } from "./execution.js";
 import type { SubagentRole } from "./subagent.js";
-import { formatWorkflowCatalog, loadWorkflowDefinitions, resolveWorkflow, type WorkflowDefinition } from "./workflows.js";
+import { formatWorkflowCatalog, loadWorkflowDefinitions, resolveWorkflow, resolveWorkflowTier, type WorkflowDefinition } from "./workflows.js";
 import { buildQualitySetupTask, QUALITY_CONFIG_PATH } from "./quality.js";
 import { buildProjectSetupTask, findProjectSetupContext } from "./project-setup.js";
 import { buildDocumentationTask } from "./prompts.js";
@@ -56,11 +56,12 @@ const PROVIDER_FLAG_ROLES: Record<string, SubagentRole> = {
 	designer: "designer", planner: "planner", builder: "builder", tester: "tester", reviewer: "reviewer",
 	documentation: "documentation", "get-docs": "getDocs",
 };
-const PROVIDER_USAGE = "[--pc] [--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
+const PROVIDER_USAGE = "[--tier <name>] [--pc] [--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
 
 const WorkflowStartParams = Type.Object({
 	request: Type.String({ description: "Feature request for the selected workflow" }),
 	workflow: Type.Optional(Type.String({ description: "Workflow catalog ID; defaults to pbt-simple" })),
+	tier: Type.Optional(Type.String({ description: "Named model-and-effort tier for this new run" })),
 	interactive: Type.Optional(Type.Boolean({ description: "Use clarification rounds in the main UI (design phase for DPBT, plan phase for PBT)", default: false })),
 	docs: Type.Optional(Type.Boolean({ description: "Run the final documentation-maintenance subagent after every required Tester and quality gate passes", default: false })),
 	// Keep the original tool parameter working while slash commands use --docs.
@@ -300,18 +301,23 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		});
 	}
 
-	async function startDefinition(definition: WorkflowDefinition, request: string, ctx: ExtensionCommandContext, documentationRequested = false, executionOverrides: ExecutionOverrides = {}): Promise<void> {
+	async function startDefinition(definition: WorkflowDefinition, request: string, ctx: ExtensionCommandContext, documentationRequested = false, executionOverrides: ExecutionOverrides = {}, requestedTier?: string): Promise<void> {
+		const tier = resolveWorkflowTier(ctx.cwd, definition, requestedTier);
+		if (tier.error) {
+			ctx.ui.notify(tier.error, "warning");
+			return;
+		}
 		// Each orchestrator delivers its final report through the replaceable UI.
 		// Do not pass diagnostics through Pi's permanent notification layer.
 		if (definition.runner === "build") {
-			await runBuildWorkflow(pi, ctx, request, definition.maxIterations, undefined, undefined, false, definition.id, definition.models, documentationRequested, definition.efforts, executionOverrides);
+			await runBuildWorkflow(pi, ctx, request, definition.maxIterations, undefined, undefined, false, definition.id, tier.models, documentationRequested, tier.efforts, executionOverrides, tier.tier);
 			return;
 		}
 		if (definition.runner === "pbr" || definition.runner === "dpbr") {
-			await runReviewWorkflow(pi, ctx, request, definition.interactive, definition.maxIterations, undefined, undefined, definition.id, definition.runner === "dpbr", definition.models, definition.efforts, executionOverrides);
+			await runReviewWorkflow(pi, ctx, request, definition.interactive, definition.maxIterations, undefined, undefined, definition.id, definition.runner === "dpbr", tier.models, tier.efforts, executionOverrides, tier.tier);
 			return;
 		}
-		await runWorkflow(pi, ctx, request, definition.interactive, definition.maxIterations, undefined, undefined, false, definition.id, definition.runner === "dpbt", definition.models, documentationRequested, definition.efforts, executionOverrides);
+		await runWorkflow(pi, ctx, request, definition.interactive, definition.maxIterations, undefined, undefined, false, definition.id, definition.runner === "dpbt", tier.models, documentationRequested, tier.efforts, executionOverrides, tier.tier);
 	}
 
 	function toolProviderOverrides(params: Static<typeof WorkflowStartParams>): ExecutionOverrides {
@@ -322,11 +328,12 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		return { ...Object.fromEntries(candidates.filter((entry): entry is [SubagentRole | "default", "pi" | "claude"] => entry[1] !== undefined)), ...(params.claudeAuto ? { claudeAuto: true } : {}) };
 	}
 
-	function parseStartFlags(args: string, allowInteractive: boolean): { request: string; interactive: boolean; documentationRequested: boolean; executionOverrides: ExecutionOverrides; valid: boolean } {
+	function parseStartFlags(args: string, allowInteractive: boolean): { request: string; interactive: boolean; documentationRequested: boolean; executionOverrides: ExecutionOverrides; tier?: string; valid: boolean } {
 		const invalid = { request: "", interactive: false, documentationRequested: false, executionOverrides: {}, valid: false };
 		let interactive = false;
 		let documentationRequested = false;
 		let claudeAuto = false;
+		let tier: string | undefined;
 		const executionOverrides: ExecutionOverrides = {};
 		const requestParts: string[] = [];
 		const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -335,6 +342,11 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			// --doc remains accepted for existing scripts; advertise --docs so its
 			// plural form clearly denotes the distinct documentation phase.
 			if (part === "--docs" || part === "--doc") documentationRequested = true;
+			else if (part === "--tier") {
+				const candidate = parts[++index];
+				if (tier || !candidate || candidate.startsWith("--")) return invalid;
+				tier = candidate;
+			}
 			else if (part === "--claude-auto") { if (claudeAuto) return invalid; claudeAuto = true; }
 			else if (allowInteractive && part === "--interactive") interactive = true;
 			else if (part === "--interactive") return invalid;
@@ -351,7 +363,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			} else requestParts.push(part);
 		}
 		if (claudeAuto) executionOverrides.claudeAuto = true;
-		return { request: requestParts.join(" ").trim(), interactive, documentationRequested, executionOverrides, valid: true };
+		return { request: requestParts.join(" ").trim(), interactive, documentationRequested, executionOverrides, ...(tier ? { tier } : {}), valid: true };
 	}
 
 	async function startFromCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -361,7 +373,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /pbt [--interactive] [--docs] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides, parsed.tier));
 	}
 
 	async function startBCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -371,7 +383,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /b [--docs] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides, parsed.tier));
 	}
 
 	async function startDpbtCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -381,7 +393,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /dpbt [--interactive] [--docs] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides, parsed.tier));
 	}
 
 	async function startReviewCommand(workflow: "pbr" | "dpbr", args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -391,7 +403,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /${workflow} [--interactive] ${PROVIDER_USAGE} <request>`, "warning");
 			return;
 		}
-		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, false, parsed.executionOverrides));
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, false, parsed.executionOverrides, parsed.tier));
 	}
 
 	async function startGenericCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -403,7 +415,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			ctx.ui.notify(`Usage: /flow <workflow-id> [--interactive] [--docs] ${PROVIDER_USAGE} <request>\nAvailable workflows:\n${formatWorkflowCatalog(loadWorkflowDefinitions(ctx.cwd)).join("\n")}`, "warning");
 			return;
 		}
-		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides));
+		startInBackground(ctx, () => startDefinition(definition, parsed.request, ctx, parsed.documentationRequested, parsed.executionOverrides, parsed.tier));
 	}
 
 	pi.registerCommand("pbt", {
@@ -554,21 +566,21 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				"",
 				"PBT workflow commands:",
 				"  /pbt-lint-setup [--force] — inspect the project and configure its required quality profile",
-				"  /pbt [--interactive] [--docs] <request> — plan/build/test; --docs runs the final Docs-agent phase",
-				"  /b [--docs] <request> — focused build, required lint, and optional final Docs-agent phase",
-				"  /doc — visibly inspect, update, and clean docs/ in this current session",
-				"  /b-resume [run-id] [--reset-iteration] — resume a stopped just-build run",
+				"  /pbt [--interactive] [--docs] [--tier <name>] <request> - plan/build/test; --docs runs the final Docs-agent phase",
+				"  /b [--docs] [--tier <name>] <request> - focused build, required lint, and optional final Docs-agent phase",
+				"  /doc - visibly inspect, update, and clean docs/ in this current session",
+				"  /b-resume [run-id] [--reset-iteration] - resume a stopped just-build run",
 				"  /b-stop [run-id] — stop an active just-build run",
 				"  /b-status [run-id] / /b-inspect [run-id] [limit] — inspect just-build progress",
 				"  /b-cleanup [run-id] — close its Builder tab and remove the persistent session",
-				"  /dpbt [--docs] <request> — design/review a mockup, then plan/build/test and an optional Docs-agent phase",
-				"  /dpbt --interactive [--docs] <request> — ask design questions before mockup/review; then plan/build/test",
+				"  /dpbt [--docs] [--tier <name>] <request> - design/review a mockup, then plan/build/test and an optional Docs-agent phase",
+				"  /dpbt --interactive [--docs] <request> - ask design questions before mockup/review; then plan/build/test",
 				"  /dpbt-resume [run-id] [--reset-iteration] — resume a stopped/review-pending DPBT run",
 				"  /dpbt-stop [run-id] — stop an active DPBT run",
 				"  /dpbt-cleanup [run-id] — close DPBT tabs, preview server, and subagent sessions",
 				"  /pbt-resume [run-id] [--reset-iteration] — resume a stopped run; reset the iteration budget when needed",
 				"  /pbt-cleanup [run-id] — close tabs and remove subagent sessions",
-				"  /flow <workflow-id> [--interactive] [--docs] <request> — run a named workflow",
+				"  /flow <workflow-id> [--interactive] [--docs] [--tier <name>] <request> - run a named workflow",
 				"  Provider flags (new runs only; /pbt /dpbt /pbr /dpbr /b /flow): --provider pi|claude, --provider-<role> pi|claude (designer, planner, builder, tester, reviewer, documentation, get-docs); resumes keep their recorded providers",
 				"",
 				"Recent runs:",
@@ -796,12 +808,14 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const definition = resolveWorkflow(ctx.cwd, params.workflow, params.interactive ?? false);
 			if (!definition) return { content: [{ type: "text", text: `Unknown workflow. Available: ${loadWorkflowDefinitions(ctx.cwd).map((item) => item.id).join(", ")}` }], details: {} };
+			const tier = resolveWorkflowTier(ctx.cwd, definition, params.tier);
+			if (tier.error) return { content: [{ type: "text", text: tier.error }], details: {}, isError: true };
 			const overrides = toolProviderOverrides(params);
 			const state = definition.runner === "build"
-				? await runBuildWorkflow(pi, ctx, params.request, params.maxIterations ?? definition.maxIterations, signal, undefined, false, definition.id, definition.models, params.docs ?? params.doc ?? false, definition.efforts, overrides)
+				? await runBuildWorkflow(pi, ctx, params.request, params.maxIterations ?? definition.maxIterations, signal, undefined, false, definition.id, tier.models, params.docs ?? params.doc ?? false, tier.efforts, overrides, tier.tier)
 				: definition.runner === "pbr" || definition.runner === "dpbr"
-					? await runReviewWorkflow(pi, ctx, params.request, definition.interactive, params.maxIterations ?? definition.maxIterations, signal, undefined, definition.id, definition.runner === "dpbr", definition.models, definition.efforts, overrides)
-					: await runWorkflow(pi, ctx, params.request, definition.interactive, params.maxIterations ?? definition.maxIterations, signal, undefined, false, definition.id, definition.runner === "dpbt", definition.models, params.docs ?? params.doc ?? false, definition.efforts, overrides);
+					? await runReviewWorkflow(pi, ctx, params.request, definition.interactive, params.maxIterations ?? definition.maxIterations, signal, undefined, definition.id, definition.runner === "dpbr", tier.models, tier.efforts, overrides, tier.tier)
+					: await runWorkflow(pi, ctx, params.request, definition.interactive, params.maxIterations ?? definition.maxIterations, signal, undefined, false, definition.id, definition.runner === "dpbt", tier.models, params.docs ?? params.doc ?? false, tier.efforts, overrides, tier.tier);
 			return {
 				content: [{ type: "text", text: buildFinalReport(state) }],
 				details: state,

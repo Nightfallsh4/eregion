@@ -166,11 +166,13 @@ test("resuming clears stopped-run errors before the workflow restarts", async (t
 		state.currentAgent = "tester";
 		state.currentActivity = "OLD_ERROR";
 		state.agentStatuses = { tester: { status: "failed", phase: "test", activity: "OLD_ERROR", updatedAt: 1 } };
+		state.tier = "critical";
 		const result = await runWorkflow(pi, ctx, state.request, false, state.maxIterations, undefined, state, true, state.workflowId, workflow === "dpbt");
 		// No lint setup: this run fails anew without invoking child agents. The
 		// first persisted update still shows that the old failure was cleared.
 		assert.equal(result.status, "failed");
 		assert.equal(snapshots[0].status, "running");
+		assert.equal(snapshots[0].tier, "critical");
 		assert.equal(snapshots[0].iterationCycle, 1);
 		assert.equal(snapshots[0].iteration, 0);
 		assert.equal(snapshots[0].failureReason, undefined);
@@ -591,12 +593,13 @@ for (const [command, workflowId] of [["pbt", "pbt-simple"], ["dpbt", "dpbt"], ["
 		oneForAllExtension(pi);
 		const [name, ...rest] = command.split(" ");
 		await withProviderEnv(fakeVersionBinary(cwd), async () => {
-			await commands.get(name!)!.handler([...rest, "--provider", "claude", "--provider-reviewer", "pi", "--provider-get-docs", "pi", "add", "feature"].join(" "), ctx);
+			await commands.get(name!)!.handler([...rest, "--tier", "critical", "--provider", "claude", "--provider-reviewer", "pi", "--provider-get-docs", "pi", "add", "feature"].join(" "), ctx);
 			await waitForTerminalWorkflow(cwd);
 		});
 		assert.deepEqual(notices.filter((notice) => /Usage/.test(notice.text)), []);
 		const state = listStates(cwd)[0]!;
 		assert.equal(state.workflowId, workflowId);
+		assert.equal(state.tier, "critical");
 		assert.equal(state.request, "add feature");
 		assert.equal(state.agentExecutors?.builder, "claude");
 		assert.equal(state.agentExecutors?.reviewer, "pi");
@@ -641,6 +644,8 @@ test("provider flags coexist with --interactive and --docs", async (t) => {
 });
 
 for (const [command, args] of [
+	["pbt", "--tier"],
+	["pbt", "--tier fast --tier standard add feature"],
 	["pbt", "--provider gemini add feature"],
 	["pbt", "--provider add feature"],
 	["pbt", "--provider-tester"],
@@ -659,8 +664,20 @@ for (const [command, args] of [
 		await commands.get(command)!.handler(args, ctx);
 		assert.equal(listStates(cwd).length, 0);
 		assert.match(notices.at(-1)!.text, /Usage: .*--provider pi\|claude.*--provider-<role> pi\|claude/s);
+		assert.match(notices.at(-1)!.text, /--tier <name>/);
 	});
 }
+
+test("an unknown tier is rejected before a workflow run starts", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-tier-unknown-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const { ctx, notices } = makeContext(cwd);
+	const { pi, commands } = makeAPI();
+	oneForAllExtension(pi);
+	await commands.get("pbt")!.handler("--tier unknown add feature", ctx);
+	assert.equal(listStates(cwd).length, 0);
+	assert.match(notices.at(-1)!.text, /Unknown workflow tier: unknown/);
+});
 
 test("pbt_start exposes provider and per-role provider parameters and applies them to the new run", async (t) => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-provider-tool-"));
@@ -670,11 +687,12 @@ test("pbt_start exposes provider and per-role provider parameters and applies th
 	(pi as unknown as { registerTool(tool: never): void }).registerTool = (tool) => tools.set((tool as { name: string }).name, tool);
 	oneForAllExtension(pi);
 	const tool = tools.get("pbt_start")!;
-	for (const key of ["provider", "providerDesigner", "providerPlanner", "providerBuilder", "providerTester", "providerReviewer", "providerDocumentation", "providerGetDocs"]) {
+	for (const key of ["tier", "provider", "providerDesigner", "providerPlanner", "providerBuilder", "providerTester", "providerReviewer", "providerDocumentation", "providerGetDocs"]) {
 		assert.ok(key in tool.parameters.properties, `${key} is a pbt_start parameter`);
 	}
 	const { ctx } = makeContext(cwd);
-	const result = await withProviderEnv(fakeVersionBinary(cwd), () => tool.execute("id", { request: "add feature", provider: "claude", providerTester: "pi" }, undefined, undefined, ctx));
+	const result = await withProviderEnv(fakeVersionBinary(cwd), () => tool.execute("id", { request: "add feature", tier: "critical", provider: "claude", providerTester: "pi" }, undefined, undefined, ctx));
+	assert.equal(result.details.tier, "critical");
 	assert.equal(result.details.agentExecutors?.planner, "claude");
 	assert.equal(result.details.agentExecutors?.tester, "pi");
 });

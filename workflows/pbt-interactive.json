@@ -5,17 +5,7 @@
   "runner": "pbt",
   "description": "Planner clarification rounds, parallel test authoring/build, and a persistent verification/fix loop",
   "interactive": true,
-  "models": {
-    "default": "openai/gpt-5.6-terra",
-    "planner": "openai/gpt-6.1-sol",
-    "builder": "openai/gpt-5.6-terra",
-    "tester": "openai/gpt-5.6-terra",
-    "getDocs": "openai/gpt-5.6-terra"
-  },
-  "efforts": {
-    "default": "high",
-    "getDocs": "high"
-  },
+  "tier": "standard",
   "clarify": {
     "enabled": true,
     "timeout": 120000,

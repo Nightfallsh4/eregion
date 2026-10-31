@@ -53,6 +53,7 @@ export async function runReviewWorkflow(
 	models?: SubagentModels,
 	efforts?: SubagentEfforts,
 	overrides?: ExecutionOverrides,
+	tier?: string,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const runId = resumeState?.runId || createRunId();
@@ -60,18 +61,19 @@ export async function runReviewWorkflow(
 	ensureDirectory(runDir);
 	const builderPlanPath = resumeState?.builderPlanPath || reservePlanPath(cwd, request);
 	const state: WorkflowState = resumeState || {
-		workflowName: useDesignReview ? "dpbr" : "pbr", workflowId, request, runId, planPath: builderPlanPath, builderPlanPath,
+		workflowName: useDesignReview ? "dpbr" : "pbr", workflowId, ...(tier ? { tier } : {}), request, runId, planPath: builderPlanPath, builderPlanPath,
 		interactive, answers: [], questionRounds: 0, handoffs: [], iteration: 0, iterationCycle: 0,
 		maxIterations: Math.max(1, Math.min(20, maxIterations || MAX_ITERATIONS)), status: "running", phase: "plan",
 		startedAt: Date.now(), completedAt: null, activityLogPath: path.join(runDir, "activity.jsonl"), eventCount: 0,
 	};
+	state.tier = state.tier || tier;
 	const controller = new AbortController();
 	if (externalSignal?.aborted) controller.abort(); else externalSignal?.addEventListener("abort", () => controller.abort(), { once: true });
 	activeRuns.set(runId, { state, controller, context: ctx } as RunControl);
 	const config = readQualityConfig(cwd);
 	state.qualityProfile = { commands: config.commands, required: config.required };
-	const agentModels = resolveSubagentModels(ctx, models);
-	const agentEfforts = resolveSubagentEfforts(efforts);
+	const agentModels = resolveSubagentModels(ctx, resumeState?.agentModels || models);
+	const agentEfforts = resolveSubagentEfforts(resumeState?.agentEfforts as SubagentEfforts || efforts);
 	const herdrTui = isHerdrTuiEnabled();
 	state.agentModels = agentModels;
 	state.agentEfforts = agentEfforts;
