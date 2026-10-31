@@ -314,6 +314,12 @@ test("a configured Claude /b run persists its execution, reuses the Builder sess
 		const sessionId = persisted.agentSessions?.builder?.sessionId;
 		assert.ok(sessionId);
 		assert.equal(persisted.agentSessions?.builder?.status, "completed");
+		const phaseTurn = Object.values(persisted.claudePhaseTurns || {})[0];
+		assert.equal(phaseTurn?.role, "builder");
+		assert.equal(phaseTurn?.mode, "host-streamed");
+		assert.equal(phaseTurn?.state, "completed");
+		assert.equal(phaseTurn?.submissionCount, 1);
+		assert.match(phaseTurn?.taskHash || "", /^[a-f0-9]{64}$/);
 
 		persisted.handoffs = [];
 		persisted.status = "failed";
@@ -325,7 +331,9 @@ test("a configured Claude /b run persists its execution, reuses the Builder sess
 		assert.ok(argv[1]!.includes("--resume"));
 		assert.equal(argv[1]![argv[1]!.indexOf("--resume") + 1], sessionId);
 		assert.match(summarizeState(resumed), /executors:.*builder=claude/);
+		assert.match(summarizeState(resumed), /Claude phase turns:.*host-streamed.*submission 1/);
 		assert.match(buildFinalReport(resumed), /builder: claude .*completed/);
+		assert.match(buildFinalReport(resumed), /Claude phase turn: builder\/build-1: completed; host-streamed; submission 1; task [a-f0-9]{12}/);
 	});
 });
 

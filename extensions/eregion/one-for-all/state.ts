@@ -12,6 +12,7 @@ import { LEGACY_RUNS_DIR, RUNS_DIR } from "./constants.js";
 import { formatProgressEvent, readProgress } from "./progress.js";
 import type { AgentSessionRecord, ResolvedExecution } from "./execution.js";
 import type { PlanPaths, RunControl, WorkflowState } from "./types.js";
+import { createClaudePhaseLifecycle, type ClaudePhaseLifecycle } from "./claude-phase-lifecycle.js";
 import { ensureDirectory, isRecord } from "./util.js";
 
 export const activeRuns = new Map<string, RunControl>();
@@ -62,6 +63,11 @@ export function saveState(cwd: string, state: WorkflowState, pi: ExtensionAPI, m
 }
 
 /** Record a provider session checkpoint and persist it atomically (disk only; no session-entry spam). */
+/** Build the shared durable Claude lifecycle for every child of one workflow run. */
+export function workflowClaudeLifecycle(cwd: string, state: WorkflowState, pi: ExtensionAPI): ClaudePhaseLifecycle {
+	return createClaudePhaseLifecycle(state, () => saveState(cwd, state, pi, false));
+}
+
 export function recordAgentSession(cwd: string, state: WorkflowState, pi: ExtensionAPI, record: AgentSessionRecord): void {
 	state.agentSessions = { ...state.agentSessions, [record.role]: record };
 	if (record.cliVersion) state.claudeCliVersion = record.cliVersion;
@@ -164,6 +170,12 @@ export function assertPlanOutputsExist(cwd: string, paths: PlanPaths): void {
 }
 
 /** Non-secret executor/session summary lines: provider, status and session ID only, never transcript content. */
+export function describeClaudePhaseTurns(state: WorkflowState): string[] {
+	return Object.values(state.claudePhaseTurns || {})
+		.sort((left, right) => right.updatedAt - left.updatedAt)
+		.map((turn) => `${turn.role}/${turn.phase}: ${turn.state}; ${turn.mode}; submission ${turn.submissionCount}; task ${turn.taskHash.slice(0, 12)}${turn.sessionId ? `; session ${turn.sessionId}` : ""}${turn.herdrTabId ? `; Herdr tab ${turn.herdrTabId}` : ""}${turn.terminalReason ? `; reason ${turn.terminalReason}` : ""}`);
+}
+
 export function describeExecution(state: WorkflowState): { executors: string; sessions: string[] } {
 	const claudeRoles = Object.entries(state.agentExecutors || {}).filter(([, executor]) => executor === "claude").map(([role]) => `${role}=claude`);
 	const sessions = Object.values(state.agentSessions || {}).map((session) => `${session.role}: ${session.provider} ${session.sessionId || "(no session)"} ${session.status || "unknown"}${session.lastPhase ? ` (${session.lastPhase})` : ""}`);
@@ -198,6 +210,7 @@ export function summarizeState(state: WorkflowState): string {
 			.map(([role, effort]) => `${role}=${effort}`)
 			.join(", ") || "high (default)"}`,
 		`executors: ${describeExecution(state).executors}${state.claudeCliVersion ? ` (Claude Code ${state.claudeCliVersion})` : ""}`,
+		`Claude phase turns: ${describeClaudePhaseTurns(state).join(" | ") || "none"}`, 
 		...(describeExecution(state).sessions.length ? [`sessions: ${describeExecution(state).sessions.join("; ")}`] : []),
 		latest ? `latest: ${latest.phase}${latest.testStage ? `/${latest.testStage}` : ""} — ${latest.summary}` : "latest: none",
 	].join("\n");

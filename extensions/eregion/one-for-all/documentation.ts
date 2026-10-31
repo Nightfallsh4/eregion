@@ -7,7 +7,7 @@ import { isHerdrTuiEnabled } from "./herdr.js";
 import { buildDocumentationTask } from "./prompts.js";
 import { appendProgress } from "./progress.js";
 import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels } from "./subagent.js";
-import { recordAgentSession, saveState } from "./state.js";
+import { recordAgentSession, saveState, workflowClaudeLifecycle } from "./state.js";
 import { executionForRole } from "./execution.js";
 import type { PhaseHandoff, ProgressEvent, WorkflowState } from "./types.js";
 import { updateUI } from "./ui.js";
@@ -66,6 +66,7 @@ export async function runDocumentationPhase(
 		permissionContext: ctx,
 		permissionWorkflow: prefix.toUpperCase(),
 		execution: executionForRole(state, "documentation"),
+		claudeLifecycle: workflowClaudeLifecycle(ctx.cwd, state, pi),
 		onSession: (record) => recordAgentSession(ctx.cwd, state, pi, record),
 		onProgress: (event: ProgressEvent) => {
 			appendProgress(ctx.cwd, state, event);
