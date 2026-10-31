@@ -188,6 +188,54 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		result.errorMessage = "Visible interactive Claude requires the parent Pi permission UI";
 		return result;
 	}
+	const prepared = options.claudeLifecycle?.prepare({ role: options.agentName as AgentSessionRecord["role"], phase: options.phase, task: options.task, mode: "interactive-herdr" });
+	const bindHandoffLifecycle = (phaseTurnId: string) => {
+		result.claudePhaseTurnId = phaseTurnId;
+		result.onHandoffValidated = () => {
+			if (options.claudeLifecycle!.get(phaseTurnId)?.state === "handoff-written") {
+				options.claudeLifecycle!.transition(phaseTurnId, "handoff-validated");
+				options.claudeLifecycle!.transition(phaseTurnId, "completed");
+			}
+		};
+		result.onHandoffFailed = (reason) => {
+			const turn = options.claudeLifecycle!.get(phaseTurnId);
+			if (turn && !["completed", "failed", "stopped"].includes(turn.state)) options.claudeLifecycle!.transition(phaseTurnId, "failed", { reason });
+		};
+	};
+	if (prepared?.action === "recover") {
+		bindHandoffLifecycle(prepared.turn.phaseTurnId);
+		try {
+			result.output = readClaudeInteractiveHandoff(prepared.turn.handoffPath!, prepared.turn.handoffNonce!);
+			options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "handoff-written");
+			result.exitCode = 0;
+			return result;
+		} catch {
+			const agent = prepared.turn.herdrAgentName ? await herdrAgentGet(prepared.turn.herdrAgentName) : undefined;
+			if (!agent) {
+				options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "stopped", { reason: "Submitted interactive Claude phase has no live Herdr agent or nonce-bound handoff; prompt was not replayed" });
+				result.errorMessage = "Submitted interactive Claude phase cannot be recovered; prompt was not replayed";
+				return result;
+			}
+			if (agent.agent_status === "blocked") {
+				options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "waiting-for-workspace-trust");
+				await waitForClaudeIdleAfterTrust(prepared.turn.herdrAgentName!, TIMEOUT_MS, options.signal);
+			}
+			options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "working");
+			await new Promise((resolve) => setTimeout(resolve, 750));
+			try {
+				result.output = readClaudeInteractiveHandoff(prepared.turn.handoffPath!, prepared.turn.handoffNonce!);
+				options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "handoff-written");
+				result.exitCode = 0;
+				return result;
+			} catch (error) {
+				options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "stopped", { reason: error instanceof Error ? error.message : String(error) });
+				result.errorMessage = "Submitted interactive Claude phase did not produce a recoverable handoff; prompt was not replayed";
+				return result;
+			}
+		}
+	}
+	const phaseTurnId = prepared?.turn.phaseTurnId;
+	if (phaseTurnId) bindHandoffLifecycle(phaseTurnId);
 	const cliVersion = probeClaudeCli();
 	const sessionId = options.execution.session?.sessionId || randomUUID();
 	const suffix = options.tui.runId.split("-").at(-1) || options.tui.runId;
@@ -199,7 +247,12 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 	const artifacts = createClaudeInteractivePhaseArtifacts({ runDirectory, sessionId, endpoint: relay.endpoint, cwd: options.cwd, workflow: options.permissionWorkflow || "PBT", role: options.role || options.agentName, phase: options.phase });
 	let tabId = options.execution.session?.herdrTabId;
 	let paneId = options.execution.session?.herdrPaneId;
-	const checkpoint = (status: AgentSessionRecord["status"]) => options.onSession?.({ provider: "claude", role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, herdrAgentName: agentName, herdrTabId: tabId, herdrPaneId: paneId, updatedAt: Date.now() });
+	if (phaseTurnId) options.claudeLifecycle!.attachSession(phaseTurnId, { sessionId, herdrAgentName: agentName, handoffPath: artifacts.handoffPath, handoffNonce: artifacts.nonce });
+	const checkpoint = (status: AgentSessionRecord["status"]) => {
+		const record = { provider: "claude" as const, role: options.agentName as AgentSessionRecord["role"], sessionId, lastPhase: options.phase, status, cliVersion, herdrAgentName: agentName, herdrTabId: tabId, herdrPaneId: paneId, updatedAt: Date.now() };
+		options.onSession?.(record);
+		if (phaseTurnId) options.claudeLifecycle!.attachSession(phaseTurnId, record);
+	};
 	try {
 		const args = ["--append-system-prompt-file", options.agentPath, "--settings", artifacts.settingsPath, "--permission-mode", options.execution.claude?.permissionMode || "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
 		const existing = await herdrAgentGet(agentName);
@@ -223,16 +276,21 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 			signal: options.signal,
 			onRetry: (attempt) => emit({ kind: "started", message: `waiting for Herdr shell readiness before starting Claude (retry ${attempt}/7)` }),
 		});
+		if (phaseTurnId) options.claudeLifecycle!.transition(phaseTurnId, "Claude-started");
 		checkpoint("running");
 		await herdrTabRename(tabId!, `⟳ ${label}`);
 		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;
+		if (phaseTurnId) options.claudeLifecycle!.transition(phaseTurnId, "phase-prompt-submitted");
 		const settled = await herdrAgentPromptWait({ name: agentName, task, timeoutMs: TIMEOUT_MS, signal: options.signal });
 		if (settled.agent_status === "blocked") {
+			if (phaseTurnId) options.claudeLifecycle!.transition(phaseTurnId, "waiting-for-workspace-trust");
 			emit({ kind: "started", message: "Claude is waiting for workspace trust in its Herdr terminal. Approve it there once; the submitted phase will continue automatically." });
 			await waitForClaudeIdleAfterTrust(agentName, TIMEOUT_MS, options.signal);
 		}
+		if (phaseTurnId) options.claudeLifecycle!.transition(phaseTurnId, "working");
 		await new Promise((resolve) => setTimeout(resolve, 750));
 		result.output = readClaudeInteractiveHandoff(artifacts.handoffPath, artifacts.nonce);
+		if (phaseTurnId) options.claudeLifecycle!.transition(phaseTurnId, "handoff-written");
 		result.exitCode = 0;
 		checkpoint("completed");
 		await herdrTabRename(tabId!, `✓ ${label}`);
@@ -240,6 +298,8 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 	} catch (error) {
 		result.errorMessage = error instanceof Error ? error.message : String(error);
 		result.exitCode = 1;
+		const turn = phaseTurnId ? options.claudeLifecycle?.get(phaseTurnId) : undefined;
+		if (turn && !["completed", "failed", "stopped"].includes(turn.state)) options.claudeLifecycle!.transition(phaseTurnId!, options.signal.aborted ? "stopped" : "failed", { reason: result.errorMessage });
 		checkpoint(options.signal.aborted ? "aborted" : "failed");
 		if (agentName) await herdrAgentInterrupt(agentName);
 		if (tabId) await herdrTabRename(tabId, `✗ ${label}`);

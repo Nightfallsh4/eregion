@@ -43,7 +43,7 @@ export interface ClaudePhaseTurnUpdate {
 export interface ClaudePhaseLifecycle {
 	prepare(input: ClaudePhaseTurnInput): { action: "submit" | "recover"; turn: ClaudePhaseTurn };
 	transition(phaseTurnId: string, next: ClaudePhaseTurnState, update?: ClaudePhaseTurnUpdate): ClaudePhaseTurn;
-	attachSession(phaseTurnId: string, session: Pick<AgentSessionRecord, "sessionId" | "herdrAgentName" | "herdrTabId" | "herdrPaneId">): ClaudePhaseTurn;
+	attachSession(phaseTurnId: string, session: ClaudePhaseTurnUpdate): ClaudePhaseTurn;
 	get(phaseTurnId: string): ClaudePhaseTurn | undefined;
 }
 
@@ -118,7 +118,7 @@ export function createClaudePhaseLifecycle(state: WorkflowState, persist: () => 
 			});
 		},
 
-		attachSession(phaseTurnId, session) {
+		attachSession(phaseTurnId, session: ClaudePhaseTurnUpdate) {
 			const current = get(phaseTurnId);
 			if (!current) throw new Error(`Unknown Claude phase turn ${phaseTurnId}`);
 			return save({ ...current, ...session, updatedAt: now() });
