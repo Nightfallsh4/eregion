@@ -359,6 +359,10 @@ export interface AgentResult {
 	model?: string;
 	stopReason?: string;
 	errorMessage?: string;
+	/** In-memory lifecycle hooks; never written to workflow state. */
+	onHandoffValidated?: () => void;
+	onHandoffFailed?: (reason: string) => void;
+	claudePhaseTurnId?: string;
 }
 
 export interface RunControl {
