@@ -88,6 +88,21 @@ test("rejects transitions from terminal state and records bounded retry history"
 	assert.ok((workflow.claudePhaseTurns?.[turn.phaseTurnId]?.terminalReason?.length || 0) < 600);
 });
 
+test("links an automatic retry to its terminal prior turn with a timestamped reason", async () => {
+	const { createClaudePhaseLifecycle } = await lifecycleApi();
+	const workflow = state();
+	const lifecycle = createClaudePhaseLifecycle(workflow, () => {});
+	const first = lifecycle.prepare(input).turn;
+	lifecycle.transition(first.phaseTurnId, "Claude-started");
+	lifecycle.transition(first.phaseTurnId, "phase-prompt-submitted");
+	lifecycle.transition(first.phaseTurnId, "failed", { reason: "fixture failure" });
+
+	const retry = lifecycle.prepare(input).turn;
+	assert.equal(retry.retryOf, first.phaseTurnId);
+	assert.match(retry.retryHistory?.[0]?.reason || "", /retry after failed/i);
+	assert.ok(retry.retryHistory?.[0]?.timestamp);
+});
+
 test("leaves legacy workflow state without a Claude ledger readable until a turn is prepared", async () => {
 	const { createClaudePhaseLifecycle } = await lifecycleApi();
 	const workflow = state();

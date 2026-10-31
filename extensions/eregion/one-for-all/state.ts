@@ -210,7 +210,7 @@ export function summarizeState(state: WorkflowState): string {
 			.map(([role, effort]) => `${role}=${effort}`)
 			.join(", ") || "high (default)"}`,
 		`executors: ${describeExecution(state).executors}${state.claudeCliVersion ? ` (Claude Code ${state.claudeCliVersion})` : ""}`,
-		`Claude phase turns: ${describeClaudePhaseTurns(state).join(" | ") || "none"}`, 
+		`Claude phase turns: ${describeClaudePhaseTurns(state).join(" | ") || "none"}`,
 		...(describeExecution(state).sessions.length ? [`sessions: ${describeExecution(state).sessions.join("; ")}`] : []),
 		latest ? `latest: ${latest.phase}${latest.testStage ? `/${latest.testStage}` : ""} — ${latest.summary}` : "latest: none",
 	].join("\n");

@@ -75,12 +75,15 @@ export function createClaudePhaseLifecycle(state: WorkflowState, persist: () => 
 	return {
 		prepare(input) {
 			const hash = taskHash(input.task);
-			const existing = Object.values(state.claudePhaseTurns || {})
-				.find((turn) => turn.role === input.role && turn.phase === input.phase && turn.mode === input.mode && turn.taskHash === hash && turn.submissionCount > 0 && !isTerminalClaudePhaseTurn(turn));
+			const matching = Object.values(state.claudePhaseTurns || {})
+				.filter((turn) => turn.role === input.role && turn.phase === input.phase && turn.mode === input.mode && turn.taskHash === hash && turn.submissionCount > 0);
+			const existing = matching.find((turn) => !isTerminalClaudePhaseTurn(turn));
 			if (existing) return { action: "recover", turn: existing };
+			const previous = matching.filter(isTerminalClaudePhaseTurn).sort((left, right) => right.updatedAt - left.updatedAt)[0];
 
 			const timestamp = now();
-			const retryReason = boundedReason(input.retryReason);
+			const retryOf = input.retryOf || previous?.phaseTurnId;
+			const retryReason = boundedReason(input.retryReason || (previous ? `retry after ${previous.state}` : undefined));
 			const turn: ClaudePhaseTurn = {
 				phaseTurnId: randomUUID(),
 				role: input.role,
@@ -91,8 +94,8 @@ export function createClaudePhaseLifecycle(state: WorkflowState, persist: () => 
 				submissionCount: 0,
 				createdAt: timestamp,
 				updatedAt: timestamp,
-				...(input.retryOf ? { retryOf: input.retryOf } : {}),
-				...(retryReason ? { retryHistory: [{ timestamp, reason: retryReason, ...(input.retryOf ? { previousTurnId: input.retryOf } : {}) }] } : {}),
+				...(retryOf ? { retryOf } : {}),
+				...(retryReason ? { retryHistory: [{ timestamp, reason: retryReason, ...(retryOf ? { previousTurnId: retryOf } : {}) }] } : {}),
 			};
 			save(turn);
 			return { action: "submit", turn: this.transition(turn.phaseTurnId, "terminal-ready") };
