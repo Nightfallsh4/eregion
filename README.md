@@ -409,8 +409,11 @@ The canonical commands are:
 - `bun run verify:unit` — complete Eregion TypeScript test suite. Pass a
   specific test after `--` for a focused regression, for example
   `bun run verify:unit -- tests/claude-subagent.test.ts`.
-- `bun run verify:integration` — deterministic Claude/Herdr-facing fixture
-  coverage; it never needs a real Claude login or Herdr installation.
+- `bun run verify:workflow-regression` — deterministic workflow release gate for
+  Pi/Claude permissions, handoffs, Herdr recovery, and executor contracts; it
+  never needs a real Claude login or Herdr installation.
+- `bun run verify:integration` — compatibility alias for the workflow regression
+  release gate.
 - `bun run verify:package-smoke` — frozen Bun installation plus an isolated,
   offline `pi -e . --list-models` package-load check.
 - `bun run verify:all` — package smoke, complete suite, and integration gate;
