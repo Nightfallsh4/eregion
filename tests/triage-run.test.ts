@@ -176,6 +176,22 @@ test("triage command delivers a structured JSON report and rejects invalid synta
 	assert.deepEqual(snapshot(cwd), before);
 });
 
+test("triage names a cleaned Pi Get-Docs session using its persisted filename", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-get-docs-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const runId = "run-get-docs";
+	const runDir = path.join(cwd, "acache", "workflow-runs", runId);
+	fs.mkdirSync(runDir, { recursive: true });
+	fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify({
+		...minimalState(runId),
+		agentSessions: { getDocs: { provider: "pi", role: "getDocs", status: "completed", updatedAt: 1_700_000_001_000 } },
+	}));
+
+	const report = triageRun(cwd, runId);
+	assert.equal(report.submissions[0]?.path, path.join(runDir, "get-docs.jsonl"));
+	assert.equal(report.submissions[0]?.available, false);
+});
+
 test("triage rejects unsafe IDs and state identity mismatches before reporting evidence", (t) => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-unsafe-"));
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));

@@ -164,6 +164,10 @@ function messageText(message: unknown): string | undefined {
 	return text || undefined;
 }
 
+function sessionFileName(role: string): string {
+	return SESSION_FILES.find(([, candidate]) => candidate === role)?.[0] || `${role}.jsonl`;
+}
+
 function rolePhase(role: string): PhaseHandoff["phase"] {
 	if (role === "designer") return "design";
 	if (role === "planner") return "plan";
@@ -237,7 +241,7 @@ function inspectSessions(
 		if (fs.existsSync(filePath)) present.set(role, filePath);
 	}
 	for (const [role, record] of Object.entries(state.agentSessions || {})) {
-		if (record.provider === "pi" && !present.has(role)) present.set(role, path.join(runDirectory, `${role === "builder" ? "build" : role}.jsonl`));
+		if (record.provider === "pi" && !present.has(role)) present.set(role, path.join(runDirectory, sessionFileName(role)));
 	}
 	for (const [role, filePath] of present) {
 		if (!fs.existsSync(filePath)) {
