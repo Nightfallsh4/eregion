@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { LEGACY_RUNS_DIR, RUNS_DIR } from "./constants.js";
-import { parseHandoff, validateAuthoringHandoff, validateVerificationHandoff } from "./handoffs.js";
+import { parseHandoff, validateAuthoringHandoff, validatePlanHandoff, validateReviewHandoff, validateReviewPlanHandoff, validateVerificationHandoff } from "./handoffs.js";
 import type { PhaseHandoff, WorkflowState } from "./types.js";
 
 const LEGACY_DOT_PI_RUNS_DIR = path.join(".pi", "pbt-flow-runs");
@@ -210,9 +210,16 @@ function inspectActivity(filePath: string, sources: TriageEvidenceSource[], time
 	}
 }
 
-function validateCandidate(handoff: PhaseHandoff): void {
+function validateCandidate(handoff: PhaseHandoff, state: WorkflowState): void {
+	if (handoff.phase === "plan" && state.workflowName !== "pbr" && state.workflowName !== "dpbr" && state.builderPlanPath && state.testerPlanPath) {
+		validatePlanHandoff(handoff, { builderPlanPath: state.builderPlanPath, testerPlanPath: state.testerPlanPath });
+	}
+	if (handoff.phase === "plan" && (state.workflowName === "pbr" || state.workflowName === "dpbr")) {
+		validateReviewPlanHandoff(handoff, state.builderPlanPath || state.planPath);
+	}
 	if (handoff.phase === "test" && handoff.testStage === "authoring") validateAuthoringHandoff(handoff);
 	if (handoff.phase === "test" && handoff.testStage === "verification") validateVerificationHandoff(handoff);
+	if (handoff.phase === "review") validateReviewHandoff(handoff, { requireCommit: false });
 }
 
 function inspectSessions(
@@ -268,11 +275,11 @@ function inspectSessions(
 				handoffFailures.push({ kind: "parse", message: "Retained assistant handoff candidate could not be parsed", path: filePath, phase: rolePhase(role), ...(entryTimestamp ? { timestamp: entryTimestamp } : {}) });
 				continue;
 			}
-			try { validateCandidate(handoff); } catch (error) {
+			try { validateCandidate(handoff, state); } catch (error) {
 				handoffFailures.push({ kind: "validation", message: error instanceof Error ? error.message : String(error), path: filePath, phase: handoff.phase, ...(entryTimestamp ? { timestamp: entryTimestamp } : {}) });
 			}
 		}
-		submissions.push({ role, path: filePath, available: true, submissionCount: count, retries: Math.max(0, count - hashes.size), promptHashes: [...hashes].map(([hash, hashCount]) => ({ hash, count: hashCount })).sort((left, right) => compareText(left.hash, right.hash)) });
+		submissions.push({ role, path: filePath, available: true, submissionCount: count, retries: Math.max(0, count - 1), promptHashes: [...hashes].map(([hash, hashCount]) => ({ hash, count: hashCount })).sort((left, right) => compareText(left.hash, right.hash)) });
 	}
 }
 

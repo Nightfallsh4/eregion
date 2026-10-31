@@ -63,6 +63,8 @@ test("triage correlates durable state, activity, and role session evidence witho
 	const state = {
 		...minimalState(runId),
 		failureReason: "Herdr used a stale pane after a startup timeout",
+		builderPlanPath: "acache/plans/builder.md",
+		testerPlanPath: "acache/plans/tester.md",
 		handoffs: [
 			{ phase: "plan", iteration: 1, summary: "planned", artifacts: [], decisions: [], completedAt: 1_700_000_010_000 },
 			{ phase: "test", testStage: "verification", iteration: 1, summary: "failed verification", artifacts: [], decisions: [], status: "fail", completedAt: 1_700_000_030_000 },
@@ -79,8 +81,8 @@ test("triage correlates durable state, activity, and role session evidence witho
 	const prompt = "Task: inspect the implementation";
 	fs.writeFileSync(path.join(runDir, "planner.jsonl"), [
 		JSON.stringify({ timestamp: 1_700_000_006_000, type: "message", message: { role: "user", content: prompt } }),
-		JSON.stringify({ timestamp: 1_700_000_007_000, type: "message", message: { role: "assistant", content: [{ type: "text", text: "not a handoff" }] } }),
-		JSON.stringify({ timestamp: 1_700_000_008_000, type: "message", message: { role: "user", content: prompt } }),
+		JSON.stringify({ timestamp: 1_700_000_007_000, type: "message", message: { role: "assistant", content: [{ type: "text", text: "{\"summary\":\"incomplete plan\"}" }] } }),
+		JSON.stringify({ timestamp: 1_700_000_008_000, type: "message", message: { role: "user", content: "Task: corrected plan" } }),
 		"{malformed",
 	].join("\n") + "\n");
 
@@ -89,11 +91,13 @@ test("triage correlates durable state, activity, and role session evidence witho
 	assert.deepEqual(report.timeline.map((entry: any) => entry.timestamp), [...report.timeline.map((entry: any) => entry.timestamp)].sort());
 	assert.equal(report.lastSuccessfulDurableBoundary.phase, "build");
 	assert.equal(report.lastSuccessfulDurableBoundary.completedAt, "2023-11-14T22:13:40.000Z");
-	assert.deepEqual(report.submissions, [{ role: "planner", path: path.join(runDir, "planner.jsonl"), available: true, submissionCount: 2, retries: 1, promptHashes: [{ hash: expectedHash, count: 2 }] }]);
+	const expectedHashes = [expectedHash, createHash("sha256").update("Task: corrected plan").digest("hex")].sort().map((hash) => ({ hash, count: 1 }));
+	assert.deepEqual(report.submissions, [{ role: "planner", path: path.join(runDir, "planner.jsonl"), available: true, submissionCount: 2, retries: 1, promptHashes: expectedHashes }]);
 	assert.match(JSON.stringify(report.failures), /stale-pane/);
 	assert.match(JSON.stringify(report.failures), /startup/);
 	assert.match(JSON.stringify(report.failures), /timeout/);
 	assert.match(JSON.stringify(report.handoffFailures), /malformed.*JSONL/i);
+	assert.match(JSON.stringify(report.handoffFailures), /Plan handoff must include builderPlanPath/);
 	assert.doesNotMatch(JSON.stringify(report), new RegExp(prompt));
 	assert.equal(report.sources.find((source: any) => source.kind === "activity").path, path.join(runDir, "activity.jsonl"));
 });
