@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { triageRun } from "../extensions/eregion/one-for-all/triage.js";
+import { renderTriageRunJson, renderTriageRunReport, triageRun } from "../extensions/eregion/one-for-all/triage.js";
 
 function snapshot(root: string): Map<string, { content: string; mtimeMs: number }> {
 	const files = new Map<string, { content: string; mtimeMs: number }>();
@@ -95,6 +95,49 @@ test("triage correlates durable state, activity, and role session evidence witho
 	assert.doesNotMatch(JSON.stringify(report), new RegExp(prompt));
 	assert.equal(report.sources.find((source: any) => source.kind === "activity").path, path.join(runDir, "activity.jsonl"));
 });
+
+test("triage pairs Claude journal permissions and reports unavailable Claude evidence without payloads", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-claude-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const runId = "run-claude";
+	const runDir = path.join(cwd, "acache", "workflow-runs", runId);
+	fs.mkdirSync(runDir, { recursive: true });
+	const state = {
+		...minimalState(runId),
+		agentSessions: {
+			builder: { provider: "claude", role: "builder", status: "completed", updatedAt: 1_700_000_001_000 },
+			tester: { provider: "claude", role: "tester", status: "failed", updatedAt: 1_700_000_002_000 },
+		},
+	};
+	fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify(state));
+	fs.writeFileSync(path.join(runDir, "activity.jsonl"), JSON.stringify({ timestamp: 1_700_000_003_000, agent: "builder", phase: "build", kind: "tool-start", message: "Permission requested: Bash" }) + "\n");
+	const builderJournal = path.join(runDir, "claude-builder.events.jsonl");
+	fs.writeFileSync(builderJournal, [
+		JSON.stringify({ type: "permission-request", request_id: "p1", tool_name: "Bash", command: "secret-command" }),
+		JSON.stringify({ type: "permission-decision", request_id: "p1", tool_name: "Bash", decision: "allow" }),
+		JSON.stringify({ type: "permission-request", request_id: "p2", tool_name: "Read" }),
+		JSON.stringify({ type: "stderr", message: "provider diagnostic" }),
+		JSON.stringify({ type: "result", result: "secret-command" }),
+	].join("\n") + "\n");
+
+	const first = triageRun(cwd, runId) as any;
+	const second = triageRun(cwd, runId) as any;
+	assert.deepEqual(first.permissions, [
+		{ role: "builder", requestId: "p1", toolName: "Bash", decision: "allow", available: true, path: builderJournal, timestamp: "2023-11-14T22:13:23.000Z" },
+		{ role: "builder", requestId: "p2", toolName: "Read", decision: null, available: true, path: builderJournal, timestamp: expectFileTimestamp(builderJournal) },
+		{ role: "tester", available: false, path: path.join(runDir, "claude-tester.events.jsonl"), note: "Claude journal is unavailable" },
+	]);
+	assert.deepEqual(first.submissions.find((entry: any) => entry.role === "builder"), { role: "builder", path: builderJournal, available: false, submissionCount: null, retries: null, promptHashes: [], note: "Claude journals do not persist submitted prompt text" });
+	assert.equal(first.sources.find((source: any) => source.path === builderJournal).kind, "claude-journal");
+	assert.equal(renderTriageRunJson(first), renderTriageRunJson(second));
+	assert.equal(renderTriageRunReport(first), renderTriageRunReport(second));
+	assert.doesNotMatch(renderTriageRunJson(first), /secret-command/);
+	assert.doesNotMatch(renderTriageRunReport(first), /secret-command/);
+});
+
+function expectFileTimestamp(filePath: string): string {
+	return new Date(fs.statSync(filePath).mtimeMs).toISOString();
+}
 
 test("triage rejects unsafe IDs and state identity mismatches before reporting evidence", (t) => {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-triage-unsafe-"));

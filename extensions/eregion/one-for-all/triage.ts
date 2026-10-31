@@ -73,6 +73,17 @@ export interface TriageHandoffFailure {
 	timestamp?: string;
 }
 
+export interface TriagePermission {
+	role: string;
+	available: boolean;
+	path: string;
+	requestId?: string;
+	toolName?: string;
+	decision?: string | null;
+	timestamp?: string;
+	note?: string;
+}
+
 export interface TriageRunReport {
 	schemaVersion: 1;
 	run: {
@@ -87,7 +98,7 @@ export interface TriageRunReport {
 	timeline: TriageTimelineEntry[];
 	lastSuccessfulDurableBoundary: TriageDurableBoundary | null;
 	submissions: TriageSubmission[];
-	permissions: unknown[];
+	permissions: TriagePermission[];
 	failures: TriageFailure[];
 	handoffFailures: TriageHandoffFailure[];
 	investigation: { path: string; available: boolean; timestamp?: string; reason: string }[];
@@ -265,6 +276,73 @@ function inspectSessions(
 	}
 }
 
+function inspectClaudeJournals(
+	runDirectory: string,
+	state: WorkflowState,
+	sources: TriageEvidenceSource[],
+	timeline: TriageTimelineEntry[],
+	submissions: TriageSubmission[],
+	permissions: TriagePermission[],
+	failures: TriageFailure[],
+	handoffFailures: TriageHandoffFailure[],
+): void {
+	const journals = new Map<string, string>();
+	try {
+		for (const entry of fs.readdirSync(runDirectory, { withFileTypes: true })) {
+			const match = /^claude-(.+)\.events\.jsonl$/.exec(entry.name);
+			if (entry.isFile() && match) journals.set(match[1]!, path.join(runDirectory, entry.name));
+		}
+	} catch {
+		// State remains usable if the run directory becomes unreadable after state loading.
+	}
+	const claudeRoles = new Set(Object.entries(state.agentSessions || {}).filter(([, session]) => session.provider === "claude").map(([role]) => role));
+	for (const role of journals.keys()) claudeRoles.add(role);
+	for (const role of [...claudeRoles].sort(compareText)) {
+		const journalPath = journals.get(role) || path.join(runDirectory, `claude-${role}.events.jsonl`);
+		if (!journals.has(role)) {
+			sources.push(source("claude-journal", journalPath, false, "Claude journal is absent or was cleaned"));
+			if (!submissions.some((entry) => entry.role === role)) {
+				submissions.push({ role, path: journalPath, available: false, submissionCount: null, retries: null, promptHashes: [], note: "Claude journals do not persist submitted prompt text" });
+			}
+			permissions.push({ role, available: false, path: journalPath, note: "Claude journal is unavailable" });
+			continue;
+		}
+		sources.push(source("claude-journal", journalPath, true));
+		if (!submissions.some((entry) => entry.role === role)) {
+			submissions.push({ role, path: journalPath, available: false, submissionCount: null, retries: null, promptHashes: [], note: "Claude journals do not persist submitted prompt text" });
+		}
+		const requestTimes = timeline.filter((entry) => entry.kind === "activity" && entry.role === role && /permission requested/i.test(entry.detail)).map((entry) => entry.timestamp).filter((entry): entry is string => Boolean(entry));
+		const requested = new Map<string, { toolName?: string; index: number }>();
+		const decisions = new Map<string, string>();
+		for (const [index, line] of fs.readFileSync(journalPath, "utf8").split("\n").entries()) {
+			if (!line.trim()) continue;
+			let event: any;
+			try { event = JSON.parse(line); } catch {
+				handoffFailures.push({ kind: "malformed-jsonl", message: `Malformed Claude journal JSONL record ${index + 1}`, path: journalPath });
+				continue;
+			}
+			if (!event || typeof event !== "object") continue;
+			if (event.type === "permission-request" && typeof event.request_id === "string") {
+				requested.set(event.request_id, { ...(typeof event.tool_name === "string" ? { toolName: event.tool_name } : {}), index: requested.size });
+				continue;
+			}
+			if (event.type === "permission-decision" && typeof event.request_id === "string") {
+				if (typeof event.decision === "string") decisions.set(event.request_id, event.decision);
+				continue;
+			}
+			if ((event.type === "stderr" || event.type === "result") && typeof event.message === "string") addFailure(failures, event.message, journalPath);
+		}
+		const journalTimestamp = sourceTimestamp(journalPath);
+		for (const [requestId, request] of requested) {
+			const requestTimestamp = requestTimes[request.index] || journalTimestamp;
+			permissions.push({ role, requestId, ...(request.toolName ? { toolName: request.toolName } : {}), decision: decisions.get(requestId) || null, available: true, path: journalPath, ...(requestTimestamp ? { timestamp: requestTimestamp } : {}) });
+		}
+		for (const [requestId, decision] of decisions) {
+			if (!requested.has(requestId)) permissions.push({ role, requestId, decision, available: true, path: journalPath, ...(journalTimestamp ? { timestamp: journalTimestamp } : {}), note: "permission decision has no retained request" });
+		}
+	}
+}
+
 function latestBoundary(state: WorkflowState, statePath: string): TriageDurableBoundary | null {
 	const candidates = state.handoffs
 		.filter((handoff) => handoff.status !== "fail" && timestamp(handoff.completedAt))
@@ -306,6 +384,8 @@ export function triageRun(cwd: string, runId: string): TriageRunReport {
 	if (state.failureReason) addFailure(failures, state.failureReason, statePath, completed?.iso);
 	inspectActivity(path.join(runDirectory, "activity.jsonl"), sources, timeline, failures, handoffFailures);
 	inspectSessions(runDirectory, state, sources, timeline, submissions, failures, handoffFailures);
+	const permissions: TriagePermission[] = [];
+	inspectClaudeJournals(runDirectory, state, sources, timeline, submissions, permissions, failures, handoffFailures);
 	const boundary = latestBoundary(state, statePath);
 	const investigation = sources.map((item) => ({ path: item.path, available: item.available, ...(item.timestamp ? { timestamp: item.timestamp } : {}), reason: item.note || (item.kind === "state" ? "authoritative workflow state" : `${item.kind} evidence`) }));
 	return {
@@ -315,7 +395,7 @@ export function triageRun(cwd: string, runId: string): TriageRunReport {
 		timeline: sortTimestamped(timeline),
 		lastSuccessfulDurableBoundary: boundary,
 		submissions: submissions.sort((left, right) => compareText(left.role, right.role) || compareText(left.path, right.path)),
-		permissions: [],
+		permissions: permissions.sort((left, right) => compareText(left.role, right.role) || compareText(left.requestId || "", right.requestId || "") || compareText(left.path, right.path)),
 		failures: sortTimestamped(failures),
 		handoffFailures: sortTimestamped(handoffFailures),
 		investigation: investigation.sort((left, right) => compareText(left.path, right.path)),
@@ -343,7 +423,7 @@ export function renderTriageRunReport(report: TriageRunReport): string {
 		...(report.submissions.length ? report.submissions.map((entry) => `- ${entry.role}: ${entry.available ? `${entry.submissionCount} submission(s), ${entry.retries} retry/repeated hash(es)` : `unavailable (${entry.note || "session missing"})`} — ${entry.path}`) : ["- No role-session submission evidence recorded."]),
 		"",
 		"## Permissions",
-		"- No Claude journal permission evidence recorded.",
+		...(report.permissions.length ? report.permissions.map((entry) => `- ${entry.role}: ${entry.available ? `${entry.toolName || "unknown tool"} ${entry.decision || "decision unavailable"}${entry.requestId ? ` (${entry.requestId})` : ""}` : `unavailable (${entry.note || "journal missing"})`} — ${entry.path}`) : ["- No Claude journal permission evidence recorded."]),
 		"",
 		"## Stale pane, startup, and timeout failures",
 		...(report.failures.length ? report.failures.map((failure) => `- [${failure.category}] ${failure.timestamp || "timestamp unavailable"}: ${failure.message} (${failure.path})`) : ["- None observed in retained structured evidence."]),
