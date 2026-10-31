@@ -129,7 +129,7 @@ function requestInteractiveClaudePermission(
 		socket.setEncoding("utf8");
 		socket.on("connect", () =>
 			socket.write(
-				JSON.stringify({ token: endpoint.token, interactiveClaude }) + "\n",
+				`${JSON.stringify({ token: endpoint.token, interactiveClaude })}\n`,
 			),
 		);
 		socket.on("data", (chunk) => {

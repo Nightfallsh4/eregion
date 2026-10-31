@@ -430,14 +430,14 @@ export default function clarify(pi: ExtensionAPI) {
 							for (const q of questions) {
 								const a = answers.get(q.id);
 								if (a) {
-									add(`  ${theme.fg("accent", q.label + ":")}`);
+									add(`  ${theme.fg("accent", `${q.label}:`)}`);
 									const display = a.wasCustom
 										? `${theme.fg("muted", "(custom) ")}${theme.fg("text", a.answer)}`
 										: `${theme.fg("text", `${a.index}. ${a.answer}`)}`;
 									add(`    ${display}`);
 								} else {
 									add(
-										`  ${theme.fg("accent", q.label + ":")} ${theme.fg("warning", "(unanswered)")}`,
+										`  ${theme.fg("accent", `${q.label}:`)} ${theme.fg("warning", "(unanswered)")}`,
 									);
 								}
 							}
@@ -590,8 +590,8 @@ export default function clarify(pi: ExtensionAPI) {
 				const q = details.questions.find((q) => q.id === a.questionId);
 				const label = q?.label ?? a.questionId;
 				const prefix = a.wasCustom
-					? `${theme.fg("accent", "✎")} ${theme.fg("muted", label + ":")} `
-					: `${theme.fg("success", "✓")} ${theme.fg("accent", label + ":")} `;
+					? `${theme.fg("accent", "✎")} ${theme.fg("muted", `${label}:`)} `
+					: `${theme.fg("success", "✓")} ${theme.fg("accent", `${label}:`)} `;
 				const answer = a.wasCustom
 					? theme.fg("text", a.answer)
 					: theme.fg("text", `${a.index}. ${a.answer}`);

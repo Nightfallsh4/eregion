@@ -160,7 +160,7 @@ export function addWhitelistedPath(
 	mkdirSync(dirname(file), { recursive: true });
 	const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
 	try {
-		writeFileSync(temporary, JSON.stringify({ whitelist }, null, 2) + "\n", {
+		writeFileSync(temporary, `${JSON.stringify({ whitelist }, null, 2)}\n`, {
 			mode: 0o600,
 			flag: "wx",
 		});
@@ -253,7 +253,7 @@ function isApproved(absolutePath: string, cwd: string): boolean {
 	]) {
 		if (
 			normalized === path ||
-			normalized.startsWith(path === "/" ? path : path + "/")
+			normalized.startsWith(path === "/" ? path : `${path}/`)
 		)
 			return true;
 	}
@@ -264,7 +264,7 @@ function isAlwaysSafe(absolutePath: string): boolean {
 	const normalized = normalize(absolutePath);
 	for (const safe of ALWAYS_SAFE_PATHS) {
 		if (normalized === safe.path) return true;
-		if (safe.prefix && normalized.startsWith(safe.path + "/")) return true;
+		if (safe.prefix && normalized.startsWith(`${safe.path}/`)) return true;
 	}
 	return false;
 }
@@ -315,7 +315,7 @@ function isPiInstallPath(absolutePath: string): boolean {
 	if (!PI_INSTALL_DIR) return false;
 	const normalized = normalize(absolutePath);
 	return (
-		normalized === PI_INSTALL_DIR || normalized.startsWith(PI_INSTALL_DIR + "/")
+		normalized === PI_INSTALL_DIR || normalized.startsWith(`${PI_INSTALL_DIR}/`)
 	);
 }
 
@@ -355,7 +355,7 @@ function isInsideCwd(absolutePath: string, cwd: string): boolean {
 	const normalizedPath = normalize(absolutePath);
 	// Exactly equals cwd, or is a subdirectory/file within cwd
 	if (normalizedPath === normalizedCwd) return true;
-	return normalizedPath.startsWith(normalizedCwd + "/");
+	return normalizedPath.startsWith(`${normalizedCwd}/`);
 }
 
 interface PathInfo {

@@ -141,7 +141,7 @@ test("triage correlates durable state, activity, and role session evidence witho
 	fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify(state));
 	fs.writeFileSync(
 		path.join(runDir, "activity.jsonl"),
-		[
+		`${[
 			JSON.stringify({
 				timestamp: 1_700_000_040_000,
 				agent: "planner",
@@ -156,12 +156,12 @@ test("triage correlates durable state, activity, and role session evidence witho
 				kind: "started",
 				message: "started",
 			}),
-		].join("\n") + "\n",
+		].join("\n")}\n`,
 	);
 	const prompt = "Task: inspect the implementation";
 	fs.writeFileSync(
 		path.join(runDir, "planner.jsonl"),
-		[
+		`${[
 			JSON.stringify({
 				timestamp: 1_700_000_006_000,
 				type: "message",
@@ -181,7 +181,7 @@ test("triage correlates durable state, activity, and role session evidence witho
 				message: { role: "user", content: "Task: corrected plan" },
 			}),
 			"{malformed",
-		].join("\n") + "\n",
+		].join("\n")}\n`,
 	);
 
 	const report = triageRun(cwd, runId) as any;
@@ -252,18 +252,18 @@ test("triage pairs Claude journal permissions and reports unavailable Claude evi
 	fs.writeFileSync(path.join(runDir, "state.json"), JSON.stringify(state));
 	fs.writeFileSync(
 		path.join(runDir, "activity.jsonl"),
-		JSON.stringify({
+		`${JSON.stringify({
 			timestamp: 1_700_000_003_000,
 			agent: "builder",
 			phase: "build",
 			kind: "tool-start",
 			message: "Permission requested: Bash",
-		}) + "\n",
+		})}\n`,
 	);
 	const builderJournal = path.join(runDir, "claude-builder.events.jsonl");
 	fs.writeFileSync(
 		builderJournal,
-		[
+		`${[
 			JSON.stringify({
 				type: "permission-request",
 				request_id: "p1",
@@ -283,7 +283,7 @@ test("triage pairs Claude journal permissions and reports unavailable Claude evi
 			}),
 			JSON.stringify({ type: "stderr", message: "provider diagnostic" }),
 			JSON.stringify({ type: "result", result: "secret-command" }),
-		].join("\n") + "\n",
+		].join("\n")}\n`,
 	);
 
 	const first = triageRun(cwd, runId) as any;

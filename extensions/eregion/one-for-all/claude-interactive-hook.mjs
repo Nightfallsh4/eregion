@@ -5,7 +5,7 @@ import net from "node:net";
 const metadataPath = process.argv[2];
 const deny = (message, interrupt = false) => {
 	process.stdout.write(
-		JSON.stringify({
+		`${JSON.stringify({
 			hookSpecificOutput: {
 				hookEventName: "PermissionRequest",
 				decision: {
@@ -14,7 +14,7 @@ const deny = (message, interrupt = false) => {
 					...(interrupt ? { interrupt: true } : {}),
 				},
 			},
-		}) + "\n",
+		})}\n`,
 	);
 	process.exitCode = interrupt ? 2 : 0;
 };
@@ -68,12 +68,12 @@ process.stdin.on("end", () => {
 					...(decision?.interrupt ? { interrupt: true } : {}),
 				};
 		process.stdout.write(
-			JSON.stringify({
+			`${JSON.stringify({
 				hookSpecificOutput: {
 					hookEventName: "PermissionRequest",
 					decision: hookDecision,
 				},
-			}) + "\n",
+			})}\n`,
 		);
 	};
 	const timer = setTimeout(
@@ -87,7 +87,7 @@ process.stdin.on("end", () => {
 	);
 	socket.on("connect", () =>
 		socket.write(
-			JSON.stringify({
+			`${JSON.stringify({
 				token: endpoint.token,
 				interactiveClaude: {
 					toolName: hook.tool_name,
@@ -97,7 +97,7 @@ process.stdin.on("end", () => {
 					role: metadata.role,
 					phase: metadata.phase,
 				},
-			}) + "\n",
+			})}\n`,
 		),
 	);
 	socket.on("data", (chunk) => {

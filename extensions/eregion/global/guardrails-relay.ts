@@ -127,7 +127,7 @@ export function requestGuardrailPermission(
 		signal?.addEventListener("abort", abort, { once: true });
 		socket.on("connect", () => {
 			clearTimeout(connectTimer);
-			socket.write(JSON.stringify({ token: endpoint.token, title }) + "\n");
+			socket.write(`${JSON.stringify({ token: endpoint.token, title })}\n`);
 		});
 		socket.on("data", (chunk) => {
 			buffer += chunk.toString();
@@ -201,7 +201,7 @@ export async function startGuardrailRelay(options: {
 					)
 						.then((choice) => {
 							if (!socket.destroyed)
-								socket.end(JSON.stringify({ choice }) + "\n");
+								socket.end(`${JSON.stringify({ choice })}\n`);
 						})
 						.catch(() => socket.destroy());
 					return;
@@ -254,9 +254,9 @@ export async function startGuardrailRelay(options: {
 				) {
 					if (!socket.destroyed)
 						socket.end(
-							JSON.stringify({
+							`${JSON.stringify({
 								decision: { behavior: "allow", updatedInput: input },
-							}) + "\n",
+							})}\n`,
 						);
 					return;
 				}
@@ -294,7 +294,7 @@ export async function startGuardrailRelay(options: {
 									...(outcome.stop ? { interrupt: true } : {}),
 								};
 						if (!socket.destroyed)
-							socket.end(JSON.stringify({ decision }) + "\n");
+							socket.end(`${JSON.stringify({ decision })}\n`);
 					})
 					.catch(() => socket.destroy());
 			} catch {

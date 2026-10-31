@@ -73,7 +73,7 @@ export function normalizeIssue(
 		typeof value.details === "string" ? value.details : recommendedAction;
 	const severity = value.severity === "warning" ? "warning" : "error";
 	const stableFallbackId = `test-issue-${
-		(asString(value.test, "relevant-test") + "-" + description)
+		`${asString(value.test, "relevant-test")}-${description}`
 			.toLowerCase()
 			.replace(/[^a-z0-9]+/g, "-")
 			.replace(/^-|-$/g, "")

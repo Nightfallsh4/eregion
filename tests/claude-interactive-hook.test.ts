@@ -85,7 +85,7 @@ for (const decision of [
 						phase: "build",
 					},
 				});
-				socket.end(JSON.stringify({ decision }) + "\n");
+				socket.end(`${JSON.stringify({ decision })}\n`);
 			});
 		});
 		try {
