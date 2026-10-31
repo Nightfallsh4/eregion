@@ -108,7 +108,6 @@ import {
 	readQualityConfig,
 	renderQualityFailure,
 	runQualityCommand,
-	type QualityConfig,
 } from "./quality.js";
 import { runDocumentationPhase } from "./documentation.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";

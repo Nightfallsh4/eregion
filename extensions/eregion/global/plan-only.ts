@@ -148,7 +148,7 @@ export default function planOnlyExtension(pi: ExtensionAPI): void {
 	});
 
 	// Block write and edit tools directly
-	pi.on("tool_call", async (event, ctx) => {
+	pi.on("tool_call", async (event, _ctx) => {
 		if (!planOnlyEnabled) return;
 
 		// Block the write tool (creates/overwrites files)

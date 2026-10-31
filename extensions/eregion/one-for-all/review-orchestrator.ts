@@ -47,7 +47,6 @@ import {
 	type SubagentRole,
 } from "./subagent.js";
 import type {
-	PhaseHandoff,
 	ProgressEvent,
 	QualityRun,
 	RunControl,

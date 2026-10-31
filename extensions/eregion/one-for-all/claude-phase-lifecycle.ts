@@ -13,7 +13,7 @@ const TERMINAL_STATES = new Set<ClaudePhaseTurnState>([
 	"stopped",
 ]);
 const MAX_REASON_LENGTH = 512;
-const MAX_RETRY_HISTORY = 10;
+const _MAX_RETRY_HISTORY = 10;
 const CONTROL_CHARACTERS = new RegExp("[\\u0000-\\u001f\\u007f]+", "g");
 
 const TRANSITIONS: Readonly<

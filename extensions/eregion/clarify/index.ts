@@ -84,7 +84,7 @@ const ClarifyParams = Type.Object({
 // ─── Helper ──────────────────────────────────────────────────────────────────
 
 function renderOption(
-	lines: string[],
+	_lines: string[],
 	add: (s: string) => void,
 	theme: Pick<Theme, "fg" | "bg">,
 	index: number,

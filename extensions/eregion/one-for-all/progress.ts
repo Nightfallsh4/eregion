@@ -11,7 +11,7 @@ import type { ProgressEvent, WorkflowState } from "./types.js";
 import { ensureDirectory, truncate } from "./util.js";
 
 export function appendProgress(
-	cwd: string,
+	_cwd: string,
 	state: WorkflowState,
 	event: ProgressEvent,
 ): void {
@@ -49,7 +49,7 @@ export function appendProgress(
 }
 
 export function readProgress(
-	cwd: string,
+	_cwd: string,
 	state: WorkflowState,
 	limit = 80,
 ): ProgressEvent[] {

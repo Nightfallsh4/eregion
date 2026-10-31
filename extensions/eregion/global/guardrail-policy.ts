@@ -45,7 +45,7 @@ const SENSITIVE_FILE_PATTERNS: Array<{
 	},
 	{
 		name: "Credentials file",
-		match: (fullPath, fileName) =>
+		match: (_fullPath, fileName) =>
 			fileName === "credentials" ||
 			fileName === "credentials.json" ||
 			fileName === "secrets" ||

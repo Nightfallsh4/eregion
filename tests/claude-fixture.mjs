@@ -13,7 +13,7 @@ const value = (flag) => {
 const sessionId = value("--resume") || value("--session-id") || randomUUID();
 const scenario = process.env.CLAUDE_FIXTURE_SCENARIO || "basic";
 const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
-const permission = (id, tool_name, input, subtype = "can_use_tool") => ({
+const _permission = (id, tool_name, input, subtype = "can_use_tool") => ({
 	type: "control_request",
 	request_id: id,
 	request: { subtype, tool_name, input, tool_use_id: `tool-${id}` },

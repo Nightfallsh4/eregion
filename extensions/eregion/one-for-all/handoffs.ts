@@ -16,7 +16,6 @@ import type {
 	ClarificationRequest,
 	DecisionEntry,
 	IssueResolution,
-	IssueLedgerEntry,
 	PhaseHandoff,
 	PlanPaths,
 	TestIssue,

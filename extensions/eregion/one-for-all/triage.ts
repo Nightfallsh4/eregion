@@ -392,7 +392,7 @@ function inspectSessions(
 	sources: TriageEvidenceSource[],
 	timeline: TriageTimelineEntry[],
 	submissions: TriageSubmission[],
-	failures: TriageFailure[],
+	_failures: TriageFailure[],
 	handoffFailures: TriageHandoffFailure[],
 ): void {
 	const present = new Map<string, string>();

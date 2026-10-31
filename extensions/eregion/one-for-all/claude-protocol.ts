@@ -127,8 +127,8 @@ export function redactClaudeValue(value: unknown): unknown {
 
 export function progressFromClaudeEvent(
 	event: ClaudeStreamEvent,
-	agent: string,
-	phase: string,
+	_agent: string,
+	_phase: string,
 ): Omit<ProgressEvent, "timestamp" | "agent" | "phase">[] {
 	if (event.type === "assistant") {
 		const content = contentParts(event.message?.content);
