@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildInitialBuildTask, buildReviewBuildTask } from "../extensions/eregion/one-for-all/prompts.js";
+import {
+	buildInitialBuildTask,
+	buildReviewBuildTask,
+} from "../extensions/eregion/one-for-all/prompts.js";
 import type { PhaseHandoff } from "../extensions/eregion/one-for-all/types.js";
 
 const plan: PhaseHandoff = {
@@ -13,7 +16,12 @@ const plan: PhaseHandoff = {
 };
 
 test("review workflow Builder prompt requires TDD, test ownership, and no commit", () => {
-	const prompt = buildReviewBuildTask("Add profiles", "acache/plans/plan-profiles.md", plan, 1);
+	const prompt = buildReviewBuildTask(
+		"Add profiles",
+		"acache/plans/plan-profiles.md",
+		plan,
+		1,
+	);
 	assert.match(prompt, /superpowers:test-driven-development/i);
 	assert.match(prompt, /create or update.*test/i);
 	assert.match(prompt, /run.*test/i);
@@ -21,7 +29,12 @@ test("review workflow Builder prompt requires TDD, test ownership, and no commit
 });
 
 test("ordinary PBT Builder prompt retains independent Tester ownership", () => {
-	const prompt = buildInitialBuildTask("Add profiles", "acache/plans/builder-plan-profiles.md", plan, 1);
+	const prompt = buildInitialBuildTask(
+		"Add profiles",
+		"acache/plans/builder-plan-profiles.md",
+		plan,
+		1,
+	);
 	assert.match(prompt, /Do not modify tests/i);
 	assert.doesNotMatch(prompt, /superpowers:test-driven-development/i);
 });

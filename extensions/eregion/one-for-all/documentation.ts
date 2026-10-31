@@ -1,13 +1,28 @@
 /** Optional workflow-final documentation maintenance phase. */
 
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+} from "@mariozechner/pi-coding-agent";
 import { requireHandoff } from "./handoffs.js";
 import { isHerdrTuiEnabled } from "./herdr.js";
 import { buildDocumentationTask } from "./prompts.js";
 import { appendProgress } from "./progress.js";
-import { resolveSubagentEfforts, resolveSubagentModels, runSubagent, type SubagentEfforts, type SubagentModels } from "./subagent.js";
-import { recordAgentSession, saveState, workflowClaudeLifecycle } from "./state.js";
+import {
+	parseSubagentEffort,
+	resolveSubagentEfforts,
+	resolveSubagentModels,
+	runSubagent,
+	type SubagentEfforts,
+	type SubagentModels,
+} from "./subagent.js";
+import {
+	recordAgentSession,
+	saveState,
+	workflowClaudeLifecycle,
+} from "./state.js";
 import { executionForRole } from "./execution.js";
 import type { PhaseHandoff, ProgressEvent, WorkflowState } from "./types.js";
 import { updateUI } from "./ui.js";
@@ -31,20 +46,33 @@ export async function runDocumentationPhase(
 	efforts?: SubagentEfforts,
 ): Promise<PhaseHandoff> {
 	const cycle = state.iterationCycle || 0;
-	const existing = state.handoffs.find((handoff) => handoff.phase === "documentation" && (handoff.iterationCycle || 0) === cycle);
+	const existing = state.handoffs.find(
+		(handoff) =>
+			handoff.phase === "documentation" &&
+			(handoff.iterationCycle || 0) === cycle,
+	);
 	if (existing) return existing;
 
 	const prefix = workflowPrefix(state);
 	const runDir = path.dirname(state.activityLogPath!);
-	const model = state.agentModels?.documentation || resolveSubagentModels(ctx, models).documentation;
-	const effort = state.agentEfforts?.documentation || resolveSubagentEfforts(efforts).documentation;
+	const model =
+		state.agentModels?.documentation ||
+		resolveSubagentModels(ctx, models).documentation;
+	const effort =
+		parseSubagentEffort(state.agentEfforts?.documentation) ||
+		resolveSubagentEfforts(efforts).documentation;
 	const iteration = Math.max(1, state.iteration);
 	state.phase = "documentation";
 	state.currentAgent = "documentation";
 	state.currentActivity = "updating docs/";
 	state.agentStatuses = {
 		...state.agentStatuses,
-		documentation: { status: "working", phase: "documentation", activity: "updating docs/", updatedAt: Date.now() },
+		documentation: {
+			status: "working",
+			phase: "documentation",
+			activity: "updating docs/",
+			updatedAt: Date.now(),
+		},
 	};
 	saveState(ctx.cwd, state, pi);
 	updateUI(ctx, state);
@@ -58,7 +86,14 @@ export async function runDocumentationPhase(
 		tools: ["edit", "write", "read", "bash", "grep", "find", "ls"],
 		sessionPath: path.join(runDir, "docs.jsonl"),
 		signal: signal || new AbortController().signal,
-		tui: isHerdrTuiEnabled() ? { runId: state.runId, agentKey: "documentation", tabLabel: `${prefix} docs`, workflowPrefix: prefix } : undefined,
+		tui: isHerdrTuiEnabled()
+			? {
+					runId: state.runId,
+					agentKey: "documentation",
+					tabLabel: `${prefix} docs`,
+					workflowPrefix: prefix,
+				}
+			: undefined,
 		onOutput: (output) => updateUI(ctx, state, output),
 		agentName: "documentation",
 		phase: "documentation",
@@ -79,7 +114,12 @@ export async function runDocumentationPhase(
 	state.handoffs.push(handoff);
 	state.agentStatuses = {
 		...state.agentStatuses,
-		documentation: { status: "completed", phase: "documentation", activity: handoff.summary, updatedAt: Date.now() },
+		documentation: {
+			status: "completed",
+			phase: "documentation",
+			activity: handoff.summary,
+			updatedAt: Date.now(),
+		},
 	};
 	state.currentAgent = undefined;
 	state.currentActivity = undefined;

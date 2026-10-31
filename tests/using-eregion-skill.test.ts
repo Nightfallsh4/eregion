@@ -4,7 +4,14 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { missingSkillPaths } from "../extensions/eregion/resources.js";
 
-const skillRoot = path.resolve(import.meta.dirname, "..", "skills", "profiles", "eregion-core", "using-eregion");
+const skillRoot = path.resolve(
+	import.meta.dirname,
+	"..",
+	"skills",
+	"profiles",
+	"eregion-core",
+	"using-eregion",
+);
 const references = [
 	"repository-map.md",
 	"workflows.md",
@@ -21,7 +28,13 @@ test("Eregion orientation skill provides progressive, directly linked references
 	assert.match(skill, /^---\nname: using-eregion\ndescription: Use when/m);
 
 	for (const reference of references) {
-		assert.ok(existsSync(path.join(skillRoot, "reference", reference)), `missing ${reference}`);
-		assert.match(skill, new RegExp(`\\(reference/${reference.replace(".", "\\.")}\\)`));
+		assert.ok(
+			existsSync(path.join(skillRoot, "reference", reference)),
+			`missing ${reference}`,
+		);
+		assert.match(
+			skill,
+			new RegExp(`\\(reference/${reference.replace(".", "\\.")}\\)`),
+		);
 	}
 });

@@ -5,7 +5,10 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const prompt = fs.readFileSync(path.join(root, "agents", "get-docs.md"), "utf8");
+const prompt = fs.readFileSync(
+	path.join(root, "agents", "get-docs.md"),
+	"utf8",
+);
 
 test("Get-Docs uses Context7 only and writes focused library documentation", () => {
 	assert.match(prompt, /Context7/i);

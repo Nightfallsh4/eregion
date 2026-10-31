@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
 
-type LifecycleApi = typeof import("../extensions/eregion/one-for-all/claude-phase-lifecycle.js");
+type LifecycleApi =
+	typeof import("../extensions/eregion/one-for-all/claude-phase-lifecycle.js");
 
 async function lifecycleApi(): Promise<LifecycleApi> {
-	const api = await import("../extensions/eregion/one-for-all/claude-phase-lifecycle.js").catch(() => undefined);
+	const api = await import(
+		"../extensions/eregion/one-for-all/claude-phase-lifecycle.js"
+	).catch(() => undefined);
 	assert.ok(api, "Claude phase lifecycle module must exist");
 	return api;
 }
@@ -28,11 +31,19 @@ function state(): WorkflowState {
 	};
 }
 
-const input = { role: "builder" as const, phase: "build-1", task: "implement it", mode: "host-streamed" as const };
+const input = {
+	role: "builder" as const,
+	phase: "build-1",
+	task: "implement it",
+	mode: "host-streamed" as const,
+};
 
 test("hashes the exact phase task with SHA-256", async () => {
 	const { taskHash } = await lifecycleApi();
-	assert.equal(taskHash("implement it"), "99f74dcc8332d70a6d59bb358367a5f9a44997eba869ecea5045e5f7bfddd1f4");
+	assert.equal(
+		taskHash("implement it"),
+		"99f74dcc8332d70a6d59bb358367a5f9a44997eba869ecea5045e5f7bfddd1f4",
+	);
 	assert.notEqual(taskHash("implement it"), taskHash("implement it again"));
 });
 
@@ -40,7 +51,9 @@ test("creates one hash-addressed host-streamed turn and permits exactly one subm
 	const { createClaudePhaseLifecycle, taskHash } = await lifecycleApi();
 	const workflow = state();
 	let persisted = 0;
-	const lifecycle = createClaudePhaseLifecycle(workflow, () => { persisted++; });
+	const lifecycle = createClaudePhaseLifecycle(workflow, () => {
+		persisted++;
+	});
 
 	const prepared = lifecycle.prepare(input);
 	assert.equal(prepared.action, "submit");
@@ -49,10 +62,17 @@ test("creates one hash-addressed host-streamed turn and permits exactly one subm
 	assert.equal(prepared.turn.submissionCount, 0);
 
 	lifecycle.transition(prepared.turn.phaseTurnId, "Claude-started");
-	const submitted = lifecycle.transition(prepared.turn.phaseTurnId, "phase-prompt-submitted");
+	const submitted = lifecycle.transition(
+		prepared.turn.phaseTurnId,
+		"phase-prompt-submitted",
+	);
 	assert.equal(submitted.submissionCount, 1);
 	assert.ok(submitted.submittedAt);
-	assert.throws(() => lifecycle.transition(prepared.turn.phaseTurnId, "phase-prompt-submitted"), /submission/i);
+	assert.throws(
+		() =>
+			lifecycle.transition(prepared.turn.phaseTurnId, "phase-prompt-submitted"),
+		/submission/i,
+	);
 	assert.ok(persisted >= 2);
 });
 
@@ -78,14 +98,29 @@ test("rejects transitions from terminal state and records bounded retry history"
 	lifecycle.transition(turn.phaseTurnId, "Claude-started");
 	lifecycle.transition(turn.phaseTurnId, "phase-prompt-submitted");
 	lifecycle.transition(turn.phaseTurnId, "working");
-	lifecycle.transition(turn.phaseTurnId, "failed", { reason: "x".repeat(1_000) });
+	lifecycle.transition(turn.phaseTurnId, "failed", {
+		reason: "x".repeat(1_000),
+	});
 
-	assert.throws(() => lifecycle.transition(turn.phaseTurnId, "working"), /terminal/i);
-	const retry = lifecycle.prepare({ ...input, retryOf: turn.phaseTurnId, retryReason: "resume after operator review" });
+	assert.throws(
+		() => lifecycle.transition(turn.phaseTurnId, "working"),
+		/terminal/i,
+	);
+	const retry = lifecycle.prepare({
+		...input,
+		retryOf: turn.phaseTurnId,
+		retryReason: "resume after operator review",
+	});
 	assert.equal(retry.action, "submit");
 	assert.equal(retry.turn.retryOf, turn.phaseTurnId);
-	assert.equal(retry.turn.retryHistory?.[0]?.reason, "resume after operator review");
-	assert.ok((workflow.claudePhaseTurns?.[turn.phaseTurnId]?.terminalReason?.length || 0) < 600);
+	assert.equal(
+		retry.turn.retryHistory?.[0]?.reason,
+		"resume after operator review",
+	);
+	assert.ok(
+		(workflow.claudePhaseTurns?.[turn.phaseTurnId]?.terminalReason?.length ||
+			0) < 600,
+	);
 });
 
 test("links an automatic retry to its terminal prior turn with a timestamped reason", async () => {
@@ -95,7 +130,9 @@ test("links an automatic retry to its terminal prior turn with a timestamped rea
 	const first = lifecycle.prepare(input).turn;
 	lifecycle.transition(first.phaseTurnId, "Claude-started");
 	lifecycle.transition(first.phaseTurnId, "phase-prompt-submitted");
-	lifecycle.transition(first.phaseTurnId, "failed", { reason: "fixture failure" });
+	lifecycle.transition(first.phaseTurnId, "failed", {
+		reason: "fixture failure",
+	});
 
 	const retry = lifecycle.prepare(input).turn;
 	assert.equal(retry.retryOf, first.phaseTurnId);

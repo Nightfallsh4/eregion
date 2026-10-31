@@ -9,7 +9,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isRecord, asString, asNumber } from "./util.js";
 import { packagePath } from "../package-paths.js";
-import { parseSubagentEffort, type SubagentEfforts, type SubagentModels, type SubagentRole } from "./subagent.js";
+import {
+	parseSubagentEffort,
+	type SubagentEfforts,
+	type SubagentModels,
+	type SubagentRole,
+} from "./subagent.js";
 import {
 	mergeClaudeConfiguration,
 	mergeExecutionConfiguration,
@@ -48,7 +53,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "pbt-simple",
 		workflowName: "pbt",
 		variant: "simple",
-		description: "Plan, build, author tests, and verify with an automatic fix loop.",
+		description:
+			"Plan, build, author tests, and verify with an automatic fix loop.",
 		runner: "pbt",
 		interactive: false,
 		maxIterations: 5,
@@ -58,7 +64,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "pbt-interactive",
 		workflowName: "pbt",
 		variant: "interactive",
-		description: "The plan/build/test workflow with planner clarification rounds.",
+		description:
+			"The plan/build/test workflow with planner clarification rounds.",
 		runner: "pbt",
 		interactive: true,
 		maxIterations: 5,
@@ -68,7 +75,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "dpbt",
 		workflowName: "dpbt",
 		variant: "design-review",
-		description: "Design an isolated reviewable mockup, get explicit approval, then plan, build, and test.",
+		description:
+			"Design an isolated reviewable mockup, get explicit approval, then plan, build, and test.",
 		runner: "dpbt",
 		interactive: false,
 		maxIterations: 5,
@@ -78,7 +86,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "dpbt-interactive",
 		workflowName: "dpbt",
 		variant: "interactive",
-		description: "Ask focused product/design questions during design, then review, plan, build, and test.",
+		description:
+			"Ask focused product/design questions during design, then review, plan, build, and test.",
 		runner: "dpbt",
 		interactive: true,
 		maxIterations: 5,
@@ -88,7 +97,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "pbr-simple",
 		workflowName: "pbr",
 		variant: "simple",
-		description: "Plan, build with TDD, then review with an automatic fix loop.",
+		description:
+			"Plan, build with TDD, then review with an automatic fix loop.",
 		runner: "pbr",
 		interactive: false,
 		maxIterations: 5,
@@ -98,7 +108,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "pbr-interactive",
 		workflowName: "pbr",
 		variant: "interactive",
-		description: "The plan/build/review workflow with planner clarification rounds.",
+		description:
+			"The plan/build/review workflow with planner clarification rounds.",
 		runner: "pbr",
 		interactive: true,
 		maxIterations: 5,
@@ -108,7 +119,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "dpbr",
 		workflowName: "dpbr",
 		variant: "design-review",
-		description: "Design an isolated reviewable mockup, get explicit approval, then plan, build, and review.",
+		description:
+			"Design an isolated reviewable mockup, get explicit approval, then plan, build, and review.",
 		runner: "dpbr",
 		interactive: false,
 		maxIterations: 5,
@@ -118,7 +130,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "dpbr-interactive",
 		workflowName: "dpbr",
 		variant: "interactive",
-		description: "Ask focused product/design questions during design, then review, plan, build, and review.",
+		description:
+			"Ask focused product/design questions during design, then review, plan, build, and review.",
 		runner: "dpbr",
 		interactive: true,
 		maxIterations: 5,
@@ -128,7 +141,8 @@ const FALLBACKS: WorkflowDefinition[] = [
 		id: "b",
 		workflowName: "b",
 		variant: "just-build",
-		description: "Build a focused request, then run required quality-profile commands and return findings to the same Builder session.",
+		description:
+			"Build a focused request, then run required quality-profile commands and return findings to the same Builder session.",
 		runner: "build",
 		interactive: false,
 		maxIterations: 3,
@@ -157,7 +171,16 @@ function parseSubagentModels(value: unknown): SubagentModels | undefined {
 	if (!isRecord(value)) return undefined;
 	const result: SubagentModels = {};
 	const modelConfig = isRecord(value.models) ? value.models : value;
-	for (const key of ["default", "planner", "designer", "builder", "tester", "reviewer", "documentation", "getDocs"] as const) {
+	for (const key of [
+		"default",
+		"planner",
+		"designer",
+		"builder",
+		"tester",
+		"reviewer",
+		"documentation",
+		"getDocs",
+	] as const) {
 		const raw = asString(modelConfig[key]);
 		if (raw?.trim()) result[key] = raw.trim();
 	}
@@ -179,7 +202,16 @@ function parseSubagentEfforts(value: unknown): SubagentEfforts | undefined {
 	if (!isRecord(value)) return undefined;
 	const result: SubagentEfforts = {};
 	const effortConfig = isRecord(value.efforts) ? value.efforts : value;
-	for (const key of ["default", "planner", "designer", "builder", "tester", "reviewer", "documentation", "getDocs"] as const) {
+	for (const key of [
+		"default",
+		"planner",
+		"designer",
+		"builder",
+		"tester",
+		"reviewer",
+		"documentation",
+		"getDocs",
+	] as const) {
 		const effort = parseSubagentEffort(effortConfig[key]);
 		if (effort) result[key] = effort;
 	}
@@ -191,36 +223,67 @@ function parseSubagentEfforts(value: unknown): SubagentEfforts | undefined {
 	return Object.keys(result).length ? result : undefined;
 }
 
-function definitionFromJson(value: unknown, configPath: string): WorkflowDefinition | null {
+function definitionFromJson(
+	value: unknown,
+	configPath: string,
+): WorkflowDefinition | null {
 	if (!isRecord(value)) return null;
 	const id = asString(value.name)?.trim();
 	if (!id || !/^[a-z0-9][a-z0-9-]*$/.test(id)) return null;
-	const workflowName = (asString(value.workflow) || (id.startsWith("dpbr") ? "dpbr" : id.startsWith("pbr") ? "pbr" : id.startsWith("pbt") ? "pbt" : id)).trim();
-	const runner = (asString(value.runner) || (workflowName === "pbt" || id.startsWith("pbt")
-		? "pbt"
-		: workflowName === "dpbt" || id.startsWith("dpbt")
-			? "dpbt"
-			: workflowName === "pbr" || id.startsWith("pbr")
+	const workflowName = (
+		asString(value.workflow) ||
+		(id.startsWith("dpbr")
+			? "dpbr"
+			: id.startsWith("pbr")
 				? "pbr"
-				: workflowName === "dpbr" || id.startsWith("dpbr")
-					? "dpbr"
-					: workflowName === "b" || id === "b" || id === "just-build"
-						? "build"
-						: "")) as WorkflowDefinition["runner"] | "";
-	if (runner !== "pbt" && runner !== "dpbt" && runner !== "pbr" && runner !== "dpbr" && runner !== "build") return null;
+				: id.startsWith("pbt")
+					? "pbt"
+					: id)
+	).trim();
+	const runner = (asString(value.runner) ||
+		(workflowName === "pbt" || id.startsWith("pbt")
+			? "pbt"
+			: workflowName === "dpbt" || id.startsWith("dpbt")
+				? "dpbt"
+				: workflowName === "pbr" || id.startsWith("pbr")
+					? "pbr"
+					: workflowName === "dpbr" || id.startsWith("dpbr")
+						? "dpbr"
+						: workflowName === "b" || id === "b" || id === "just-build"
+							? "build"
+							: "")) as WorkflowDefinition["runner"] | "";
+	if (
+		runner !== "pbt" &&
+		runner !== "dpbt" &&
+		runner !== "pbr" &&
+		runner !== "dpbr" &&
+		runner !== "build"
+	)
+		return null;
 	const loop = isRecord(value.loop) ? value.loop : undefined;
-	const configuredIterations = loop ? asNumber(loop.maxIterations, 5) : undefined;
+	const configuredIterations = loop
+		? asNumber(loop.maxIterations, 5)
+		: undefined;
 	const models = parseSubagentModels(value);
 	const efforts = parseSubagentEfforts(value);
 	const execution = parseExecutionConfiguration(value);
 	return {
 		id,
 		workflowName,
-		variant: asString(value.variant) || (id.endsWith("-interactive") ? "interactive" : id.endsWith("-simple") ? "simple" : undefined),
+		variant:
+			asString(value.variant) ||
+			(id.endsWith("-interactive")
+				? "interactive"
+				: id.endsWith("-simple")
+					? "simple"
+					: undefined),
 		description: asString(value.description) || id,
 		runner,
 		interactive: value.interactive === true,
-		maxIterations: Math.max(1, Math.min(20, Math.floor(configuredIterations || 5))),
+		maxIterations: Math.max(
+			1,
+			Math.min(20, Math.floor(configuredIterations || 5)),
+		),
 		configPath,
 		...(models ? { models } : {}),
 		...(efforts ? { efforts } : {}),
@@ -230,14 +293,21 @@ function definitionFromJson(value: unknown, configPath: string): WorkflowDefinit
 	};
 }
 
-function collectWorkflowDirectory(directory: string): Map<string, WorkflowDefinition> {
+function collectWorkflowDirectory(
+	directory: string,
+): Map<string, WorkflowDefinition> {
 	const definitions = new Map<string, WorkflowDefinition>();
 	try {
 		for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
 			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
 			try {
-				const parsed = JSON.parse(fs.readFileSync(path.join(directory, entry.name), "utf8"));
-				const definition = definitionFromJson(parsed, path.join(directory, entry.name));
+				const parsed = JSON.parse(
+					fs.readFileSync(path.join(directory, entry.name), "utf8"),
+				);
+				const definition = definitionFromJson(
+					parsed,
+					path.join(directory, entry.name),
+				);
 				if (definition) definitions.set(definition.id, definition);
 			} catch {
 				// One malformed optional preset should not hide the other workflows.
@@ -273,37 +343,107 @@ export function loadWorkflowDefinitions(cwd: string): WorkflowDefinition[] {
 		if (!projectDefinition.efforts && base?.efforts) {
 			projectDefinition.efforts = base.efforts;
 		}
-		projectDefinition.execution = mergeExecutionConfiguration(base?.execution, projectDefinition.execution);
-		projectDefinition.claude = mergeClaudeConfiguration(base?.claude, projectDefinition.claude);
-		const configurationErrors = [base?.configurationError, projectDefinition.configurationError].filter(Boolean);
-		projectDefinition.configurationError = configurationErrors.length ? configurationErrors.join("; ") : undefined;
+		projectDefinition.execution = mergeExecutionConfiguration(
+			base?.execution,
+			projectDefinition.execution,
+		);
+		projectDefinition.claude = mergeClaudeConfiguration(
+			base?.claude,
+			projectDefinition.claude,
+		);
+		const configurationErrors = [
+			base?.configurationError,
+			projectDefinition.configurationError,
+		].filter(Boolean);
+		projectDefinition.configurationError = configurationErrors.length
+			? configurationErrors.join("; ")
+			: undefined;
 		byId.set(id, projectDefinition);
 	}
-	for (const fallback of FALLBACKS) if (!byId.has(fallback.id)) byId.set(fallback.id, fallback);
+	for (const fallback of FALLBACKS)
+		if (!byId.has(fallback.id)) byId.set(fallback.id, fallback);
 	return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export function resolveWorkflow(cwd: string, requested?: string, interactive?: boolean): WorkflowDefinition | null {
+export function resolveWorkflow(
+	cwd: string,
+	requested?: string,
+	interactive?: boolean,
+): WorkflowDefinition | null {
 	const definitions = loadWorkflowDefinitions(cwd);
 	const name = requested?.trim();
 	if (!name || name === "pbt") {
-		return definitions.find((definition) => definition.workflowName === "pbt" && definition.interactive === Boolean(interactive))
-			|| definitions.find((definition) => definition.workflowName === "pbt" && !definition.interactive)
-			|| null;
+		return (
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "pbt" &&
+					definition.interactive === Boolean(interactive),
+			) ||
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "pbt" && !definition.interactive,
+			) ||
+			null
+		);
 	}
-	if (name === "dpbt") return definitions.find((definition) => definition.workflowName === "dpbt" && definition.interactive === Boolean(interactive))
-		|| definitions.find((definition) => definition.workflowName === "dpbt" && !definition.interactive)
-		|| null;
-	if (name === "pbr") return definitions.find((definition) => definition.workflowName === "pbr" && definition.interactive === Boolean(interactive))
-		|| definitions.find((definition) => definition.workflowName === "pbr" && !definition.interactive)
-		|| null;
-	if (name === "dpbr") return definitions.find((definition) => definition.workflowName === "dpbr" && definition.interactive === Boolean(interactive))
-		|| definitions.find((definition) => definition.workflowName === "dpbr" && !definition.interactive)
-		|| null;
-	if (name === "b" || name === "just-build") return definitions.find((definition) => definition.runner === "build") || null;
-	return definitions.find((definition) => definition.id === name || definition.workflowName === name && definition.interactive === Boolean(interactive)) || null;
+	if (name === "dpbt")
+		return (
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "dpbt" &&
+					definition.interactive === Boolean(interactive),
+			) ||
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "dpbt" && !definition.interactive,
+			) ||
+			null
+		);
+	if (name === "pbr")
+		return (
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "pbr" &&
+					definition.interactive === Boolean(interactive),
+			) ||
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "pbr" && !definition.interactive,
+			) ||
+			null
+		);
+	if (name === "dpbr")
+		return (
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "dpbr" &&
+					definition.interactive === Boolean(interactive),
+			) ||
+			definitions.find(
+				(definition) =>
+					definition.workflowName === "dpbr" && !definition.interactive,
+			) ||
+			null
+		);
+	if (name === "b" || name === "just-build")
+		return (
+			definitions.find((definition) => definition.runner === "build") || null
+		);
+	return (
+		definitions.find(
+			(definition) =>
+				definition.id === name ||
+				(definition.workflowName === name &&
+					definition.interactive === Boolean(interactive)),
+		) || null
+	);
 }
 
-export function formatWorkflowCatalog(definitions: WorkflowDefinition[]): string[] {
-	return definitions.map((definition) => `  ${definition.id}${definition.interactive ? " (interactive)" : ""} — ${definition.description}`);
+export function formatWorkflowCatalog(
+	definitions: WorkflowDefinition[],
+): string[] {
+	return definitions.map(
+		(definition) =>
+			`  ${definition.id}${definition.interactive ? " (interactive)" : ""} — ${definition.description}`,
+	);
 }

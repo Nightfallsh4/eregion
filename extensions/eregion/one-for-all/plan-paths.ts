@@ -47,7 +47,13 @@ const FEATURE_ACTION_PATTERN = new RegExp(
 // sentence-length request. Six words still permits names such as
 // "real-time-collaborative-whiteboard" while keeping the filename compact.
 const MAX_FEATURE_WORDS = 6;
-const GENERIC_CONTAINERS = new Set(["directory", "file", "folder", "project", "repository"]);
+const GENERIC_CONTAINERS = new Set([
+	"directory",
+	"file",
+	"folder",
+	"project",
+	"repository",
+]);
 const FEATURE_NOUNS = new Set([
 	"api",
 	"app",
@@ -109,7 +115,9 @@ export function deriveFeatureSlug(request: string): string {
 	let position = 0;
 
 	FEATURE_ACTION_PATTERN.lastIndex = 0;
-	while ((match = FEATURE_ACTION_PATTERN.exec(request)) !== null) {
+	while (true) {
+		match = FEATURE_ACTION_PATTERN.exec(request);
+		if (match === null) break;
 		const candidate = featureCandidate(match[1]);
 		const score = candidateScore(candidate, position++);
 		if (score > bestScore) {
@@ -131,7 +139,8 @@ export function reservePlanPath(cwd: string, request: string): string {
 	const plansDir = path.join(root, "acache", "plans");
 	let suffix = 1;
 	while (true) {
-		const filename = suffix === 1 ? `plan-${slug}.md` : `plan-${slug}-${suffix}.md`;
+		const filename =
+			suffix === 1 ? `plan-${slug}.md` : `plan-${slug}-${suffix}.md`;
 		const absolute = path.join(plansDir, filename);
 		if (!fs.existsSync(absolute) && !reservedPlanPaths.has(absolute)) {
 			ensureDirectory(path.dirname(absolute));
@@ -155,13 +164,19 @@ export function reservePlanPaths(cwd: string, request: string): PlanPaths {
 	let suffix = 1;
 	while (true) {
 		const suffixPart = suffix === 1 ? "" : `-${suffix}`;
-		const builderAbsolute = path.join(plansDir, `builder-plan-${slug}${suffixPart}.md`);
-		const testerAbsolute = path.join(plansDir, `tester-plan-${slug}${suffixPart}.md`);
+		const builderAbsolute = path.join(
+			plansDir,
+			`builder-plan-${slug}${suffixPart}.md`,
+		);
+		const testerAbsolute = path.join(
+			plansDir,
+			`tester-plan-${slug}${suffixPart}.md`,
+		);
 		if (
-			fs.existsSync(builderAbsolute)
-			|| fs.existsSync(testerAbsolute)
-			|| reservedPlanPaths.has(builderAbsolute)
-			|| reservedPlanPaths.has(testerAbsolute)
+			fs.existsSync(builderAbsolute) ||
+			fs.existsSync(testerAbsolute) ||
+			reservedPlanPaths.has(builderAbsolute) ||
+			reservedPlanPaths.has(testerAbsolute)
 		) {
 			suffix++;
 			continue;

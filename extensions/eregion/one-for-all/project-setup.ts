@@ -12,7 +12,8 @@ const MAX_FILE_BYTES = 64_000;
 const MAX_EXCERPT_CHARS = 8_000;
 const MAX_TOTAL_CHARS = 24_000;
 const PRIORITY_FILES = ["agents.md", "claude.md"];
-const SENSITIVE_FILE_PATTERN = /(?:^|[._-])(?:env|secret|credential|private|id_rsa)(?:$|[._-])|\.(?:key|pem|p12|pfx)$/i;
+const SENSITIVE_FILE_PATTERN =
+	/(?:^|[._-])(?:env|secret|credential|private|id_rsa)(?:$|[._-])|\.(?:key|pem|p12|pfx)$/i;
 
 function priorityFor(name: string): number {
 	const priority = PRIORITY_FILES.indexOf(name.toLowerCase());
@@ -38,12 +39,19 @@ export function findProjectSetupContext(cwd: string): ProjectContextExcerpt[] {
 
 	const candidates = entries
 		.filter((entry) => entry.isFile() && isTextDocument(entry.name))
-		.sort((left, right) => priorityFor(left.name) - priorityFor(right.name) || left.name.localeCompare(right.name, undefined, { sensitivity: "accent" }));
+		.sort(
+			(left, right) =>
+				priorityFor(left.name) - priorityFor(right.name) ||
+				left.name.localeCompare(right.name, undefined, {
+					sensitivity: "accent",
+				}),
+		);
 
 	const context: ProjectContextExcerpt[] = [];
 	let totalChars = 0;
 	for (const entry of candidates) {
-		if (context.length >= MAX_CONTEXT_FILES || totalChars >= MAX_TOTAL_CHARS) break;
+		if (context.length >= MAX_CONTEXT_FILES || totalChars >= MAX_TOTAL_CHARS)
+			break;
 		const filePath = path.join(cwd, entry.name);
 		try {
 			const stat = fs.statSync(filePath);
@@ -51,7 +59,10 @@ export function findProjectSetupContext(cwd: string): ProjectContextExcerpt[] {
 			const buffer = fs.readFileSync(filePath);
 			if (isBinary(buffer)) continue;
 			const remaining = MAX_TOTAL_CHARS - totalChars;
-			const content = buffer.toString("utf8").slice(0, Math.min(MAX_EXCERPT_CHARS, remaining)).trim();
+			const content = buffer
+				.toString("utf8")
+				.slice(0, Math.min(MAX_EXCERPT_CHARS, remaining))
+				.trim();
 			if (!content) continue;
 			context.push({ path: entry.name, content });
 			totalChars += content.length;
@@ -63,12 +74,18 @@ export function findProjectSetupContext(cwd: string): ProjectContextExcerpt[] {
 }
 
 function renderContext(context: ProjectContextExcerpt[]): string {
-	if (!context.length) return "No eligible root-level project brief files were found.";
-	return context.map((entry) => `--- ${entry.path}\n${entry.content}\n---`).join("\n");
+	if (!context.length)
+		return "No eligible root-level project brief files were found.";
+	return context
+		.map((entry) => `--- ${entry.path}\n${entry.content}\n---`)
+		.join("\n");
 }
 
 /** Build the visible, framework-neutral setup task sent by `/project-setup`. */
-export function buildProjectSetupTask(description: string, context: ProjectContextExcerpt[]): string {
+export function buildProjectSetupTask(
+	description: string,
+	context: ProjectContextExcerpt[],
+): string {
 	const suppliedDescription = description.trim();
 	const intent = suppliedDescription
 		? `The caller supplied this project description:\n${suppliedDescription}\n\nInspect the directory as well; do not ask questions whose answers this description or repository evidence already provides. If material stack choices remain unresolved, ask focused clarification before selecting them.`

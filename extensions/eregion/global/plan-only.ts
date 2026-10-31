@@ -12,7 +12,10 @@
  * Installation: Place in ~/.pi/agent/extensions/plan-only.ts and run /reload
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+} from "@mariozechner/pi-coding-agent";
 
 // Destructive bash patterns that modify files or the system
 const DESTRUCTIVE_BASH_PATTERNS = [
@@ -45,11 +48,29 @@ const DESTRUCTIVE_BASH_PATTERNS = [
 ];
 
 const PLAN_ONLY_TOOLS = ["read", "bash", "grep", "find", "ls", "rg", "fd"];
-const FULL_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "rg", "fd"];
+const FULL_TOOLS = [
+	"read",
+	"bash",
+	"edit",
+	"write",
+	"grep",
+	"find",
+	"ls",
+	"rg",
+	"fd",
+];
 
 /** The Reviewer may only stage a reviewed path and immediately create its final commit. */
-export function isReviewerCommitCommand(command: string, reviewerCommitException: boolean): boolean {
-	return reviewerCommitException && /^git add(?:\s+--)?\s+[^;&|]+ && git commit -m\s+(['"])[^'"]+\1\s*$/.test(command.trim());
+export function isReviewerCommitCommand(
+	command: string,
+	reviewerCommitException: boolean,
+): boolean {
+	return (
+		reviewerCommitException &&
+		/^git add(?:\s+--)?\s+[^;&|]+ && git commit -m\s+(['"])[^'"]+\1\s*$/.test(
+			command.trim(),
+		)
+	);
 }
 
 export default function planOnlyExtension(pi: ExtensionAPI): void {
@@ -63,7 +84,8 @@ export default function planOnlyExtension(pi: ExtensionAPI): void {
 		default: false,
 	});
 	pi.registerFlag("reviewer-commit-exception", {
-		description: "Permit the Reviewer’s final stage-and-commit command while plan-only remains active",
+		description:
+			"Permit the Reviewer’s final stage-and-commit command while plan-only remains active",
 		type: "boolean",
 		default: false,
 	});
@@ -74,7 +96,9 @@ export default function planOnlyExtension(pi: ExtensionAPI): void {
 		if (!persistedState) {
 			const entries = ctx.sessionManager.getEntries();
 			const stateEntry = entries
-				.filter((e: any) => e.type === "custom" && e.customType === "plan-only-state")
+				.filter(
+					(e: any) => e.type === "custom" && e.customType === "plan-only-state",
+				)
 				.pop() as { data?: { enabled: boolean } } | undefined;
 
 			if (stateEntry?.data) {
@@ -148,12 +172,16 @@ export default function planOnlyExtension(pi: ExtensionAPI): void {
 		// Block destructive bash commands
 		if (event.toolName === "bash") {
 			const command = event.input.command as string;
-			const reviewerCommitException = pi.getFlag("reviewer-commit-exception") === true || process.env.EREGION_REVIEWER_COMMIT_EXCEPTION === "1";
-			if (!isReviewerCommitCommand(command, reviewerCommitException) && DESTRUCTIVE_BASH_PATTERNS.some((p) => p.test(command))) {
+			const reviewerCommitException =
+				pi.getFlag("reviewer-commit-exception") === true ||
+				process.env.EREGION_REVIEWER_COMMIT_EXCEPTION === "1";
+			if (
+				!isReviewerCommitCommand(command, reviewerCommitException) &&
+				DESTRUCTIVE_BASH_PATTERNS.some((p) => p.test(command))
+			) {
 				return {
 					block: true,
-					reason:
-						`🔒 Plan-only mode: bash command blocked because it could modify files or the system.\nCommand: ${command}\n\nUse /plan-only or Ctrl+Shift+P to disable plan-only mode first.`,
+					reason: `🔒 Plan-only mode: bash command blocked because it could modify files or the system.\nCommand: ${command}\n\nUse /plan-only or Ctrl+Shift+P to disable plan-only mode first.`,
 				};
 			}
 		}
@@ -209,7 +237,9 @@ If the user asks you to make changes, explain what changes are needed but tell t
 				}
 				if (Array.isArray(content)) {
 					return !content.some(
-						(c: any) => c.type === "text" && (c as any).text?.includes("[PLAN-ONLY MODE ACTIVE]"),
+						(c: any) =>
+							c.type === "text" &&
+							(c as any).text?.includes("[PLAN-ONLY MODE ACTIVE]"),
 					);
 				}
 				return true;

@@ -1,7 +1,23 @@
 /** Shared guardrail policy: path/bash classification, prompt rendering, and grant application. */
-import { resolve, normalize, basename, dirname, isAbsolute, join } from "node:path";
+import {
+	resolve,
+	normalize,
+	basename,
+	dirname,
+	isAbsolute,
+	join,
+} from "node:path";
 import { execFileSync } from "node:child_process";
-import { realpathSync, existsSync, readFileSync, mkdirSync, statSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import {
+	realpathSync,
+	existsSync,
+	readFileSync,
+	mkdirSync,
+	statSync,
+	writeFileSync,
+	renameSync,
+	unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 
 // ─────────────────────────────────────────────────────
@@ -18,7 +34,8 @@ const SENSITIVE_FILE_PATTERNS: Array<{
 	{
 		name: "Git credentials",
 		match: (fullPath, _fileName) =>
-			/\/\.git\/config$/.test(fullPath) || /\/\.git\/credentials$/.test(fullPath),
+			/\/\.git\/config$/.test(fullPath) ||
+			/\/\.git\/credentials$/.test(fullPath),
 	},
 	{
 		name: "SSH private key",
@@ -49,7 +66,10 @@ const SENSITIVE_FILE_PATTERNS: Array<{
 	},
 	{
 		name: "Guardrails settings",
-		match: (fullPath) => fullPath === globalWhitelistFile() || /\/\.pi\/guardrails\.json$/.test(fullPath) || fullPath.endsWith(".jsonl.guardrails-relay.json"),
+		match: (fullPath) =>
+			fullPath === globalWhitelistFile() ||
+			/\/\.pi\/guardrails\.json$/.test(fullPath) ||
+			fullPath.endsWith(".jsonl.guardrails-relay.json"),
 	},
 	{
 		name: "Guardrails extension",
@@ -81,7 +101,10 @@ const ALWAYS_SAFE_PATHS: Array<{ path: string; prefix: boolean }> = [
 	{ path: "/tmp", prefix: true },
 	// The installed pi package is explicitly trusted by the user, including
 	// writes and edits. Prefix match covers the package and its contents.
-	{ path: "/usr/lib/node_modules/@earendil-works/pi-coding-agent", prefix: true },
+	{
+		path: "/usr/lib/node_modules/@earendil-works/pi-coding-agent",
+		prefix: true,
+	},
 ];
 
 /** Paths the user approved for the remainder of this session. */
@@ -91,24 +114,44 @@ const sessionApprovedPaths = new Set<string>();
 // cannot be overwritten by Pi's settings writer. Entries are absolute paths;
 // approving a directory also approves its descendants.
 function globalWhitelistFile(): string {
-	return resolve(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "guardrails.json");
+	return resolve(
+		process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"),
+		"guardrails.json",
+	);
 }
 
 function whitelistFile(scope: "global" | "project", cwd: string): string {
-	return scope === "global" ? globalWhitelistFile() : join(cwd, ".pi", "guardrails.json");
+	return scope === "global"
+		? globalWhitelistFile()
+		: join(cwd, ".pi", "guardrails.json");
 }
 
 function readWhitelist(file: string): string[] {
 	if (!existsSync(file)) return [];
 	const data: unknown = JSON.parse(readFileSync(file, "utf8"));
-	if (!data || typeof data !== "object" || !Array.isArray((data as { whitelist?: unknown }).whitelist) ||
-		!(data as { whitelist: unknown[] }).whitelist.every((path) => typeof path === "string" && path.startsWith("/") && normalize(path) === path)) {
-		throw new Error(`Invalid guardrails whitelist in ${file}: expected { "whitelist": [absolute paths] }`);
+	if (
+		!data ||
+		typeof data !== "object" ||
+		!Array.isArray((data as { whitelist?: unknown }).whitelist) ||
+		!(data as { whitelist: unknown[] }).whitelist.every(
+			(path) =>
+				typeof path === "string" &&
+				path.startsWith("/") &&
+				normalize(path) === path,
+		)
+	) {
+		throw new Error(
+			`Invalid guardrails whitelist in ${file}: expected { "whitelist": [absolute paths] }`,
+		);
 	}
 	return (data as { whitelist: string[] }).whitelist;
 }
 
-export function addWhitelistedPath(scope: "global" | "project", path: string, cwd: string): void {
+export function addWhitelistedPath(
+	scope: "global" | "project",
+	path: string,
+	cwd: string,
+): void {
 	const file = whitelistFile(scope, cwd);
 	const whitelist = readWhitelist(file);
 	const absolute = resolve(cwd, path);
@@ -117,10 +160,17 @@ export function addWhitelistedPath(scope: "global" | "project", path: string, cw
 	mkdirSync(dirname(file), { recursive: true });
 	const temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
 	try {
-		writeFileSync(temporary, JSON.stringify({ whitelist }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+		writeFileSync(temporary, JSON.stringify({ whitelist }, null, 2) + "\n", {
+			mode: 0o600,
+			flag: "wx",
+		});
 		renameSync(temporary, file);
 	} catch (error) {
-		try { unlinkSync(temporary); } catch { /* Nothing to clean up */ }
+		try {
+			unlinkSync(temporary);
+		} catch {
+			/* Nothing to clean up */
+		}
 		throw error;
 	}
 }
@@ -130,7 +180,11 @@ function isDirectWorktrunkCreate(command: string): boolean {
 	const tokens = command.trim().split(/\s+/);
 	if (tokens[0] !== "wt" || tokens[1] !== "switch") return false;
 	const creates = tokens.includes("--create") || tokens.includes("-c");
-	const json = tokens.includes("--format=json") || tokens.some((token, index) => token === "--format" && tokens[index + 1] === "json");
+	const json =
+		tokens.includes("--format=json") ||
+		tokens.some(
+			(token, index) => token === "--format" && tokens[index + 1] === "json",
+		);
 	return creates && json;
 }
 
@@ -138,29 +192,51 @@ function createdWorktreePath(output: string): string | undefined {
 	for (const line of output.split(/\r?\n/)) {
 		try {
 			const result: unknown = JSON.parse(line);
-			if (result && typeof result === "object" && (result as { action?: unknown }).action === "created" && typeof (result as { path?: unknown }).path === "string") {
+			if (
+				result &&
+				typeof result === "object" &&
+				(result as { action?: unknown }).action === "created" &&
+				typeof (result as { path?: unknown }).path === "string"
+			) {
 				return (result as { path: string }).path;
 			}
-		} catch { /* Ignore non-JSON tool output. */ }
+		} catch {
+			/* Ignore non-JSON tool output. */
+		}
 	}
 	return undefined;
 }
 
 function linkedWorktreePaths(cwd: string): Set<string> {
-	const output = execFileSync("git", ["-C", cwd, "worktree", "list", "--porcelain"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-	return new Set(output.split(/\r?\n/)
-		.filter((line) => line.startsWith("worktree "))
-		.map((line) => realpathSync(line.slice("worktree ".length))));
+	const output = execFileSync(
+		"git",
+		["-C", cwd, "worktree", "list", "--porcelain"],
+		{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+	);
+	return new Set(
+		output
+			.split(/\r?\n/)
+			.filter((line) => line.startsWith("worktree "))
+			.map((line) => realpathSync(line.slice("worktree ".length))),
+	);
 }
 
 /** Persist access for a newly-created, verified linked Worktrunk worktree. */
-export function grantCreatedWorktrunkPath(command: string, output: string, cwd: string): string | undefined {
+export function grantCreatedWorktrunkPath(
+	command: string,
+	output: string,
+	cwd: string,
+): string | undefined {
 	if (!isDirectWorktrunkCreate(command)) return undefined;
 	const path = createdWorktreePath(output);
 	if (!path || !isAbsolute(path)) return undefined;
 	try {
 		const target = realpathSync(path);
-		if (!statSync(join(target, ".git")).isFile() || !linkedWorktreePaths(cwd).has(target)) return undefined;
+		if (
+			!statSync(join(target, ".git")).isFile() ||
+			!linkedWorktreePaths(cwd).has(target)
+		)
+			return undefined;
 		addWhitelistedPath("project", target, cwd);
 		return target;
 	} catch {
@@ -175,7 +251,11 @@ function isApproved(absolutePath: string, cwd: string): boolean {
 		...readWhitelist(globalWhitelistFile()),
 		...readWhitelist(whitelistFile("project", cwd)),
 	]) {
-		if (normalized === path || normalized.startsWith(path === "/" ? path : path + "/")) return true;
+		if (
+			normalized === path ||
+			normalized.startsWith(path === "/" ? path : path + "/")
+		)
+			return true;
 	}
 	return false;
 }
@@ -235,8 +315,7 @@ function isPiInstallPath(absolutePath: string): boolean {
 	if (!PI_INSTALL_DIR) return false;
 	const normalized = normalize(absolutePath);
 	return (
-		normalized === PI_INSTALL_DIR ||
-		normalized.startsWith(PI_INSTALL_DIR + "/")
+		normalized === PI_INSTALL_DIR || normalized.startsWith(PI_INSTALL_DIR + "/")
 	);
 }
 
@@ -249,9 +328,7 @@ function isPiInstallPath(absolutePath: string): boolean {
  * a known skills directory. Skill files are safe to read without permission
  * prompts — they are part of normal agent operation.
  */
-const SKILL_DIR_MARKERS = [
-	"/skills/",
-];
+const SKILL_DIR_MARKERS = ["/skills/"];
 
 function isSkillPath(absolutePath: string): boolean {
 	const normalized = normalize(absolutePath);
@@ -320,16 +397,46 @@ function inspectPathExemptApproved(path: string, cwd: string): PathInfo | null {
  * when they receive absolute or parent-relative arguments.
  */
 const FILE_OPS = new Set([
-	"cat", "cp", "mv", "rm", "ln", "touch", "mkdir", "chmod", "chown",
-	"head", "tail", "nano", "vim", "vi",
-	"diff", "patch", "tar", "unzip", "gzip", "gunzip", "rsync",
-	"scp", "dd", "truncate", "fallocate",
+	"cat",
+	"cp",
+	"mv",
+	"rm",
+	"ln",
+	"touch",
+	"mkdir",
+	"chmod",
+	"chown",
+	"head",
+	"tail",
+	"nano",
+	"vim",
+	"vi",
+	"diff",
+	"patch",
+	"tar",
+	"unzip",
+	"gzip",
+	"gunzip",
+	"rsync",
+	"scp",
+	"dd",
+	"truncate",
+	"fallocate",
 ]);
 
 /** Listing / discovery commands — only check for outside paths, not sensitive files. */
 const LIST_OPS = new Set([
-	"ls", "dir", "find", "grep", "rg", "ag", "ack", "fd", "tree",
-	"which", "type",
+	"ls",
+	"dir",
+	"find",
+	"grep",
+	"rg",
+	"ag",
+	"ack",
+	"fd",
+	"tree",
+	"which",
+	"type",
 ]);
 
 interface BashIssue {
@@ -368,8 +475,18 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		// Paths the user already approved this session
 		if (isApproved(resolved, cwd)) return null;
 		const { absolute, outside, sensitive } = inspectPath(arg, cwd);
-		if (outside) return { type: "outside", path: absolute, description: "outside working directory" };
-		if (sensitive) return { type: "sensitive", path: absolute, description: `sensitive file: ${sensitive}` };
+		if (outside)
+			return {
+				type: "outside",
+				path: absolute,
+				description: "outside working directory",
+			};
+		if (sensitive)
+			return {
+				type: "sensitive",
+				path: absolute,
+				description: `sensitive file: ${sensitive}`,
+			};
 		return null;
 	};
 
@@ -396,7 +513,11 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 				if (isApproved(resolved, cwd)) continue;
 				const { absolute, outside } = inspectPath(target, cwd);
 				if (outside) {
-					return { type: "outside", path: absolute, description: "outside working directory" };
+					return {
+						type: "outside",
+						path: absolute,
+						description: "outside working directory",
+					};
 				}
 			}
 		}
@@ -419,7 +540,11 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 			const resolved = resolve(cwd, arg);
 			const sensitive = isSensitiveFile(resolved);
 			if (sensitive && !isApproved(resolved, cwd)) {
-				return { type: "sensitive", path: resolved, description: `sensitive file: ${sensitive}` };
+				return {
+					type: "sensitive",
+					path: resolved,
+					description: `sensitive file: ${sensitive}`,
+				};
 			}
 		}
 	}
@@ -439,7 +564,11 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 
 		const { absolute, outside } = inspectPath(arg, cwd);
 		if (outside) {
-			return { type: "outside", path: absolute, description: "outside working directory" };
+			return {
+				type: "outside",
+				path: absolute,
+				description: "outside working directory",
+			};
 		}
 	}
 
@@ -447,8 +576,20 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 	// local process can plant a script there — reads/writes to /tmp are
 	// auto-allowed, but *running* something from /tmp always prompts.
 	const INTERPRETERS = new Set([
-		"bash", "sh", "zsh", "dash", "python", "python3", "node", "deno",
-		"bun", "perl", "ruby", "php", "source", ".",
+		"bash",
+		"sh",
+		"zsh",
+		"dash",
+		"python",
+		"python3",
+		"node",
+		"deno",
+		"bun",
+		"perl",
+		"ruby",
+		"php",
+		"source",
+		".",
 	]);
 	const SHELL_OPERATORS = new Set(["&&", "||", ";", "|", "|&"]);
 
@@ -457,7 +598,11 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		// Interpreter followed by a /tmp script: `bash /tmp/x.sh`, `python3 /tmp/x.py`
 		if (INTERPRETERS.has(token)) {
 			const script = firstRealArgAfter(i);
-			if (script && script.startsWith("/tmp/") && !isApproved(resolve(cwd, script), cwd)) {
+			if (
+				script &&
+				script.startsWith("/tmp/") &&
+				!isApproved(resolve(cwd, script), cwd)
+			) {
 				return {
 					type: "tmp-exec",
 					path: resolve(cwd, script),
@@ -467,7 +612,8 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		}
 		// Direct execution in command position: `/tmp/x.sh`, `cmd && /tmp/x.sh`
 		if (
-			token.startsWith("/tmp/") && !isApproved(resolve(cwd, token), cwd) &&
+			token.startsWith("/tmp/") &&
+			!isApproved(resolve(cwd, token), cwd) &&
 			(i === 0 || SHELL_OPERATORS.has(tokens[i - 1]))
 		) {
 			return {
@@ -489,7 +635,11 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 			const resolved = resolve(cwd, target);
 			const sensitive = isSensitiveFile(resolved);
 			if (sensitive && !isApproved(resolved, cwd)) {
-				return { type: "sensitive", path: resolved, description: `sensitive file: ${sensitive}` };
+				return {
+					type: "sensitive",
+					path: resolved,
+					description: `sensitive file: ${sensitive}`,
+				};
 			}
 		}
 	}
@@ -539,7 +689,14 @@ function checkPath(path: string, cwd: string): AccessCheck | null {
 // Request classification, prompt rendering, and choices
 // ─────────────────────────────────────────────────────
 
-export type GuardrailTool = "read" | "write" | "edit" | "ls" | "grep" | "find" | "bash";
+export type GuardrailTool =
+	| "read"
+	| "write"
+	| "edit"
+	| "ls"
+	| "grep"
+	| "find"
+	| "bash";
 
 export interface GuardrailRequest {
 	/** Human-readable operation, e.g. "Read file". */
@@ -551,16 +708,36 @@ export interface GuardrailRequest {
 }
 
 const OPERATIONS: Record<GuardrailTool, string> = {
-	read: "Read file", write: "Write file", edit: "Edit file", ls: "List directory",
-	grep: "Search files (grep)", find: "Find files", bash: "Bash command",
+	read: "Read file",
+	write: "Write file",
+	edit: "Edit file",
+	ls: "List directory",
+	grep: "Search files (grep)",
+	find: "Find files",
+	bash: "Bash command",
 };
 
 /** Classify a Pi-normalized tool request. Returns null when no guardrail applies. */
-export function classifyGuardrailRequest(request: { tool: GuardrailTool; path?: string; command?: string }, cwd: string): GuardrailRequest | null {
+export function classifyGuardrailRequest(
+	request: { tool: GuardrailTool; path?: string; command?: string },
+	cwd: string,
+): GuardrailRequest | null {
 	const operation = OPERATIONS[request.tool];
 	if (request.tool === "bash") {
-		const issue = request.command ? analyzeBashCommand(request.command, cwd) : null;
-		return issue ? { operation, check: { shouldBlock: true, reasonType: issue.type, offendingPaths: [issue.path], description: issue.description } } : null;
+		const issue = request.command
+			? analyzeBashCommand(request.command, cwd)
+			: null;
+		return issue
+			? {
+					operation,
+					check: {
+						shouldBlock: true,
+						reasonType: issue.type,
+						offendingPaths: [issue.path],
+						description: issue.description,
+					},
+				}
+			: null;
 	}
 	const check = request.path ? checkPath(request.path, cwd) : null;
 	return check ? { operation, check } : null;
@@ -568,18 +745,29 @@ export function classifyGuardrailRequest(request: { tool: GuardrailTool; path?: 
 
 function reasonLabelFor(check: AccessCheck): string {
 	if (check.reasonType === "outside") return "outside working directory";
-	if (check.reasonType === "tmp-exec") return "executing a file from world-writable /tmp";
+	if (check.reasonType === "tmp-exec")
+		return "executing a file from world-writable /tmp";
 	return `sensitive: ${check.description.replace(/^sensitive file: /, "")}`;
 }
 
-export function renderGuardrailPrompt(request: GuardrailRequest, cwd = process.cwd()): string {
+export function renderGuardrailPrompt(
+	request: GuardrailRequest,
+	cwd = process.cwd(),
+): string {
 	const { check } = request;
-	const lines = [check ? `${request.operation} — ${reasonLabelFor(check)}` : request.operation, ""];
+	const lines = [
+		check
+			? `${request.operation} — ${reasonLabelFor(check)}`
+			: request.operation,
+		"",
+	];
 	lines.push(`  Working dir:  ${cwd}`);
 	if (check) {
-		lines.push(check.offendingPaths.length === 1
-			? `  Target path:  ${check.offendingPaths[0]}`
-			: `  Target paths:\n${check.offendingPaths.map((p) => `  • ${p}`).join("\n")}`);
+		lines.push(
+			check.offendingPaths.length === 1
+				? `  Target path:  ${check.offendingPaths[0]}`
+				: `  Target paths:\n${check.offendingPaths.map((p) => `  • ${p}`).join("\n")}`,
+		);
 	}
 	for (const line of request.context || []) lines.push(`  ${line}`);
 	lines.push("", `"Allow" permits this operation once.`);
@@ -596,23 +784,39 @@ export interface GuardrailDecision {
 }
 
 /** Apply a selector choice. Persistent grants are only honored when the request has a path finding. */
-export function applyGuardrailChoice(choice: string | undefined, request: GuardrailRequest, cwd: string): GuardrailDecision {
+export function applyGuardrailChoice(
+	choice: string | undefined,
+	request: GuardrailRequest,
+	cwd: string,
+): GuardrailDecision {
 	const paths = request.check?.offendingPaths ?? [];
 	if (choice === "Allow this once") return { allow: true, stop: false };
 	if (choice === "Allow and don't ask again this session") {
 		for (const p of paths) addSessionApprovedPath(p);
 		return { allow: true, stop: false };
 	}
-	if (choice === "Allow and add path to project whitelist" || choice === "Allow and add path to global whitelist") {
+	if (
+		choice === "Allow and add path to project whitelist" ||
+		choice === "Allow and add path to global whitelist"
+	) {
 		try {
-			const scope = choice === "Allow and add path to project whitelist" ? "project" : "global";
+			const scope =
+				choice === "Allow and add path to project whitelist"
+					? "project"
+					: "global";
 			for (const p of paths) addWhitelistedPath(scope, p, cwd);
 			return { allow: true, stop: false };
 		} catch (error) {
 			return { allow: false, stop: false, error: String(error) };
 		}
 	}
-	if (choice === "Reject") return { allow: false, stop: false, reason: "rejected by user" };
-	if (choice === "Reject and stop execution") return { allow: false, stop: true, reason: "rejected by user, stopping execution" };
+	if (choice === "Reject")
+		return { allow: false, stop: false, reason: "rejected by user" };
+	if (choice === "Reject and stop execution")
+		return {
+			allow: false,
+			stop: true,
+			reason: "rejected by user, stopping execution",
+		};
 	return { allow: false, stop: false };
 }

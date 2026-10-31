@@ -8,7 +8,16 @@ import { runDirectory } from "./state.js";
 import { stopDesignPreviewServer } from "./design-review.js";
 import { guardrailRelayFile } from "../global/guardrails-relay.js";
 
-const SESSION_FILES = ["design.jsonl", "designer.jsonl", "planner.jsonl", "build.jsonl", "test.jsonl", "review.jsonl", "docs.jsonl", "get-docs.jsonl"] as const;
+const SESSION_FILES = [
+	"design.jsonl",
+	"designer.jsonl",
+	"planner.jsonl",
+	"build.jsonl",
+	"test.jsonl",
+	"review.jsonl",
+	"docs.jsonl",
+	"get-docs.jsonl",
+] as const;
 
 export interface CleanupResult {
 	runId: string;
@@ -22,7 +31,10 @@ export interface CleanupResult {
  * state, activity log, or plan. Keeping those artifacts makes the run remain
  * inspectable after its live resources have been cleared.
  */
-export async function cleanupRunResources(cwd: string, state: WorkflowState): Promise<CleanupResult> {
+export async function cleanupRunResources(
+	cwd: string,
+	state: WorkflowState,
+): Promise<CleanupResult> {
 	const warnings: string[] = [];
 	const tabsClosed = await closeHerdrTabsForRun(state, warnings);
 	const runDir = runDirectory(cwd, state.runId);
@@ -38,7 +50,9 @@ export async function cleanupRunResources(cwd: string, state: WorkflowState): Pr
 				sessionsRemoved++;
 			}
 		} catch (error) {
-			warnings.push(`could not remove ${filename}: ${error instanceof Error ? error.message : String(error)}`);
+			warnings.push(
+				`could not remove ${filename}: ${error instanceof Error ? error.message : String(error)}`,
+			);
 		}
 	}
 
@@ -51,18 +65,38 @@ export async function cleanupRunResources(cwd: string, state: WorkflowState): Pr
 			sessionsRemoved++;
 		}
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") warnings.push(`could not remove Claude journals: ${error instanceof Error ? error.message : String(error)}`);
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+			warnings.push(
+				`could not remove Claude journals: ${error instanceof Error ? error.message : String(error)}`,
+			);
 	}
 
 	return { runId: state.runId, tabsClosed, sessionsRemoved, warnings };
 }
 
-async function closeHerdrTabsForRun(state: WorkflowState, warnings: string[]): Promise<number> {
+async function closeHerdrTabsForRun(
+	state: WorkflowState,
+	warnings: string[],
+): Promise<number> {
 	// Cleanup is intentionally independent of PBT_FLOW_HERDR: a user may turn
 	// that setting off after a run and still need to remove its old tabs.
-	if (process.env.HERDR_ENV !== "1" && !process.env.HERDR_WORKSPACE_ID) return 0;
+	if (process.env.HERDR_ENV !== "1" && !process.env.HERDR_WORKSPACE_ID)
+		return 0;
 	const suffix = state.runId.split("-").at(-1) || state.runId;
-	const agentNames = new Set(["pbt", "dpbt", "pbr", "dpbr", "b"].flatMap((prefix) => ["designer", "planner", "builder", "tester", "tester-verification", "reviewer", "documentation", "get-docs"].map((key) => `${prefix}-${key}-${suffix}`)));
+	const agentNames = new Set(
+		["pbt", "dpbt", "pbr", "dpbr", "b"].flatMap((prefix) =>
+			[
+				"designer",
+				"planner",
+				"builder",
+				"tester",
+				"tester-verification",
+				"reviewer",
+				"documentation",
+				"get-docs",
+			].map((key) => `${prefix}-${key}-${suffix}`),
+		),
+	);
 	const tabIds = new Set<string>(
 		Object.values(state.agentSessions || {})
 			.map((session) => session.herdrTabId)
@@ -71,27 +105,43 @@ async function closeHerdrTabsForRun(state: WorkflowState, warnings: string[]): P
 	const workspaceId = process.env.HERDR_WORKSPACE_ID;
 
 	try {
-		const response = await herdrCommand(["agent", "list"], { killAfterMs: 15_000 });
+		const response = await herdrCommand(["agent", "list"], {
+			killAfterMs: 15_000,
+		});
 		for (const agent of response?.result?.agents || []) {
 			if (!agentNames.has(agent?.name)) continue;
 			if (workspaceId && agent?.workspace_id !== workspaceId) continue;
 			if (typeof agent?.tab_id === "string") tabIds.add(agent.tab_id);
 		}
 	} catch (error) {
-		warnings.push(`could not inspect Herdr agents: ${error instanceof Error ? error.message : String(error)}`);
+		warnings.push(
+			`could not inspect Herdr agents: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 
 	try {
 		const args = ["tab", "list"];
 		if (workspaceId) args.push("--workspace", workspaceId);
 		const response = await herdrCommand(args, { killAfterMs: 15_000 });
-		const labels = new Set(["pbt", "dpbt", "pbr", "dpbr", "b"].flatMap((prefix) => ["design", "plan", "build", "test", "review", "docs", "get-docs"].map((phase) => `${prefix} ${phase} ${suffix}`)));
+		const labels = new Set(
+			["pbt", "dpbt", "pbr", "dpbr", "b"].flatMap((prefix) =>
+				["design", "plan", "build", "test", "review", "docs", "get-docs"].map(
+					(phase) => `${prefix} ${phase} ${suffix}`,
+				),
+			),
+		);
 		for (const tab of response?.result?.tabs || []) {
-			const label = typeof tab?.label === "string" ? tab.label.replace(/^[✓✗⟳]\s+/, "") : "";
-			if (labels.has(label) && typeof tab?.tab_id === "string") tabIds.add(tab.tab_id);
+			const label =
+				typeof tab?.label === "string"
+					? tab.label.replace(/^[✓✗⟳]\s+/, "")
+					: "";
+			if (labels.has(label) && typeof tab?.tab_id === "string")
+				tabIds.add(tab.tab_id);
 		}
 	} catch (error) {
-		warnings.push(`could not inspect Herdr tabs: ${error instanceof Error ? error.message : String(error)}`);
+		warnings.push(
+			`could not inspect Herdr tabs: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 
 	let closed = 0;
@@ -100,7 +150,9 @@ async function closeHerdrTabsForRun(state: WorkflowState, warnings: string[]): P
 			await herdrCommand(["tab", "close", tabId], { killAfterMs: 15_000 });
 			closed++;
 		} catch (error) {
-			warnings.push(`could not close Herdr tab ${tabId}: ${error instanceof Error ? error.message : String(error)}`);
+			warnings.push(
+				`could not close Herdr tab ${tabId}: ${error instanceof Error ? error.message : String(error)}`,
+			);
 		}
 	}
 	return closed;

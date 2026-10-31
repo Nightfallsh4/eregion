@@ -22,14 +22,47 @@ function handoff(overrides: Partial<PhaseHandoff> = {}): PhaseHandoff {
 
 test("requires evidence, successful quality runs, and a commit for a passing review", () => {
 	assert.doesNotThrow(() => validateReviewHandoff(handoff()));
-	assert.throws(() => validateReviewHandoff(handoff({ reviewedAcceptanceCriteria: [] })), /acceptance/i);
-	assert.throws(() => validateReviewHandoff(handoff({ gitDiffSummary: undefined })), /diff/i);
-	assert.throws(() => validateReviewHandoff(handoff({ commitSha: undefined })), /commit/i);
-	assert.throws(() => validateReviewHandoff(handoff({ testRuns: [{ command: "npm test", exitCode: 1, stdout: "", stderr: "fail" }] })), /successful/i);
+	assert.throws(
+		() => validateReviewHandoff(handoff({ reviewedAcceptanceCriteria: [] })),
+		/acceptance/i,
+	);
+	assert.throws(
+		() => validateReviewHandoff(handoff({ gitDiffSummary: undefined })),
+		/diff/i,
+	);
+	assert.throws(
+		() => validateReviewHandoff(handoff({ commitSha: undefined })),
+		/commit/i,
+	);
+	assert.throws(
+		() =>
+			validateReviewHandoff(
+				handoff({
+					testRuns: [
+						{ command: "npm test", exitCode: 1, stdout: "", stderr: "fail" },
+					],
+				}),
+			),
+		/successful/i,
+	);
 });
 
 test("requires stable issues on a failed review but does not require a commit", () => {
-	const failed = handoff({ status: "fail", commitSha: undefined, issues: [{ id: "review-1", description: "Missing test", test: "tests/x.test.ts", severity: "error" }] });
+	const failed = handoff({
+		status: "fail",
+		commitSha: undefined,
+		issues: [
+			{
+				id: "review-1",
+				description: "Missing test",
+				test: "tests/x.test.ts",
+				severity: "error",
+			},
+		],
+	});
 	assert.doesNotThrow(() => validateReviewHandoff(failed));
-	assert.throws(() => validateReviewHandoff({ ...failed, issues: [] }), /issue/i);
+	assert.throws(
+		() => validateReviewHandoff({ ...failed, issues: [] }),
+		/issue/i,
+	);
 });

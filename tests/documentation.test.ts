@@ -15,17 +15,30 @@ test("documentation phase confines changes to a concise structured docs director
 });
 
 test("manual documentation pass stays in the invoking session and targets the current project", () => {
-	const task = buildDocumentationTask("Project-wide documentation maintenance", [], true);
+	const task = buildDocumentationTask(
+		"Project-wide documentation maintenance",
+		[],
+		true,
+	);
 	assert.match(task, /project in the current working directory/i);
 	assert.match(task, /do not delegate.*background process or subagent/i);
 	assert.match(task, /not Pi or its coding-agent harness/i);
-	assert.match(task, /Do not look up, read, summarize, or modify Pi CLI\/SDK\/extension\/skill documentation/i);
+	assert.match(
+		task,
+		/Do not look up, read, summarize, or modify Pi CLI\/SDK\/extension\/skill documentation/i,
+	);
 	assert.match(task, /docs\/ in the current project/i);
 	assert.match(task, /No workflow handoffs are available/);
 });
 
-const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
-const publicDocs = ["README.md", "extensions/eregion/one-for-all/docs.md", "skills/profiles/eregion-core/using-eregion/reference/workflows.md", "skills/profiles/eregion-core/using-eregion/reference/extensions.md"];
+const read = (path: string) =>
+	readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const publicDocs = [
+	"README.md",
+	"extensions/eregion/one-for-all/docs.md",
+	"skills/profiles/eregion-core/using-eregion/reference/workflows.md",
+	"skills/profiles/eregion-core/using-eregion/reference/extensions.md",
+];
 
 test("Claude delegation documentation shows an executable configuration with every role and flag", () => {
 	const readme = read("README.md");
@@ -36,8 +49,27 @@ test("Claude delegation documentation shows an executable configuration with eve
 	assert.ok(config.claude.default);
 	for (const doc of ["README.md", "extensions/eregion/one-for-all/docs.md"]) {
 		const text = read(doc);
-		for (const role of ["designer", "planner", "builder", "tester", "reviewer", "documentation", "getDocs"]) assert.match(text, new RegExp(role));
-		for (const flag of ["--provider ", "--provider-designer", "--provider-planner", "--provider-builder", "--provider-tester", "--provider-reviewer", "--provider-documentation", "--provider-get-docs"]) assert.ok(text.includes(flag), `${doc} missing ${flag}`);
+		for (const role of [
+			"designer",
+			"planner",
+			"builder",
+			"tester",
+			"reviewer",
+			"documentation",
+			"getDocs",
+		])
+			assert.match(text, new RegExp(role));
+		for (const flag of [
+			"--provider ",
+			"--provider-designer",
+			"--provider-planner",
+			"--provider-builder",
+			"--provider-tester",
+			"--provider-reviewer",
+			"--provider-documentation",
+			"--provider-get-docs",
+		])
+			assert.ok(text.includes(flag), `${doc} missing ${flag}`);
 	}
 	assert.match(readme, /pbt_start/);
 });
@@ -48,15 +80,27 @@ test("Claude delegation documentation states defaults, safety, session and revie
 	const readme = read("README.md");
 	for (const text of [readme, docs]) {
 		assert.match(text, /default(s)? to Pi|Pi (is the )?default/i);
-		assert.match(text, /existing workflows[^.]*unchanged|backward[- ]compatib/i);
-		assert.match(text, /never[^.]*(bypassPermissions|--dangerously-skip-permissions)/i);
+		assert.match(
+			text,
+			/existing workflows[^.]*unchanged|backward[- ]compatib/i,
+		);
+		assert.match(
+			text,
+			/never[^.]*(bypassPermissions|--dangerously-skip-permissions)/i,
+		);
 		assert.match(text, /fail(s)? closed/i);
 		assert.match(text, /foreground/i);
 		assert.match(text, /--resume/);
-		assert.match(text, /cleanup[^.]*(does not|cannot|never)[^.]*(delete|remove)[^.]*(transcript|conversation)/i);
+		assert.match(
+			text,
+			/cleanup[^.]*(does not|cannot|never)[^.]*(delete|remove)[^.]*(transcript|conversation)/i,
+		);
 		assert.match(text, /two-turn|review-finalize/i);
 		assert.match(text, /models[^.]*efforts[^.]*Pi|Pi[^.]*models[^.]*efforts/i);
 		assert.match(text, /CLAUDE\.md|MCP/);
 	}
-	assert.match(read("skills/profiles/eregion-core/using-eregion/reference/workflows.md"), /--provider/);
+	assert.match(
+		read("skills/profiles/eregion-core/using-eregion/reference/workflows.md"),
+		/--provider/,
+	);
 });

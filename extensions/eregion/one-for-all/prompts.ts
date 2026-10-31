@@ -5,10 +5,24 @@
  * prompts therefore carry only the delta needed for the current transition.
  */
 
-import { renderAuthoringContext, renderBuilderBarrier, renderIssue, renderPlanContext } from "./handoffs.js";
-import type { GetDocsRequest, IssueLedgerEntry, PhaseHandoff, PlanPaths, TestIssue, WorkflowAnswer } from "./types.js";
+import {
+	renderAuthoringContext,
+	renderBuilderBarrier,
+	renderIssue,
+	renderIssues,
+	renderPlanContext,
+} from "./handoffs.js";
+import type {
+	GetDocsRequest,
+	IssueLedgerEntry,
+	PhaseHandoff,
+	PlanPaths,
+	TestIssue,
+	WorkflowAnswer,
+} from "./types.js";
 
-const handoffRule = "End with one fenced JSON handoff matching the required phase schema.";
+const handoffRule =
+	"End with one fenced JSON handoff matching the required phase schema.";
 
 export function buildGetDocsTask(request: GetDocsRequest): string {
 	return [
@@ -23,7 +37,10 @@ export function buildGetDocsTask(request: GetDocsRequest): string {
 	].join("\n\n");
 }
 
-export function buildGetDocsResumeTask(request: GetDocsRequest, handoff: PhaseHandoff): string {
+export function buildGetDocsResumeTask(
+	request: GetDocsRequest,
+	handoff: PhaseHandoff,
+): string {
 	const paths = handoff.artifacts.map((artifact) => artifact.path).join(", ");
 	return [
 		`Get-Docs completed request ${request.requestId} for ${request.library}: ${request.topic}.`,
@@ -33,18 +50,37 @@ export function buildGetDocsResumeTask(request: GetDocsRequest, handoff: PhaseHa
 	].join("\n\n");
 }
 
-export function buildDesignTask(request: string, previewDir: string, answers: WorkflowAnswer[], interactive: boolean, revision: number, feedback?: string): string {
-	const latestRound = answers.length ? Math.max(...answers.map((answer) => answer.round)) : 0;
+export function buildDesignTask(
+	request: string,
+	previewDir: string,
+	answers: WorkflowAnswer[],
+	interactive: boolean,
+	revision: number,
+	feedback?: string,
+): string {
+	const latestRound = answers.length
+		? Math.max(...answers.map((answer) => answer.round))
+		: 0;
 	const latestAnswers = answers
 		.filter((answer) => answer.round === latestRound)
-		.map((answer) => `${answer.questionId}: ${answer.answer}${answer.unresolved ? " [unresolved assumption]" : ""}`)
+		.map(
+			(answer) =>
+				`${answer.questionId}: ${answer.answer}${answer.unresolved ? " [unresolved assumption]" : ""}`,
+		)
 		.join("\n");
 	return [
-		revision > 0 ? "Revise the isolated design preview from the user feedback submitted for this review round." : "Create an isolated, reviewable static UI mockup for this request.",
+		revision > 0
+			? "Revise the isolated design preview from the user feedback submitted for this review round."
+			: "Create an isolated, reviewable static UI mockup for this request.",
 		`Request: ${request}`,
 		`Preview directory: ${previewDir}`,
 		...(feedback ? [`Feedback to implement now: ${feedback}`] : []),
-		...(latestAnswers ? [`New answers from design clarification round ${latestRound}:\n${latestAnswers}`, "Apply these answers to the design."] : []),
+		...(latestAnswers
+			? [
+					`New answers from design clarification round ${latestRound}:\n${latestAnswers}`,
+					"Apply these answers to the design.",
+				]
+			: []),
 		"Update only preview files and end with the design handoff.",
 		interactive && revision === 0 && answers.length === 0
 			? "This is the required design discovery turn. Explore the repository, then output ONLY a design clarification_request with at least one focused product/UX question. Do not create or modify the mockup yet."
@@ -54,16 +90,24 @@ export function buildDesignTask(request: string, previewDir: string, answers: Wo
 	].join("\n\n");
 }
 
-export function buildDocumentationTask(request: string, handoffs: PhaseHandoff[], manual = false): string {
+export function buildDocumentationTask(
+	request: string,
+	handoffs: PhaseHandoff[],
+	manual = false,
+): string {
 	const workflowContext = handoffs.length
-		? JSON.stringify(handoffs.map((handoff) => ({
-			phase: handoff.phase,
-			iteration: handoff.iteration,
-			summary: handoff.summary,
-			artifacts: handoff.artifacts,
-			decisions: handoff.decisions,
-			assumptions: handoff.assumptions,
-		})), null, 2)
+		? JSON.stringify(
+				handoffs.map((handoff) => ({
+					phase: handoff.phase,
+					iteration: handoff.iteration,
+					summary: handoff.summary,
+					artifacts: handoff.artifacts,
+					decisions: handoff.decisions,
+					assumptions: handoff.assumptions,
+				})),
+				null,
+				2,
+			)
 		: "No workflow handoffs are available; derive the documentation from the current repository.";
 	return [
 		manual
@@ -82,12 +126,20 @@ export function buildDocumentationTask(request: string, handoffs: PhaseHandoff[]
 	].join("\n\n");
 }
 
-export function buildPlanTask(request: string, paths: PlanPaths, answers: WorkflowAnswer[], interactive: boolean): string {
+export function buildPlanTask(
+	request: string,
+	paths: PlanPaths,
+	answers: WorkflowAnswer[],
+	interactive: boolean,
+): string {
 	if (interactive && answers.length > 0) {
 		const latestRound = Math.max(...answers.map((answer) => answer.round));
 		const latestAnswers = answers
 			.filter((answer) => answer.round === latestRound)
-			.map((answer) => `${answer.questionId}: ${answer.answer}${answer.unresolved ? " [unresolved assumption]" : ""}`)
+			.map(
+				(answer) =>
+					`${answer.questionId}: ${answer.answer}${answer.unresolved ? " [unresolved assumption]" : ""}`,
+			)
 			.join("\n");
 		return [
 			"Continue planning in the existing persistent planner session; prior request, repository findings, paired plan paths, and clarification context are retained.",
@@ -96,7 +148,12 @@ export function buildPlanTask(request: string, paths: PlanPaths, answers: Workfl
 		].join("\n\n");
 	}
 	const answerText = answers.length
-		? answers.map((answer) => `${answer.questionId}: ${answer.answer}${answer.unresolved ? " [unresolved assumption]" : ""}`).join("\n")
+		? answers
+				.map(
+					(answer) =>
+						`${answer.questionId}: ${answer.answer}${answer.unresolved ? " [unresolved assumption]" : ""}`,
+				)
+				.join("\n")
 		: "(none)";
 	return [
 		`Plan this request: ${request}`,
@@ -110,19 +167,33 @@ export function buildPlanTask(request: string, paths: PlanPaths, answers: Workfl
 	].join("\n\n");
 }
 
-export function buildReviewPlanTask(request: string, builderPlanPath: string, answers: WorkflowAnswer[], interactive: boolean): string {
-	const answerText = answers.length ? answers.map((answer) => `${answer.questionId}: ${answer.answer}`).join("\n") : "(none)";
+export function buildReviewPlanTask(
+	request: string,
+	builderPlanPath: string,
+	answers: WorkflowAnswer[],
+	interactive: boolean,
+): string {
+	const answerText = answers.length
+		? answers
+				.map((answer) => `${answer.questionId}: ${answer.answer}`)
+				.join("\n")
+		: "(none)";
 	return [
 		`Plan this PBR/DPBR request: ${request}`,
 		`Create only the exact Builder plan at ${builderPlanPath}; no Tester plan exists because the Builder owns TDD and tests.`,
 		"Explore the repository without changing implementation or tests. The plan MUST include a non-empty Markdown ## Acceptance Criteria section with specific verifiable criteria.",
 		"Include current findings, files, ordered implementation and TDD steps, test commands, constraints, assumptions, and risks.",
 		`Clarification answers: ${answerText}`,
-		interactive ? "If a material ambiguity remains, output only clarification_request; otherwise write the plan and complete handoff." : "Do not ask questions; record unresolved assumptions and write the plan.",
+		interactive
+			? "If a material ambiguity remains, output only clarification_request; otherwise write the plan and complete handoff."
+			: "Do not ask questions; record unresolved assumptions and write the plan.",
 	].join("\n\n");
 }
 
-export function buildReviewPlanRecoveryTask(builderPlanPath: string, validationError: string): string {
+export function buildReviewPlanRecoveryTask(
+	builderPlanPath: string,
+	validationError: string,
+): string {
 	return [
 		"RECOVERY: The PBR/DPBR plan did not satisfy the mandatory acceptance-criteria gate.",
 		`Validation failure: ${validationError}`,
@@ -131,7 +202,10 @@ export function buildReviewPlanRecoveryTask(builderPlanPath: string, validationE
 	].join("\n\n");
 }
 
-export function buildPlanRecoveryTask(paths: PlanPaths, validationError: string): string {
+export function buildPlanRecoveryTask(
+	paths: PlanPaths,
+	validationError: string,
+): string {
 	return [
 		"RECOVERY: The previous plan handoff or artifacts failed the orchestrator's required validation.",
 		`Validation failure: ${validationError}`,
@@ -156,7 +230,10 @@ export function buildJustBuildTask(request: string): string {
 }
 
 /** Repair a `/b` quality-gate failure in the same persistent Builder session. */
-export function buildJustBuildLintRepairTask(diagnostics: string, attempt: number): string {
+export function buildJustBuildLintRepairTask(
+	diagnostics: string,
+	attempt: number,
+): string {
 	return [
 		`Fix the required project quality-command failure from just-build repair turn ${attempt}.`,
 		`Quality command output (authoritative diagnostics):\n${diagnostics}`,
@@ -167,7 +244,12 @@ export function buildJustBuildLintRepairTask(diagnostics: string, attempt: numbe
 }
 
 /** Initial implementation: includes the plan delta and no issue-only rules. */
-export function buildInitialBuildTask(request: string, builderPlanPath: string, planHandoff: PhaseHandoff, iteration: number): string {
+export function buildInitialBuildTask(
+	request: string,
+	builderPlanPath: string,
+	planHandoff: PhaseHandoff,
+	iteration: number,
+): string {
 	return [
 		`Implement the plan for this request: ${request}`,
 		`Read only the Builder plan at ${builderPlanPath}. Build iteration ${iteration}.`,
@@ -179,7 +261,12 @@ export function buildInitialBuildTask(request: string, builderPlanPath: string, 
 }
 
 /** Initial Builder turn for PBR/DPBR: the Builder owns tests through TDD. */
-export function buildReviewBuildTask(request: string, builderPlanPath: string, planHandoff: PhaseHandoff, iteration: number): string {
+export function buildReviewBuildTask(
+	request: string,
+	builderPlanPath: string,
+	planHandoff: PhaseHandoff,
+	iteration: number,
+): string {
 	return [
 		`Implement the reviewed plan for this request: ${request}`,
 		`Read the Builder plan at ${builderPlanPath}. Build iteration ${iteration}.`,
@@ -204,7 +291,10 @@ export function buildIssueFixTask(issue: TestIssue, iteration: number): string {
 }
 
 /** Compact continuation; the previous full issue prompt is in the session. */
-export function buildIssueFixRetryTask(issue: TestIssue, iteration: number): string {
+export function buildIssueFixRetryTask(
+	issue: TestIssue,
+	iteration: number,
+): string {
 	return [
 		`Retry the unresolved issue ${issue.id} in build iteration ${iteration}.`,
 		"Your previous handoff marked it unresolved. Continue from the existing files and prior issue context; make the smallest valid correction now.",
@@ -214,9 +304,15 @@ export function buildIssueFixRetryTask(issue: TestIssue, iteration: number): str
 }
 
 /** Final barrier: no issue details, only the IDs needed for protocol validation. */
-export function buildCompletionTask(ledger: IssueLedgerEntry[], iteration: number): string {
+export function buildCompletionTask(
+	ledger: IssueLedgerEntry[],
+	iteration: number,
+): string {
 	const fixedIds = ledger
-		.filter((entry) => entry.status === "fixed" && entry.issue.owner !== "environment")
+		.filter(
+			(entry) =>
+				entry.status === "fixed" && entry.issue.owner !== "environment",
+		)
 		.map((entry) => entry.issue.id);
 	return [
 		`Emit the completed builder barrier for build iteration ${iteration}.`,
@@ -228,10 +324,18 @@ export function buildCompletionTask(ledger: IssueLedgerEntry[], iteration: numbe
 }
 
 /** Repair one quality-gate failure in the persistent Builder session. */
-export function buildLintRepairTask(diagnostics: string, iteration: number, issue?: TestIssue): string {
+export function buildLintRepairTask(
+	diagnostics: string,
+	iteration: number,
+	issue?: TestIssue,
+): string {
 	return [
 		`Fix the required project quality-command failure from build iteration ${iteration}.`,
-		...(issue ? [`The active tester issue is still in scope and must remain fixed: ${renderIssue(issue)}`] : []),
+		...(issue
+			? [
+					`The active tester issue is still in scope and must remain fixed: ${renderIssue(issue)}`,
+				]
+			: []),
 		`Quality command output (authoritative diagnostics):\n${diagnostics}`,
 		"Fix only the quality findings shown by this output. Preserve runtime behavior and test meaning; do not weaken, skip, or delete tests. The orchestrator will rerun every required quality command and will not advance until all exit successfully.",
 		issue
@@ -267,16 +371,18 @@ export function buildReviewTask(
 		`Builder handoff: ${renderBuilderBarrier(buildHandoff)}`,
 		`Run every required quality command and capture its command, exit code, stdout, and stderr: ${JSON.stringify(qualityCommands)}`,
 		"Inspect git diff --check, git diff, and git status. Verify every acceptance criterion, test changes, code quality, and repository structure.",
-		previousIssues.length ? `Prior review issues; preserve IDs for unresolved failures: ${renderIssues(previousIssues)}` : "This is the initial review.",
+		previousIssues.length
+			? `Prior review issues; preserve IDs for unresolved failures: ${renderIssues(previousIssues)}`
+			: "This is the initial review.",
 		...(options.claudeReadOnly
 			? [
-				"This turn is READ-ONLY: never modify a working-tree file, and do not stage or commit anything. Return every defect to the Builder. Pi will run its own final quality gate; only if it passes will you be asked to commit in a separate finalization turn.",
-				"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, and actionable issues. Omit commitSha.",
-			]
+					"This turn is READ-ONLY: never modify a working-tree file, and do not stage or commit anything. Return every defect to the Builder. Pi will run its own final quality gate; only if it passes will you be asked to commit in a separate finalization turn.",
+					"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, and actionable issues. Omit commitSha.",
+				]
 			: [
-				"Remain PLAN-ONLY: never modify a working-tree file. Return every defect to the Builder. Only after all checks pass may you stage reviewed paths and create the final commit under the reviewer commit exception.",
-				"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, actionable issues, and commitSha on pass.",
-			]),
+					"Remain PLAN-ONLY: never modify a working-tree file. Return every defect to the Builder. Only after all checks pass may you stage reviewed paths and create the final commit under the reviewer commit exception.",
+					"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, actionable issues, and commitSha on pass.",
+				]),
 		handoffRule,
 	].join("\n\n");
 }
@@ -286,7 +392,7 @@ export function buildReviewFinalizeTask(review: PhaseHandoff): string {
 	return [
 		"Pi has independently run the final quality gate and it passed. Finalize the review you just completed.",
 		`Your passing review: ${JSON.stringify({ iteration: review.iteration, summary: review.summary, reviewedAcceptanceCriteria: review.reviewedAcceptanceCriteria, gitDiffSummary: review.gitDiffSummary })}`,
-		"Do exactly one thing: stage only the reviewed paths and create the commit with one command of the form `git add -- <reviewed paths> && git commit -m \"review: approve <feature>\"`, then read `git rev-parse HEAD`. Never modify a working-tree file and run no other write-capable command; a permission prompt will ask the user to approve this command.",
+		'Do exactly one thing: stage only the reviewed paths and create the commit with one command of the form `git add -- <reviewed paths> && git commit -m "review: approve <feature>"`, then read `git rev-parse HEAD`. Never modify a working-tree file and run no other write-capable command; a permission prompt will ask the user to approve this command.',
 		"Return phase=review-finalize with a summary and the resulting commitSha.",
 		handoffRule,
 	].join("\n\n");
@@ -312,8 +418,15 @@ export function buildTestAuthoringTask(
 }
 
 /** Repair verification-owned quality findings, then rerun the same verification suites. */
-export function buildTestVerificationLintRepairTask(diagnostics: string, previous: PhaseHandoff): string {
-	const priorResults = JSON.stringify({ status: previous.status, testRuns: previous.testRuns, issues: previous.issues });
+export function buildTestVerificationLintRepairTask(
+	diagnostics: string,
+	previous: PhaseHandoff,
+): string {
+	const priorResults = JSON.stringify({
+		status: previous.status,
+		testRuns: previous.testRuns,
+		issues: previous.issues,
+	});
 	return [
 		"The orchestrator's required project quality commands failed after your verification turn.",
 		`Quality command output (authoritative diagnostics):\n${diagnostics}`,
@@ -334,17 +447,19 @@ export function buildTestVerificationTask(
 	previousVerification: PhaseHandoff | undefined,
 ): string {
 	const firstVerification = !previousVerification;
-	return (firstVerification
-		? [
-			`Verify the implementation for this request: ${request}`,
-			`Read only the Tester plan at ${testerPlanPath}. Verification iteration ${iteration}.`,
-			`Test authoring context: ${renderAuthoringContext(authorHandoff)}`,
-			`Builder context: ${renderBuilderBarrier(buildHandoff)}`,
-		]
-		: [
-			`Continue verification iteration ${iteration} in the existing persistent tester session; request, plan, strategy, and prior results are retained.`,
-			`The builder-complete barrier has arrived. Use current files and this delta:\n${renderBuilderBarrier(buildHandoff)}`,
-		])
+	return (
+		firstVerification
+			? [
+					`Verify the implementation for this request: ${request}`,
+					`Read only the Tester plan at ${testerPlanPath}. Verification iteration ${iteration}.`,
+					`Test authoring context: ${renderAuthoringContext(authorHandoff)}`,
+					`Builder context: ${renderBuilderBarrier(buildHandoff)}`,
+				]
+			: [
+					`Continue verification iteration ${iteration} in the existing persistent tester session; request, plan, strategy, and prior results are retained.`,
+					`The builder-complete barrier has arrived. Use current files and this delta:\n${renderBuilderBarrier(buildHandoff)}`,
+				]
+	)
 		.concat([
 			"The builder-complete barrier permits command execution now. Run authored and relevant existing suites.",
 			"Capture exact commands, exit codes, stdout, and stderr. Do not weaken or rewrite tests to hide failures.",

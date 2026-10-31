@@ -3,10 +3,10 @@ import { createJiti } from "jiti";
 import { test } from "node:test";
 
 const jiti = createJiti(import.meta.url, { moduleCache: false });
-const { buildPiSubagentArgs, resolveSubagentTools, SUBAGENT_ROLES } = await jiti.import<typeof import("../extensions/eregion/one-for-all/subagent.ts")>(
-	"../extensions/eregion/one-for-all/subagent.ts",
-	{ default: false },
-);
+const { buildPiSubagentArgs, resolveSubagentTools, SUBAGENT_ROLES } =
+	await jiti.import<
+		typeof import("../extensions/eregion/one-for-all/subagent.ts")
+	>("../extensions/eregion/one-for-all/subagent.ts");
 
 test("preserves requested tools and exposes web search to every subagent", () => {
 	assert.deepEqual(resolveSubagentTools(["read", "bash"]), [
@@ -18,11 +18,10 @@ test("preserves requested tools and exposes web search to every subagent", () =>
 });
 
 test("does not duplicate web-search tools already requested by a workflow", () => {
-	assert.deepEqual(resolveSubagentTools(["read", "web_search", "url_context"]), [
-		"read",
-		"web_search",
-		"url_context",
-	]);
+	assert.deepEqual(
+		resolveSubagentTools(["read", "web_search", "url_context"]),
+		["read", "web_search", "url_context"],
+	);
 });
 
 test("includes Reviewer and Get-Docs in the supported subagent roles", () => {
@@ -40,5 +39,11 @@ test("starts a plan-only Reviewer with the explicit final-commit exception", () 
 		reviewerCommitException: true,
 	});
 	assert.ok(args.includes("--plan-only"));
-	assert.deepEqual(args.slice(-5), ["--tools", "read,bash,web_search,url_context", "Task: Review the change", "--plan-only", "--reviewer-commit-exception"]);
+	assert.deepEqual(args.slice(-5), [
+		"--tools",
+		"read,bash,web_search,url_context",
+		"Task: Review the change",
+		"--plan-only",
+		"--reviewer-commit-exception",
+	]);
 });

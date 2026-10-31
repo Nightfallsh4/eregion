@@ -21,7 +21,11 @@
  * - Or configure in models.json
  */
 
-import { CustomEditor, type ExtensionAPI, type KeybindingsManager } from "@mariozechner/pi-coding-agent";
+import {
+	CustomEditor,
+	type ExtensionAPI,
+	type KeybindingsManager,
+} from "@mariozechner/pi-coding-agent";
 import type { EditorTheme, TUI } from "@mariozechner/pi-tui";
 import * as zlib from "node:zlib";
 
@@ -82,7 +86,11 @@ interface ProviderModelConfig {
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/models";
 
 // Models that support reasoning/thinking (based on supported_parameters)
-const REASONING_PARAMETERS = new Set(["reasoning", "reasoning_effort", "include_reasoning"]);
+const REASONING_PARAMETERS = new Set([
+	"reasoning",
+	"reasoning_effort",
+	"include_reasoning",
+]);
 
 // Modalities that indicate image support
 const IMAGE_MODALITIES = new Set(["image", "vision"]);
@@ -104,11 +112,16 @@ function supportsReasoning(model: OpenRouterModel): boolean {
 	return model.supported_parameters.some((p) => REASONING_PARAMETERS.has(p));
 }
 
-function getThinkingLevelMap(model: OpenRouterModel): Record<string, string | null> | undefined {
+function getThinkingLevelMap(
+	model: OpenRouterModel,
+): Record<string, string | null> | undefined {
 	if (!supportsReasoning(model)) return undefined;
 
 	// If the API provides reasoning.supported_efforts, map them
-	if (model.reasoning?.supported_efforts && model.reasoning.supported_efforts.length > 0) {
+	if (
+		model.reasoning?.supported_efforts &&
+		model.reasoning.supported_efforts.length > 0
+	) {
 		const efforts = new Set(model.reasoning.supported_efforts);
 		const map: Record<string, string | null> = {};
 
@@ -127,7 +140,9 @@ function getThinkingLevelMap(model: OpenRouterModel): Record<string, string | nu
 }
 
 function supportsImages(model: OpenRouterModel): boolean {
-	return model.architecture.input_modalities.some((m) => IMAGE_MODALITIES.has(m));
+	return model.architecture.input_modalities.some((m) =>
+		IMAGE_MODALITIES.has(m),
+	);
 }
 
 function convertModel(raw: OpenRouterModel): ProviderModelConfig | null {
@@ -138,7 +153,8 @@ function convertModel(raw: OpenRouterModel): ProviderModelConfig | null {
 		return null;
 	}
 
-	const contextWindow = raw.context_length || raw.top_provider.context_length || 128000;
+	const contextWindow =
+		raw.context_length || raw.top_provider.context_length || 128000;
 	const maxTokens = raw.top_provider.max_completion_tokens || 16384;
 
 	return {
@@ -227,7 +243,9 @@ async function fetchOpenRouterModels(): Promise<ProviderModelConfig[] | null> {
 		clearTimeout(timeout);
 
 		if (!response.ok) {
-			console.error(`[openrouter-dynamic] API returned ${response.status}: ${response.statusText}`);
+			console.error(
+				`[openrouter-dynamic] API returned ${response.status}: ${response.statusText}`,
+			);
 			return null;
 		}
 
@@ -286,10 +304,14 @@ async function fetchOpenRouterModels(): Promise<ProviderModelConfig[] | null> {
 			return null;
 		}
 
-		const models = Array.isArray(parsed) ? parsed : (parsed as OpenRouterResponse).data;
+		const models = Array.isArray(parsed)
+			? parsed
+			: (parsed as OpenRouterResponse).data;
 
 		if (!Array.isArray(models)) {
-			console.error("[openrouter-dynamic] Unexpected API response format: `data` is not an array");
+			console.error(
+				"[openrouter-dynamic] Unexpected API response format: `data` is not an array",
+			);
 			return null;
 		}
 
@@ -301,7 +323,9 @@ async function fetchOpenRouterModels(): Promise<ProviderModelConfig[] | null> {
 			}
 		}
 
-		console.error(`[openrouter-dynamic] Fetched ${converted.length} models from OpenRouter`);
+		console.error(
+			`[openrouter-dynamic] Fetched ${converted.length} models from OpenRouter`,
+		);
 		return converted;
 	} catch (error) {
 		if (error instanceof Error && error.name === "AbortError") {
@@ -312,7 +336,9 @@ async function fetchOpenRouterModels(): Promise<ProviderModelConfig[] | null> {
 			const stack = error instanceof Error ? error.stack : "";
 			console.error(`[openrouter-dynamic] Fetch failed: ${msg}`);
 			if (stack) {
-				console.error(`[openrouter-dynamic] Stack: ${stack.split("\n").slice(0, 3).join("\n")}`);
+				console.error(
+					`[openrouter-dynamic] Stack: ${stack.split("\n").slice(0, 3).join("\n")}`,
+				);
 			}
 		}
 		return null;
@@ -321,7 +347,10 @@ async function fetchOpenRouterModels(): Promise<ProviderModelConfig[] | null> {
 
 // ─── Extension ───────────────────────────────────────────────────────────────
 
-function registerOpenRouterModels(pi: ExtensionAPI, models: ProviderModelConfig[]): void {
+function registerOpenRouterModels(
+	pi: ExtensionAPI,
+	models: ProviderModelConfig[],
+): void {
 	pi.registerProvider("openrouter", {
 		name: "OpenRouter",
 		baseUrl: "https://openrouter.ai/api/v1",
@@ -338,7 +367,9 @@ function registerOpenRouterModels(pi: ExtensionAPI, models: ProviderModelConfig[
  * this refresh, but workflow commands must not depend on the user having
  * opened that selector first.
  */
-export async function refreshOpenRouterModels(pi: ExtensionAPI): Promise<boolean> {
+export async function refreshOpenRouterModels(
+	pi: ExtensionAPI,
+): Promise<boolean> {
 	const models = await fetchOpenRouterModels();
 	if (!models || models.length === 0) return false;
 	registerOpenRouterModels(pi, models);
@@ -388,8 +419,10 @@ export default function (pi: ExtensionAPI) {
 
 		constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) {
 			super(tui, theme, keybindings);
-			this.isModelSelectorKey = (data) => keybindings.matches(data, "app.model.select");
-			this.isSubmitKey = (data) => keybindings.matches(data, "tui.input.submit");
+			this.isModelSelectorKey = (data) =>
+				keybindings.matches(data, "app.model.select");
+			this.isSubmitKey = (data) =>
+				keybindings.matches(data, "tui.input.submit");
 		}
 
 		private forwardInput(data: string): void {
@@ -401,7 +434,8 @@ export default function (pi: ExtensionAPI) {
 			// command is `/model`; `/model <query>` is a separate direct-selection
 			// path and intentionally does not cause a refresh.
 			const opensModelSelector =
-				this.isModelSelectorKey(data) || (this.isSubmitKey(data) && this.getText().trim() === "/model");
+				this.isModelSelectorKey(data) ||
+				(this.isSubmitKey(data) && this.getText().trim() === "/model");
 
 			if (!this.refreshing && opensModelSelector) {
 				this.refreshing = true;
@@ -417,8 +451,9 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		ctx.ui.setEditorComponent((tui, theme, keybindings) =>
-			new RefreshBeforeModelSelectorEditor(tui, theme, keybindings),
+		ctx.ui.setEditorComponent(
+			(tui, theme, keybindings) =>
+				new RefreshBeforeModelSelectorEditor(tui, theme, keybindings),
 		);
 	});
 

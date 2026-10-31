@@ -15,7 +15,8 @@ import { spawn } from "node:child_process";
 /** True when phases should run as pi TUI agents in Herdr tabs. */
 export function isHerdrTuiEnabled(): boolean {
 	const override = process.env.PBT_FLOW_HERDR?.trim().toLowerCase();
-	if (override === "off" || override === "0" || override === "false") return false;
+	if (override === "off" || override === "0" || override === "false")
+		return false;
 	return (process.env.HERDR_ENV ?? "") === "1";
 }
 
@@ -45,10 +46,19 @@ export interface HerdrAgentInfo {
 function parseErrorPayload(text: string): { message: string; code?: string } {
 	try {
 		const parsed = JSON.parse(text);
-		if (parsed && typeof parsed === "object" && parsed.error && typeof parsed.error === "object") {
+		if (
+			parsed &&
+			typeof parsed === "object" &&
+			parsed.error &&
+			typeof parsed.error === "object"
+		) {
 			return {
-				message: typeof parsed.error.message === "string" ? parsed.error.message : text.trim(),
-				code: typeof parsed.error.code === "string" ? parsed.error.code : undefined,
+				message:
+					typeof parsed.error.message === "string"
+						? parsed.error.message
+						: text.trim(),
+				code:
+					typeof parsed.error.code === "string" ? parsed.error.code : undefined,
 			};
 		}
 	} catch {
@@ -63,7 +73,10 @@ export function herdrCommand(
 	options: { signal?: AbortSignal; killAfterMs?: number } = {},
 ): Promise<any> {
 	return new Promise((resolve, reject) => {
-		const child = spawn("herdr", args, { shell: false, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn("herdr", args, {
+			shell: false,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 		let stdout = "";
 		let stderr = "";
 		let settled = false;
@@ -83,7 +96,12 @@ export function herdrCommand(
 				? setTimeout(() => {
 						child.kill("SIGKILL");
 						const { message, code } = parseErrorPayload(stderr);
-						fail(new HerdrError(message || `herdr ${args[0]} exceeded its hard kill timeout`, code ?? "timeout"));
+						fail(
+							new HerdrError(
+								message || `herdr ${args[0]} exceeded its hard kill timeout`,
+								code ?? "timeout",
+							),
+						);
 					}, options.killAfterMs)
 				: undefined;
 		if (options.signal?.aborted) {
@@ -91,9 +109,15 @@ export function herdrCommand(
 			return;
 		}
 		options.signal?.addEventListener("abort", onAbort, { once: true });
-		child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
-		child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-		child.on("error", (error) => fail(new HerdrError(`Failed to spawn herdr: ${error.message}`)));
+		child.stdout.on("data", (chunk: Buffer) => {
+			stdout += chunk.toString();
+		});
+		child.stderr.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString();
+		});
+		child.on("error", (error) =>
+			fail(new HerdrError(`Failed to spawn herdr: ${error.message}`)),
+		);
 		child.on("close", (code) => {
 			if (settled) return;
 			settled = true;
@@ -121,13 +145,27 @@ export async function herdrTabCreate(options: {
 	label: string;
 	signal?: AbortSignal;
 }): Promise<{ tabId: string; paneId: string }> {
-	const args = ["tab", "create", "--cwd", options.cwd, "--label", options.label, "--no-focus"];
-	if (process.env.HERDR_WORKSPACE_ID) args.push("--workspace", process.env.HERDR_WORKSPACE_ID);
-	const response = await herdrCommand(args, { signal: options.signal, killAfterMs: 30_000 });
+	const args = [
+		"tab",
+		"create",
+		"--cwd",
+		options.cwd,
+		"--label",
+		options.label,
+		"--no-focus",
+	];
+	if (process.env.HERDR_WORKSPACE_ID)
+		args.push("--workspace", process.env.HERDR_WORKSPACE_ID);
+	const response = await herdrCommand(args, {
+		signal: options.signal,
+		killAfterMs: 30_000,
+	});
 	const tabId = response?.result?.tab?.tab_id;
 	const paneId = response?.result?.root_pane?.pane_id;
 	if (typeof tabId !== "string" || typeof paneId !== "string") {
-		throw new HerdrError(`herdr tab create returned an unexpected payload: ${JSON.stringify(response)}`);
+		throw new HerdrError(
+			`herdr tab create returned an unexpected payload: ${JSON.stringify(response)}`,
+		);
 	}
 	return { tabId, paneId };
 }
@@ -149,7 +187,9 @@ export async function herdrPaneRun(options: {
 /** Best-effort interrupt for a generic pane command, such as a journal tail. */
 export async function herdrPaneInterrupt(paneId: string): Promise<void> {
 	try {
-		await herdrCommand(["pane", "send-keys", paneId, "C-c"], { killAfterMs: 10_000 });
+		await herdrCommand(["pane", "send-keys", paneId, "C-c"], {
+			killAfterMs: 10_000,
+		});
 	} catch {
 		// A closed/replaced tab is handled by its caller opening a replacement.
 	}
@@ -165,7 +205,19 @@ export async function herdrClaudeStart(options: {
 }): Promise<HerdrAgentInfo> {
 	const timeoutMs = options.timeoutMs ?? 60_000;
 	const response = await herdrCommand(
-		["agent", "start", options.name, "--kind", "claude", "--pane", options.paneId, "--timeout", String(timeoutMs), "--", ...options.claudeArgs],
+		[
+			"agent",
+			"start",
+			options.name,
+			"--kind",
+			"claude",
+			"--pane",
+			options.paneId,
+			"--timeout",
+			String(timeoutMs),
+			"--",
+			...options.claudeArgs,
+		],
 		{ signal: options.signal, killAfterMs: timeoutMs + 30_000 },
 	);
 	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
@@ -181,7 +233,19 @@ export async function herdrAgentStart(options: {
 }): Promise<HerdrAgentInfo> {
 	const timeoutMs = options.timeoutMs ?? 60_000;
 	const response = await herdrCommand(
-		["agent", "start", options.name, "--kind", "pi", "--pane", options.paneId, "--timeout", String(timeoutMs), "--", ...options.piArgs],
+		[
+			"agent",
+			"start",
+			options.name,
+			"--kind",
+			"pi",
+			"--pane",
+			options.paneId,
+			"--timeout",
+			String(timeoutMs),
+			"--",
+			...options.piArgs,
+		],
 		{ signal: options.signal, killAfterMs: timeoutMs + 30_000 },
 	);
 	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
@@ -198,7 +262,15 @@ export async function herdrAgentPromptWait(options: {
 	signal?: AbortSignal;
 }): Promise<HerdrAgentInfo> {
 	const response = await herdrCommand(
-		["agent", "prompt", options.name, options.task, "--wait", "--timeout", String(options.timeoutMs)],
+		[
+			"agent",
+			"prompt",
+			options.name,
+			options.task,
+			"--wait",
+			"--timeout",
+			String(options.timeoutMs),
+		],
 		{ signal: options.signal, killAfterMs: options.timeoutMs + 30_000 },
 	);
 	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
@@ -211,18 +283,32 @@ export async function herdrAgentWait(options: {
 	signal?: AbortSignal;
 }): Promise<HerdrAgentInfo> {
 	const response = await herdrCommand(
-		["agent", "wait", options.name, "--until", "idle", "--timeout", String(options.timeoutMs)],
+		[
+			"agent",
+			"wait",
+			options.name,
+			"--until",
+			"idle",
+			"--timeout",
+			String(options.timeoutMs),
+		],
 		{ signal: options.signal, killAfterMs: options.timeoutMs + 30_000 },
 	);
 	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
 }
 
 /** Look up a live agent by name; undefined when no such agent exists. */
-export async function herdrAgentGet(name: string): Promise<HerdrAgentInfo | undefined> {
+export async function herdrAgentGet(
+	name: string,
+): Promise<HerdrAgentInfo | undefined> {
 	try {
-		const response = await herdrCommand(["agent", "get", name], { killAfterMs: 15_000 });
+		const response = await herdrCommand(["agent", "get", name], {
+			killAfterMs: 15_000,
+		});
 		const agent = response?.result?.agent;
-		return agent && typeof agent === "object" ? (agent as HerdrAgentInfo) : undefined;
+		return agent && typeof agent === "object"
+			? (agent as HerdrAgentInfo)
+			: undefined;
 	} catch {
 		return undefined;
 	}
@@ -231,16 +317,23 @@ export async function herdrAgentGet(name: string): Promise<HerdrAgentInfo | unde
 /** Best-effort interrupt (Esc) of an agent's current turn. */
 export async function herdrAgentInterrupt(name: string): Promise<void> {
 	try {
-		await herdrCommand(["agent", "send-keys", name, "esc"], { killAfterMs: 10_000 });
+		await herdrCommand(["agent", "send-keys", name, "esc"], {
+			killAfterMs: 10_000,
+		});
 	} catch {
 		// Best-effort only.
 	}
 }
 
 /** Best-effort tab rename (used to reflect phase status in the tab bar). */
-export async function herdrTabRename(tabId: string, label: string): Promise<void> {
+export async function herdrTabRename(
+	tabId: string,
+	label: string,
+): Promise<void> {
 	try {
-		await herdrCommand(["tab", "rename", tabId, label], { killAfterMs: 10_000 });
+		await herdrCommand(["tab", "rename", tabId, label], {
+			killAfterMs: 10_000,
+		});
 	} catch {
 		// Best-effort only.
 	}

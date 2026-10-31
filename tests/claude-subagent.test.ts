@@ -3,20 +3,37 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { buildClaudeSubagentArgs, runClaudeSubagent } from "../extensions/eregion/one-for-all/claude-subagent.js";
+import {
+	buildClaudeSubagentArgs,
+	runClaudeSubagent,
+} from "../extensions/eregion/one-for-all/claude-subagent.js";
 import { createClaudePhaseLifecycle } from "../extensions/eregion/one-for-all/claude-phase-lifecycle.js";
 import { requireHandoff } from "../extensions/eregion/one-for-all/handoffs.js";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
 
 function workflowState(): WorkflowState {
 	return {
-		workflowName: "b", request: "return a build handoff", runId: "run-claude-lifecycle", planPath: "-", interactive: false,
-		answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "running", startedAt: 1, completedAt: null,
+		workflowName: "b",
+		request: "return a build handoff",
+		runId: "run-claude-lifecycle",
+		planPath: "-",
+		interactive: false,
+		answers: [],
+		questionRounds: 0,
+		handoffs: [],
+		iteration: 1,
+		maxIterations: 1,
+		status: "running",
+		startedAt: 1,
+		completedAt: null,
 	};
 }
 
 function fixturePath(): string {
-	return path.join(path.dirname(new URL(import.meta.url).pathname), "claude-fixture.mjs");
+	return path.join(
+		path.dirname(new URL(import.meta.url).pathname),
+		"claude-fixture.mjs",
+	);
 }
 
 function options(cwd: string, sessionId?: string) {
@@ -35,7 +52,24 @@ function options(cwd: string, sessionId?: string) {
 			activityLogPath: path.join(cwd, "activity.jsonl"),
 			onProgress: (event: unknown) => events.push(event),
 			onSession: (session: unknown) => sessions.push(session),
-			execution: { executor: "claude" as const, claude: { model: "sonnet", effort: "high", permissionMode: "manual" }, ...(sessionId ? { session: { provider: "claude" as const, role: "builder" as const, sessionId, updatedAt: 1 } } : {}) },
+			execution: {
+				executor: "claude" as const,
+				claude: {
+					model: "sonnet",
+					effort: "high",
+					permissionMode: "manual",
+				} as const,
+				...(sessionId
+					? {
+							session: {
+								provider: "claude" as const,
+								role: "builder" as const,
+								sessionId,
+								updatedAt: 1,
+							},
+						}
+					: {}),
+			},
 		},
 	};
 }
@@ -70,10 +104,21 @@ test("streams Claude progress, persists its generated session, and resumes it", 
 		const first = options(cwd);
 		const firstResult = await runClaudeSubagent(first.options);
 		assert.equal(firstResult.exitCode, 0);
-		assert.deepEqual(JSON.parse(firstResult.output), { phase: "build", summary: "fixture handoff" });
+		assert.deepEqual(JSON.parse(firstResult.output), {
+			phase: "build",
+			summary: "fixture handoff",
+		});
 		assert.ok(first.events.some((event) => event.kind === "assistant"));
-		assert.ok(first.events.some((event) => event.kind === "tool-start" && event.toolName === "Read"));
-		assert.ok(first.events.some((event) => event.kind === "tool-end" && event.toolName === "Read"));
+		assert.ok(
+			first.events.some(
+				(event) => event.kind === "tool-start" && event.toolName === "Read",
+			),
+		);
+		assert.ok(
+			first.events.some(
+				(event) => event.kind === "tool-end" && event.toolName === "Read",
+			),
+		);
 		const session = first.sessions.at(-1)!;
 		assert.equal(session.provider, "claude");
 		assert.match(session.sessionId, /^[0-9a-f-]{36}$/i);
@@ -82,7 +127,10 @@ test("streams Claude progress, persists its generated session, and resumes it", 
 		const resumedResult = await runClaudeSubagent(resumed.options);
 		assert.equal(resumedResult.exitCode, 0);
 		assert.equal(resumed.sessions.at(-1).sessionId, session.sessionId);
-		assert.match(fs.readFileSync(path.join(cwd, "claude-builder.events.jsonl"), "utf8"), /fixture handoff/);
+		assert.match(
+			fs.readFileSync(path.join(cwd, "claude-builder.events.jsonl"), "utf8"),
+			/fixture handoff/,
+		);
 	} finally {
 		if (previous === undefined) delete process.env.CLAUDE_CODE_BIN;
 		else process.env.CLAUDE_CODE_BIN = previous;
@@ -90,7 +138,9 @@ test("streams Claude progress, persists its generated session, and resumes it", 
 });
 
 test("records a host Claude handoff as validated and completed only after the workflow accepts it", async (t) => {
-	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-lifecycle-"));
+	const cwd = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-claude-lifecycle-"),
+	);
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	fs.writeFileSync(path.join(cwd, "agent.md"), "You are a test agent.");
 	const previous = process.env.CLAUDE_CODE_BIN;
@@ -106,7 +156,10 @@ test("records a host Claude handoff as validated and completed only after the wo
 		assert.equal(turn?.state, "handoff-written");
 		assert.equal(turn?.submissionCount, 1);
 		requireHandoff(result, "build", 1);
-		assert.equal(workflow.claudePhaseTurns?.[turn!.phaseTurnId]?.state, "completed");
+		assert.equal(
+			workflow.claudePhaseTurns?.[turn!.phaseTurnId]?.state,
+			"completed",
+		);
 	} finally {
 		if (previous === undefined) delete process.env.CLAUDE_CODE_BIN;
 		else process.env.CLAUDE_CODE_BIN = previous;
@@ -114,7 +167,9 @@ test("records a host Claude handoff as validated and completed only after the wo
 });
 
 test("does not replay a persisted submitted host Claude phase", async (t) => {
-	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-no-replay-"));
+	const cwd = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-claude-no-replay-"),
+	);
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	fs.writeFileSync(path.join(cwd, "agent.md"), "You are a test agent.");
 	const previous = process.env.CLAUDE_CODE_BIN;
@@ -123,16 +178,30 @@ test("does not replay a persisted submitted host Claude phase", async (t) => {
 	try {
 		const workflow = workflowState();
 		const lifecycle = createClaudePhaseLifecycle(workflow, () => {});
-		const prepared = lifecycle.prepare({ role: "builder", phase: "build", task: "return a build handoff", mode: "host-streamed" });
+		const prepared = lifecycle.prepare({
+			role: "builder",
+			phase: "build",
+			task: "return a build handoff",
+			mode: "host-streamed",
+		});
 		lifecycle.transition(prepared.turn.phaseTurnId, "Claude-started");
 		lifecycle.transition(prepared.turn.phaseTurnId, "phase-prompt-submitted");
 		const invocation = options(cwd);
 		(invocation.options as any).claudeLifecycle = lifecycle;
 		const result = await runClaudeSubagent(invocation.options);
 		assert.notEqual(result.exitCode, 0);
-		assert.match(result.errorMessage || "", /already submitted|cannot be recovered|not replayed/i);
-		assert.equal(workflow.claudePhaseTurns?.[prepared.turn.phaseTurnId]?.state, "stopped");
-		assert.equal(workflow.claudePhaseTurns?.[prepared.turn.phaseTurnId]?.submissionCount, 1);
+		assert.match(
+			result.errorMessage || "",
+			/already submitted|cannot be recovered|not replayed/i,
+		);
+		assert.equal(
+			workflow.claudePhaseTurns?.[prepared.turn.phaseTurnId]?.state,
+			"stopped",
+		);
+		assert.equal(
+			workflow.claudePhaseTurns?.[prepared.turn.phaseTurnId]?.submissionCount,
+			1,
+		);
 	} finally {
 		if (previous === undefined) delete process.env.CLAUDE_CODE_BIN;
 		else process.env.CLAUDE_CODE_BIN = previous;

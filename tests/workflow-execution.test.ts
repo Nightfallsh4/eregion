@@ -3,14 +3,30 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { executionForRole, resolveExecution } from "../extensions/eregion/one-for-all/execution.js";
+import {
+	executionForRole,
+	resolveExecution,
+} from "../extensions/eregion/one-for-all/execution.js";
 import { createClaudePhaseLifecycle } from "../extensions/eregion/one-for-all/claude-phase-lifecycle.js";
-import { loadWorkflowDefinitions, type WorkflowDefinition } from "../extensions/eregion/one-for-all/workflows.js";
+import {
+	loadWorkflowDefinitions,
+	type WorkflowDefinition,
+} from "../extensions/eregion/one-for-all/workflows.js";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
 
-const roles = ["designer", "planner", "builder", "tester", "reviewer", "documentation", "getDocs"] as const;
+const roles = [
+	"designer",
+	"planner",
+	"builder",
+	"tester",
+	"reviewer",
+	"documentation",
+	"getDocs",
+] as const;
 
-function definition(overrides: Partial<WorkflowDefinition> = {}): WorkflowDefinition {
+function definition(
+	overrides: Partial<WorkflowDefinition> = {},
+): WorkflowDefinition {
 	return {
 		id: "test-workflow",
 		workflowName: "pbt",
@@ -23,10 +39,16 @@ function definition(overrides: Partial<WorkflowDefinition> = {}): WorkflowDefini
 }
 
 test("resolves a default executor, role override, Claude options, and command override", () => {
-	const resolved = resolveExecution(definition({
-		execution: { default: "claude", tester: "pi" },
-		claude: { default: { model: "sonnet", effort: "high" }, reviewer: { model: "opus" } },
-	}), { builder: "pi" });
+	const resolved = resolveExecution(
+		definition({
+			execution: { default: "claude", tester: "pi" },
+			claude: {
+				default: { model: "sonnet", effort: "high" },
+				reviewer: { model: "opus" },
+			},
+		}),
+		{ builder: "pi" },
+	);
 
 	assert.deepEqual(resolved.executors, {
 		designer: "claude",
@@ -37,21 +59,38 @@ test("resolves a default executor, role override, Claude options, and command ov
 		documentation: "claude",
 		getDocs: "claude",
 	});
-	assert.deepEqual(resolved.claude.designer, { model: "sonnet", effort: "high", permissionMode: "manual" });
-	assert.deepEqual(resolved.claude.reviewer, { model: "opus", effort: "high", permissionMode: "manual" });
+	assert.deepEqual(resolved.claude.designer, {
+		model: "sonnet",
+		effort: "high",
+		permissionMode: "manual",
+	});
+	assert.deepEqual(resolved.claude.reviewer, {
+		model: "opus",
+		effort: "high",
+		permissionMode: "manual",
+	});
 	assert.equal(resolved.claude.builder, undefined);
 	assert.equal(resolved.claude.tester, undefined);
 });
 
 test("project-local automatic approvals retain Claude host permission mode for external guardrails", () => {
-	const resolved = resolveExecution(definition({ execution: { default: "claude" } }), { claudeAuto: true });
-	for (const role of roles) assert.equal(resolved.claude[role]?.permissionMode, "manual");
-	assert.throws(() => resolveExecution(definition(), { claudeAuto: true }), /requires at least one Claude executor/i);
+	const resolved = resolveExecution(
+		definition({ execution: { default: "claude" } }),
+		{ claudeAuto: true },
+	);
+	for (const role of roles)
+		assert.equal(resolved.claude[role]?.permissionMode, "manual");
+	assert.throws(
+		() => resolveExecution(definition(), { claudeAuto: true }),
+		/requires at least one Claude executor/i,
+	);
 });
 
 test("uses Pi for every role when an older run has no executor state", () => {
 	for (const role of roles) {
-		assert.deepEqual(executionForRole({} as WorkflowState, role), { executor: "pi" });
+		assert.deepEqual(executionForRole({} as WorkflowState, role), {
+			executor: "pi",
+		});
 	}
 });
 
@@ -60,18 +99,29 @@ test("surfaces malformed workflow execution settings and rejects unsafe Claude p
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	const workflowDirectory = path.join(cwd, ".pi", "workflows");
 	fs.mkdirSync(workflowDirectory, { recursive: true });
-	fs.writeFileSync(path.join(workflowDirectory, "pbt-simple.json"), JSON.stringify({
-		name: "pbt-simple",
-		workflow: "pbt",
-		runner: "pbt",
-		execution: { builder: "other" },
-		claude: { default: { permissionMode: "bypassPermissions" } },
-	}));
+	fs.writeFileSync(
+		path.join(workflowDirectory, "pbt-simple.json"),
+		JSON.stringify({
+			name: "pbt-simple",
+			workflow: "pbt",
+			runner: "pbt",
+			execution: { builder: "other" },
+			claude: { default: { permissionMode: "bypassPermissions" } },
+		}),
+	);
 
-	const invalid = loadWorkflowDefinitions(cwd).find((item) => item.id === "pbt-simple");
-	assert.match(invalid?.configurationError || "", /execution\.builder.*pi.*claude/i);
+	const invalid = loadWorkflowDefinitions(cwd).find(
+		(item) => item.id === "pbt-simple",
+	);
+	assert.match(
+		invalid?.configurationError || "",
+		/execution\.builder.*pi.*claude/i,
+	);
 	assert.match(invalid?.configurationError || "", /bypassPermissions/i);
-	assert.throws(() => resolveExecution(definition(), { default: "other" as never }), /provider/i);
+	assert.throws(
+		() => resolveExecution(definition(), { default: "other" as never }),
+		/provider/i,
+	);
 });
 
 // ---- Task 4: role dispatch through resolved executors ----
@@ -80,16 +130,25 @@ import { runBuildWorkflow } from "../extensions/eregion/one-for-all/build-orches
 import { runDocumentationPhase } from "../extensions/eregion/one-for-all/documentation.js";
 import { cleanupRunResources } from "../extensions/eregion/one-for-all/cleanup.js";
 import { buildFinalReport } from "../extensions/eregion/one-for-all/report.js";
-import { loadState, runDirectory, summarizeState } from "../extensions/eregion/one-for-all/state.js";
+import {
+	loadState,
+	runDirectory,
+	summarizeState,
+} from "../extensions/eregion/one-for-all/state.js";
 import { fileURLToPath } from "node:url";
 
-const fixtureRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const fixtureRoot = path.resolve(
+	path.dirname(fileURLToPath(import.meta.url)),
+	"..",
+);
 
 /** A fake Claude CLI that records its argv and answers every turn with a handoff for CLAUDE_FAKE_PHASE. */
 function fakeClaude(directory: string): { bin: string; calls: string } {
 	const bin = path.join(directory, "fake-claude.mjs");
 	const calls = path.join(directory, "claude-calls.jsonl");
-	fs.writeFileSync(bin, `#!/usr/bin/env node
+	fs.writeFileSync(
+		bin,
+		`#!/usr/bin/env node
 import * as fs from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("2.1.310-fake"); process.exit(0); }
@@ -105,24 +164,35 @@ process.stdin.on("data", (chunk) => {
 	const out = { phase, iteration: 1, summary: "fake " + phase, artifacts: [], decisions: [] };
 	process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: id, result: JSON.stringify(out), structured_output: out, is_error: false }) + "\\n");
 });
-`);
+`,
+	);
 	fs.chmodSync(bin, 0o755);
 	return { bin, calls };
 }
 
-function withEnv<T>(values: Record<string, string>, body: () => Promise<T>): Promise<T> {
+function withEnv<T>(
+	values: Record<string, string>,
+	body: () => Promise<T>,
+): Promise<T> {
 	// Herdr tabs are Pi-only unless a test supplies an explicit terminal descriptor.
 	values = { PBT_FLOW_HERDR: "off", ...values };
-	const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+	const previous = Object.fromEntries(
+		Object.keys(values).map((key) => [key, process.env[key]]),
+	);
 	Object.assign(process.env, values);
 	return body().finally(() => {
 		for (const [key, value] of Object.entries(previous)) {
-			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
 		}
 	});
 }
 
-function subagentOptions(directory: string, execution: ReturnType<typeof executionForRole>, extra: Record<string, unknown> = {}) {
+function subagentOptions(
+	directory: string,
+	execution: ReturnType<typeof executionForRole>,
+	extra: Record<string, unknown> = {},
+) {
 	return {
 		cwd: directory,
 		agentPath: path.join(fixtureRoot, "agents", "builder.md"),
@@ -141,29 +211,68 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-dispatch-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
-	const records: Array<{ sessionId?: string; status?: string; role: string }> = [];
+	const records: Array<{ sessionId?: string; status?: string; role: string }> =
+		[];
 	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
-		const first = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { onSession: (record: never) => records.push(record) }) as never);
+		const first = await runSubagent(
+			subagentOptions(
+				directory,
+				{ executor: "claude", claude: { permissionMode: "manual" } },
+				{ onSession: (record: never) => records.push(record) },
+			) as never,
+		);
 		assert.equal(first.exitCode, 0);
 		const sessionId = records[0]!.sessionId!;
-		assert.deepEqual(records.map((record) => record.status), ["running", "completed"]);
-		const second = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session: { provider: "claude", role: "builder", sessionId, updatedAt: 1 } }, { onSession: (record: never) => records.push(record) }) as never);
+		assert.deepEqual(
+			records.map((record) => record.status),
+			["running", "completed"],
+		);
+		const second = await runSubagent(
+			subagentOptions(
+				directory,
+				{
+					executor: "claude",
+					claude: { permissionMode: "manual" },
+					session: {
+						provider: "claude",
+						role: "builder",
+						sessionId,
+						updatedAt: 1,
+					},
+				},
+				{ onSession: (record: never) => records.push(record) },
+			) as never,
+		);
 		assert.equal(second.exitCode, 0);
 		assert.equal(records.at(-1)!.sessionId, sessionId);
-		const argv = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+		const argv = fs
+			.readFileSync(calls, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as string[]);
 		assert.ok(argv[0]!.includes("--session-id"));
-		assert.deepEqual(argv[1]!.slice(argv[1]!.indexOf("--resume"), argv[1]!.indexOf("--resume") + 2), ["--resume", sessionId]);
+		assert.deepEqual(
+			argv[1]!.slice(
+				argv[1]!.indexOf("--resume"),
+				argv[1]!.indexOf("--resume") + 2,
+			),
+			["--resume", sessionId],
+		);
 	});
 });
 
 test("runSubagent waits for the original Claude turn after workspace trust instead of submitting it again", async (t) => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-herdr-claude-"));
+	const directory = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-herdr-claude-"),
+	);
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
 	const herdrBin = path.join(directory, "bin");
 	const herdrCalls = path.join(directory, "herdr-calls.log");
 	fs.mkdirSync(herdrBin);
-	fs.writeFileSync(path.join(herdrBin, "herdr"), `#!/bin/sh
+	fs.writeFileSync(
+		path.join(herdrBin, "herdr"),
+		`#!/bin/sh
 printf '%s\\n' "$*" >> ${JSON.stringify(herdrCalls)}
 case "$1 $2" in
   'tab create') printf '%s\\n' '{"result":{"tab":{"tab_id":"claude-tab"},"root_pane":{"pane_id":"claude-pane"}}}' ;;
@@ -195,28 +304,83 @@ case "$1 $2" in
   'agent wait') printf '%s\\n' '{"error":{"message":"trust recovery must poll current state, not wait for a future lifecycle transition"}}' >&2; exit 1 ;;
   *) printf '%s\\n' '{"result":{"agent":{}}}' ;;
 esac
-`);
+`,
+	);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
 	const records: any[] = [];
-	const lifecycleState = { workflowName: "b", request: "r", runId: "run-visible", planPath: "-", interactive: false, answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "running", startedAt: 1, completedAt: null } as WorkflowState;
+	const lifecycleState = {
+		workflowName: "b",
+		request: "r",
+		runId: "run-visible",
+		planPath: "-",
+		interactive: false,
+		answers: [],
+		questionRounds: 0,
+		handoffs: [],
+		iteration: 1,
+		maxIterations: 1,
+		status: "running",
+		startedAt: 1,
+		completedAt: null,
+	} as WorkflowState;
 	const lifecycle = createClaudePhaseLifecycle(lifecycleState, () => {});
-	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_STDERR: "fixture Claude diagnostic", PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
-		const first = await runSubagent(
-			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, permissionContext: { hasUI: true, signal: new AbortController().signal, ui: { select: async () => "Reject" } }, onSession: (record: unknown) => records.push(record), claudeLifecycle: lifecycle }) as never,
-		);
-		const turn = Object.values(lifecycleState.claudePhaseTurns || {})[0];
-		assert.equal(turn?.state, "handoff-written");
-		assert.equal(turn?.mode, "interactive-herdr");
-		assert.equal(turn?.submissionCount, 1);
-		assert.equal(turn?.handoffNonce?.length, 36);
-		assert.equal(first.exitCode, 0);
-		const session = records.at(-1);
-		assert.equal(session.herdrTabId, "claude-tab");
-		const second = await runSubagent(
-			subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session }, { tui: { runId: "run-visible", agentKey: "builder", tabLabel: "b build" }, permissionContext: { hasUI: true, signal: new AbortController().signal, ui: { select: async () => "Reject" } }, onSession: (record: unknown) => records.push(record) }) as never,
-		);
-		assert.equal(second.exitCode, 0);
-	});
+	await withEnv(
+		{
+			CLAUDE_CODE_BIN: bin,
+			CLAUDE_FAKE_STDERR: "fixture Claude diagnostic",
+			PATH: `${herdrBin}:${process.env.PATH}`,
+		},
+		async () => {
+			const first = await runSubagent(
+				subagentOptions(
+					directory,
+					{ executor: "claude", claude: { permissionMode: "manual" } },
+					{
+						tui: {
+							runId: "run-visible",
+							agentKey: "builder",
+							tabLabel: "b build",
+						},
+						permissionContext: {
+							hasUI: true,
+							signal: new AbortController().signal,
+							ui: { select: async () => "Reject" },
+						},
+						onSession: (record: unknown) => records.push(record),
+						claudeLifecycle: lifecycle,
+					},
+				) as never,
+			);
+			const turn = Object.values(lifecycleState.claudePhaseTurns || {})[0];
+			assert.equal(turn?.state, "handoff-written");
+			assert.equal(turn?.mode, "interactive-herdr");
+			assert.equal(turn?.submissionCount, 1);
+			assert.equal(turn?.handoffNonce?.length, 36);
+			assert.equal(first.exitCode, 0);
+			const session = records.at(-1);
+			assert.equal(session.herdrTabId, "claude-tab");
+			const second = await runSubagent(
+				subagentOptions(
+					directory,
+					{ executor: "claude", claude: { permissionMode: "manual" }, session },
+					{
+						tui: {
+							runId: "run-visible",
+							agentKey: "builder",
+							tabLabel: "b build",
+						},
+						permissionContext: {
+							hasUI: true,
+							signal: new AbortController().signal,
+							ui: { select: async () => "Reject" },
+						},
+						onSession: (record: unknown) => records.push(record),
+					},
+				) as never,
+			);
+			assert.equal(second.exitCode, 0);
+		},
+	);
 	const log = fs.readFileSync(herdrCalls, "utf8");
 	// The recorded tab/pane is stale when its Claude agent no longer exists; resume creates a replacement tab.
 	assert.equal((log.match(/^tab create/gm) || []).length, 2);
@@ -225,12 +389,17 @@ esac
 	assert.doesNotMatch(log, /^agent wait /m);
 	assert.equal((log.match(/^agent prompt /gm) || []).length, 2);
 	assert.doesNotMatch(log, /--print|--background|--bg/);
-	assert.equal(fs.existsSync(path.join(directory, "run", "claude-builder.events.jsonl")), false);
+	assert.equal(
+		fs.existsSync(path.join(directory, "run", "claude-builder.events.jsonl")),
+		false,
+	);
 	assert.equal(fs.existsSync(calls), false);
 });
 
 test("a live interactive Builder keeps its startup hook connected to Pi across a repair turn", async (t) => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-live-claude-reuse-"));
+	const directory = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-live-claude-reuse-"),
+	);
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin } = fakeClaude(directory);
 	const herdrBin = path.join(directory, "bin");
@@ -239,7 +408,9 @@ test("a live interactive Builder keeps its startup hook connected to Pi across a
 	fs.mkdirSync(herdrBin);
 	// Only Herdr/Claude are substituted. Each prompt runs the original loaded
 	// hook command against Eregion's real socket relay and parent selector.
-	fs.writeFileSync(path.join(herdrBin, "herdr"), `#!${process.execPath}
+	fs.writeFileSync(
+		path.join(herdrBin, "herdr"),
+		`#!${process.execPath}
 const fs = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
@@ -265,94 +436,236 @@ if (args[0] === "agent" && args[1] === "prompt") {
   fs.writeFileSync(handoff, JSON.stringify({ nonce, handoff: { phase: "build", summary: "interactive reuse fixture" } }));
 }
 console.log(JSON.stringify({ result: { agent } }));
-`);
+`,
+	);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
 	const records: any[] = [];
 	const titles: string[] = [];
-	const permissionContext = { hasUI: true, signal: new AbortController().signal, ui: { select: async (title: string) => { titles.push(title); return "Allow this once"; } } };
-	const extra = { tui: { runId: "run-live-reuse", agentKey: "builder", tabLabel: "builder" }, permissionContext, onSession: (record: unknown) => records.push(record) };
-	await withEnv({ CLAUDE_CODE_BIN: bin, PATH: `${herdrBin}:${process.env.PATH}` }, async () => {
-		const first = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" } }, extra) as never);
-		assert.equal(first.exitCode, 0, first.errorMessage);
-		const second = await runSubagent(subagentOptions(directory, { executor: "claude", claude: { permissionMode: "manual" }, session: records.at(-1) }, { ...extra, phase: "build-1-lint-repair" }) as never);
-		assert.equal(second.exitCode, 0, second.errorMessage);
-	});
-	assert.equal(titles.length, 2, "each phase must reach the parent permission UI");
+	const permissionContext = {
+		hasUI: true,
+		signal: new AbortController().signal,
+		ui: {
+			select: async (title: string) => {
+				titles.push(title);
+				return "Allow this once";
+			},
+		},
+	};
+	const extra = {
+		tui: { runId: "run-live-reuse", agentKey: "builder", tabLabel: "builder" },
+		permissionContext,
+		onSession: (record: unknown) => records.push(record),
+	};
+	await withEnv(
+		{ CLAUDE_CODE_BIN: bin, PATH: `${herdrBin}:${process.env.PATH}` },
+		async () => {
+			const first = await runSubagent(
+				subagentOptions(
+					directory,
+					{ executor: "claude", claude: { permissionMode: "manual" } },
+					extra,
+				) as never,
+			);
+			assert.equal(first.exitCode, 0, first.errorMessage ?? "");
+			const second = await runSubagent(
+				subagentOptions(
+					directory,
+					{
+						executor: "claude",
+						claude: { permissionMode: "manual" },
+						session: records.at(-1),
+					},
+					{ ...extra, phase: "build-1-lint-repair" },
+				) as never,
+			);
+			assert.equal(second.exitCode, 0, second.errorMessage ?? "");
+		},
+	);
+	assert.equal(
+		titles.length,
+		2,
+		"each phase must reach the parent permission UI",
+	);
 	assert.match(titles[1], /builder · build-1-lint-repair\n/);
-	const replies = fs.readFileSync(permissionLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-	assert.deepEqual(replies.map((reply) => reply.code), [0, 0]);
-	assert.deepEqual(replies.map((reply) => JSON.parse(reply.stdout).hookSpecificOutput.decision.behavior), ["allow", "allow"]);
+	const replies = fs
+		.readFileSync(permissionLog, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	assert.deepEqual(
+		replies.map((reply) => reply.code),
+		[0, 0],
+	);
+	assert.deepEqual(
+		replies.map(
+			(reply) => JSON.parse(reply.stdout).hookSpecificOutput.decision.behavior,
+		),
+		["allow", "allow"],
+	);
 	assert.equal(records[0].sessionId, records.at(-1).sessionId);
 });
 
 function stubContext(cwd: string) {
 	const pi = { appendEntry() {}, sendMessage() {} };
-	const ctx = { cwd, hasUI: false, mode: "print", modelRegistry: { find: () => undefined, hasConfiguredAuth: () => false, getAvailable: () => [] }, sessionManager: { getSessionFile: () => undefined }, ui: {} };
+	const ctx = {
+		cwd,
+		hasUI: false,
+		mode: "print",
+		modelRegistry: {
+			find: () => undefined,
+			hasConfiguredAuth: () => false,
+			getAvailable: () => [],
+		},
+		sessionManager: { getSessionFile: () => undefined },
+		ui: {},
+	};
 	return { pi, ctx };
 }
 
-function configuredProject(directory: string, workflow: Record<string, unknown>): void {
+function configuredProject(
+	directory: string,
+	workflow: Record<string, unknown>,
+): void {
 	fs.mkdirSync(path.join(directory, ".pi", "workflows"), { recursive: true });
-	fs.writeFileSync(path.join(directory, ".pi", "workflows", "b.json"), JSON.stringify(workflow));
-	fs.writeFileSync(path.join(directory, ".pi", "quality.json"), JSON.stringify({ commands: { ok: "true" }, required: ["ok"] }));
+	fs.writeFileSync(
+		path.join(directory, ".pi", "workflows", "b.json"),
+		JSON.stringify(workflow),
+	);
+	fs.writeFileSync(
+		path.join(directory, ".pi", "quality.json"),
+		JSON.stringify({ commands: { ok: "true" }, required: ["ok"] }),
+	);
 }
 
 test("a configured Claude /b run persists its execution, reuses the Builder session on resume, and never touches Pi for the Builder", async (t) => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-claude-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin, calls } = fakeClaude(directory);
-	configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "claude" }, claude: { builder: { model: "sonnet" } } });
-	const { pi, ctx } = stubContext(directory);
-	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" }, async () => {
-		const state = await runBuildWorkflow(pi as never, ctx as never, "make it", 2, undefined, undefined, false, "b");
-		assert.equal(state.status, "completed", state.failureReason);
-		assert.equal(state.agentExecutors?.builder, "claude");
-		assert.equal(state.agentExecutors?.getDocs, "pi");
-		assert.deepEqual(state.claudeOptions?.builder, { model: "sonnet", permissionMode: "manual" });
-		assert.equal(state.claudeCliVersion, "2.1.310-fake");
-		const persisted = loadState(directory, state.runId)!;
-		const sessionId = persisted.agentSessions?.builder?.sessionId;
-		assert.ok(sessionId);
-		assert.equal(persisted.agentSessions?.builder?.status, "completed");
-		const phaseTurn = Object.values(persisted.claudePhaseTurns || {})[0];
-		assert.equal(phaseTurn?.role, "builder");
-		assert.equal(phaseTurn?.mode, "host-streamed");
-		assert.equal(phaseTurn?.state, "completed");
-		assert.equal(phaseTurn?.submissionCount, 1);
-		assert.match(phaseTurn?.taskHash || "", /^[a-f0-9]{64}$/);
-
-		persisted.handoffs = [];
-		persisted.status = "failed";
-		const resumed = await runBuildWorkflow(pi as never, ctx as never, "make it", 2, undefined, persisted, false, "b");
-		assert.equal(resumed.status, "completed", resumed.failureReason);
-		assert.equal(resumed.agentSessions?.builder?.sessionId, sessionId);
-		const argv = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
-		assert.equal(argv.length, 2);
-		assert.ok(argv[1]!.includes("--resume"));
-		assert.equal(argv[1]![argv[1]!.indexOf("--resume") + 1], sessionId);
-		assert.match(summarizeState(resumed), /executors:.*builder=claude/);
-		assert.match(summarizeState(resumed), /Claude phase turns:.*host-streamed.*submission 1/);
-		assert.match(buildFinalReport(resumed), /builder: claude .*completed/);
-		assert.match(buildFinalReport(resumed), /Claude phase turn: builder\/build-1: completed; host-streamed; submission 1; task [a-f0-9]{12}/);
+	configuredProject(directory, {
+		name: "b",
+		workflow: "b",
+		runner: "build",
+		execution: { builder: "claude" },
+		claude: { builder: { model: "sonnet" } },
 	});
+	const { pi, ctx } = stubContext(directory);
+	await withEnv(
+		{ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" },
+		async () => {
+			const state = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				2,
+				undefined,
+				undefined,
+				false,
+				"b",
+			);
+			assert.equal(state.status, "completed", state.failureReason ?? "");
+			assert.equal(state.agentExecutors?.builder, "claude");
+			assert.equal(state.agentExecutors?.getDocs, "pi");
+			assert.deepEqual(state.claudeOptions?.builder, {
+				model: "sonnet",
+				permissionMode: "manual",
+			});
+			assert.equal(state.claudeCliVersion, "2.1.310-fake");
+			const persisted = loadState(directory, state.runId)!;
+			const sessionId = persisted.agentSessions?.builder?.sessionId;
+			assert.ok(sessionId);
+			assert.equal(persisted.agentSessions?.builder?.status, "completed");
+			const phaseTurn = Object.values(persisted.claudePhaseTurns || {})[0];
+			assert.equal(phaseTurn?.role, "builder");
+			assert.equal(phaseTurn?.mode, "host-streamed");
+			assert.equal(phaseTurn?.state, "completed");
+			assert.equal(phaseTurn?.submissionCount, 1);
+			assert.match(phaseTurn?.taskHash || "", /^[a-f0-9]{64}$/);
+
+			persisted.handoffs = [];
+			persisted.status = "failed";
+			const resumed = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				2,
+				undefined,
+				persisted,
+				false,
+				"b",
+			);
+			assert.equal(resumed.status, "completed", resumed.failureReason ?? "");
+			assert.equal(resumed.agentSessions?.builder?.sessionId, sessionId);
+			const argv = fs
+				.readFileSync(calls, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as string[]);
+			assert.equal(argv.length, 2);
+			assert.ok(argv[1]!.includes("--resume"));
+			assert.equal(argv[1]![argv[1]!.indexOf("--resume") + 1], sessionId);
+			assert.match(summarizeState(resumed), /executors:.*builder=claude/);
+			assert.match(
+				summarizeState(resumed),
+				/Claude phase turns:.*host-streamed.*submission 1/,
+			);
+			assert.match(buildFinalReport(resumed), /builder: claude .*completed/);
+			assert.match(
+				buildFinalReport(resumed),
+				/Claude phase turn: builder\/build-1: completed; host-streamed; submission 1; task [a-f0-9]{12}/,
+			);
+		},
+	);
 });
 
 test("a persisted executor topology survives a later invalid workflow configuration on resume", async (t) => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-resume-topology-"));
+	const directory = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-b-resume-topology-"),
+	);
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin } = fakeClaude(directory);
-	configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "claude" } });
-	const { pi, ctx } = stubContext(directory);
-	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" }, async () => {
-		const initial = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, undefined, false, "b");
-		assert.equal(initial.status, "completed", initial.failureReason);
-		configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "invalid-provider" } });
-		initial.handoffs = [];
-		initial.status = "failed";
-		const resumed = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, initial, false, "b");
-		assert.equal(resumed.status, "completed", resumed.failureReason);
-		assert.equal(resumed.agentExecutors?.builder, "claude");
+	configuredProject(directory, {
+		name: "b",
+		workflow: "b",
+		runner: "build",
+		execution: { builder: "claude" },
 	});
+	const { pi, ctx } = stubContext(directory);
+	await withEnv(
+		{ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" },
+		async () => {
+			const initial = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				1,
+				undefined,
+				undefined,
+				false,
+				"b",
+			);
+			assert.equal(initial.status, "completed", initial.failureReason ?? "");
+			configuredProject(directory, {
+				name: "b",
+				workflow: "b",
+				runner: "build",
+				execution: { builder: "invalid-provider" },
+			});
+			initial.handoffs = [];
+			initial.status = "failed";
+			const resumed = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				1,
+				undefined,
+				initial,
+				false,
+				"b",
+			);
+			assert.equal(resumed.status, "completed", resumed.failureReason ?? "");
+			assert.equal(resumed.agentExecutors?.builder, "claude");
+		},
+	);
 });
 
 test("an unconfigured /b run stays on Pi: no Claude probe, no executor session state", async (t) => {
@@ -361,38 +674,85 @@ test("an unconfigured /b run stays on Pi: no Claude probe, no executor session s
 	configuredProject(directory, { name: "b", workflow: "b", runner: "build" });
 	const { pi, ctx } = stubContext(directory);
 	// A Pi Builder would spawn `pi`; point PATH away so it fails fast, proving the Claude path was not used.
-	await withEnv({ CLAUDE_CODE_BIN: "/nonexistent/claude", PATH: "/nonexistent" }, async () => {
-		const state = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, undefined, false, "b");
-		assert.equal(state.status, "failed");
-		assert.ok(Object.values(state.agentExecutors || {}).every((executor) => executor === "pi"));
-		assert.equal(state.claudeCliVersion, undefined);
-		assert.equal(state.agentSessions, undefined);
-		assert.doesNotMatch(state.failureReason || "", /Claude Code is unavailable/);
-	});
+	await withEnv(
+		{ CLAUDE_CODE_BIN: "/nonexistent/claude", PATH: "/nonexistent" },
+		async () => {
+			const state = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				1,
+				undefined,
+				undefined,
+				false,
+				"b",
+			);
+			assert.equal(state.status, "failed");
+			assert.ok(
+				Object.values(state.agentExecutors || {}).every(
+					(executor) => executor === "pi",
+				),
+			);
+			assert.equal(state.claudeCliVersion, undefined);
+			assert.equal(state.agentSessions, undefined);
+			assert.doesNotMatch(
+				state.failureReason || "",
+				/Claude Code is unavailable/,
+			);
+		},
+	);
 });
 
 test("a configured Claude documentation phase runs through Claude and records its session", async (t) => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-docs-claude-"));
+	const directory = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-docs-claude-"),
+	);
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin } = fakeClaude(directory);
 	const { pi, ctx } = stubContext(directory);
 	const state = {
-		workflowName: "b", workflowId: "b", request: "r", runId: "run-docs-claude", planPath: "-", interactive: false,
-		answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "running", startedAt: 1, completedAt: null,
-		activityLogPath: path.join(runDirectory(directory, "run-docs-claude"), "activity.jsonl"), eventCount: 0,
-		agentExecutors: { documentation: "claude" }, claudeOptions: { documentation: { permissionMode: "manual" } },
+		workflowName: "b",
+		workflowId: "b",
+		request: "r",
+		runId: "run-docs-claude",
+		planPath: "-",
+		interactive: false,
+		answers: [],
+		questionRounds: 0,
+		handoffs: [],
+		iteration: 1,
+		maxIterations: 1,
+		status: "running",
+		startedAt: 1,
+		completedAt: null,
+		activityLogPath: path.join(
+			runDirectory(directory, "run-docs-claude"),
+			"activity.jsonl",
+		),
+		eventCount: 0,
+		agentExecutors: { documentation: "claude" },
+		claudeOptions: { documentation: { permissionMode: "manual" } },
 	} as unknown as WorkflowState;
 	fs.mkdirSync(path.dirname(state.activityLogPath!), { recursive: true });
-	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "documentation" }, async () => {
-		const handoff = await runDocumentationPhase(pi as never, ctx as never, state);
-		assert.equal(handoff.phase, "documentation");
-		assert.equal(state.agentSessions?.documentation?.provider, "claude");
-		assert.equal(state.agentSessions?.documentation?.status, "completed");
-	});
+	await withEnv(
+		{ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "documentation" },
+		async () => {
+			const handoff = await runDocumentationPhase(
+				pi as never,
+				ctx as never,
+				state,
+			);
+			assert.equal(handoff.phase, "documentation");
+			assert.equal(state.agentSessions?.documentation?.provider, "claude");
+			assert.equal(state.agentSessions?.documentation?.status, "completed");
+		},
+	);
 });
 
 test("cleanup removes local Claude journals but keeps session IDs in state and never calls Claude", async (t) => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-claude-cleanup-"));
+	const directory = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-claude-cleanup-"),
+	);
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const runId = "run-claude-cleanup";
 	const runDir = runDirectory(directory, runId);
@@ -404,43 +764,128 @@ test("cleanup removes local Claude journals but keeps session IDs in state and n
 	const bin = path.join(directory, "claude");
 	fs.writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`);
 	fs.chmodSync(bin, 0o755);
-	const state = { workflowName: "pbt", request: "r", runId, planPath: "p", interactive: false, answers: [], questionRounds: 0, handoffs: [], iteration: 1, maxIterations: 1, status: "completed", startedAt: 1, completedAt: 2, agentSessions: { builder: { provider: "claude", role: "builder", sessionId: "11111111-1111-4111-8111-111111111111", updatedAt: 1 } } } as unknown as WorkflowState;
+	const state = {
+		workflowName: "pbt",
+		request: "r",
+		runId,
+		planPath: "p",
+		interactive: false,
+		answers: [],
+		questionRounds: 0,
+		handoffs: [],
+		iteration: 1,
+		maxIterations: 1,
+		status: "completed",
+		startedAt: 1,
+		completedAt: 2,
+		agentSessions: {
+			builder: {
+				provider: "claude",
+				role: "builder",
+				sessionId: "11111111-1111-4111-8111-111111111111",
+				updatedAt: 1,
+			},
+		},
+	} as unknown as WorkflowState;
 	await withEnv({ CLAUDE_CODE_BIN: bin }, async () => {
 		const result = await cleanupRunResources(directory, state);
 		assert.equal(result.sessionsRemoved, 2);
 	});
-	assert.equal(fs.existsSync(path.join(runDir, "claude-builder.events.jsonl")), false);
-	assert.equal(fs.existsSync(path.join(runDir, "claude-getDocs.events.jsonl")), false);
+	assert.equal(
+		fs.existsSync(path.join(runDir, "claude-builder.events.jsonl")),
+		false,
+	);
+	assert.equal(
+		fs.existsSync(path.join(runDir, "claude-getDocs.events.jsonl")),
+		false,
+	);
 	assert.equal(fs.existsSync(path.join(runDir, "activity.jsonl")), true);
-	assert.equal(state.agentSessions?.builder?.sessionId, "11111111-1111-4111-8111-111111111111");
+	assert.equal(
+		state.agentSessions?.builder?.sessionId,
+		"11111111-1111-4111-8111-111111111111",
+	);
 	assert.equal(fs.existsSync(marker), false);
 });
 
 test("PBT/DPBT and review-independent orchestrators pass role execution and session persistence to every child", () => {
-	const read = (name: string) => fs.readFileSync(path.join(fixtureRoot, "extensions/eregion/one-for-all", name), "utf8");
+	const read = (name: string) =>
+		fs.readFileSync(
+			path.join(fixtureRoot, "extensions/eregion/one-for-all", name),
+			"utf8",
+		);
 	const orchestrator = read("orchestrator.ts");
-	assert.match(orchestrator, /const subagentExecution = \(role: SubagentRole\) => executionForRole\(state, role\)/);
+	assert.match(
+		orchestrator,
+		/const subagentExecution = \(role: SubagentRole\)\s*=>\s*executionForRole\(state, role\)/,
+	);
 	assert.match(orchestrator, /execution: subagentExecution\(agentName\)/);
 	assert.match(orchestrator, /onSession: recordSession/);
 	assert.match(orchestrator, /applyResolvedExecution\(/);
 	const build = read("build-orchestrator.ts");
 	assert.match(build, /execution: subagentExecution\(agentName\)/);
 	assert.match(build, /applyResolvedExecution\(/);
-	assert.match(read("documentation.ts"), /execution: executionForRole\(state, "documentation"\)/);
+	assert.match(
+		read("documentation.ts"),
+		/execution: executionForRole\(state, "documentation"\)/,
+	);
 });
 
 test("resuming a run ignores provider overrides and keeps its persisted topology", async (t) => {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-b-resume-overrides-"));
+	const directory = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-b-resume-overrides-"),
+	);
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 	const { bin } = fakeClaude(directory);
-	configuredProject(directory, { name: "b", workflow: "b", runner: "build", execution: { builder: "claude" } });
-	const { pi, ctx } = stubContext(directory);
-	await withEnv({ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" }, async () => {
-		const initial = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, undefined, false, "b", undefined, false, undefined, { default: "pi" });
-		assert.equal(initial.agentExecutors?.builder, "pi", "a new run honours the override");
-		initial.handoffs = [];
-		initial.status = "failed";
-		const resumed = await runBuildWorkflow(pi as never, ctx as never, "make it", 1, undefined, initial, false, "b", undefined, false, undefined, { default: "claude" });
-		assert.equal(resumed.agentExecutors?.builder, "pi", "a resume ignores overrides");
+	configuredProject(directory, {
+		name: "b",
+		workflow: "b",
+		runner: "build",
+		execution: { builder: "claude" },
 	});
+	const { pi, ctx } = stubContext(directory);
+	await withEnv(
+		{ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "build" },
+		async () => {
+			const initial = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				1,
+				undefined,
+				undefined,
+				false,
+				"b",
+				undefined,
+				false,
+				undefined,
+				{ default: "pi" },
+			);
+			assert.equal(
+				initial.agentExecutors?.builder,
+				"pi",
+				"a new run honours the override",
+			);
+			initial.handoffs = [];
+			initial.status = "failed";
+			const resumed = await runBuildWorkflow(
+				pi as never,
+				ctx as never,
+				"make it",
+				1,
+				undefined,
+				initial,
+				false,
+				"b",
+				undefined,
+				false,
+				undefined,
+				{ default: "claude" },
+			);
+			assert.equal(
+				resumed.agentExecutors?.builder,
+				"pi",
+				"a resume ignores overrides",
+			);
+		},
+	);
 });

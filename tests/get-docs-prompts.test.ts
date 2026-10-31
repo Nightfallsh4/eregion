@@ -1,16 +1,43 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { test } from "node:test";
-import { buildGetDocsResumeTask, buildGetDocsTask } from "../extensions/eregion/one-for-all/prompts.js";
-import type { GetDocsRequest, PhaseHandoff } from "../extensions/eregion/one-for-all/types.js";
+import {
+	buildGetDocsResumeTask,
+	buildGetDocsTask,
+} from "../extensions/eregion/one-for-all/prompts.js";
+import type {
+	GetDocsRequest,
+	PhaseHandoff,
+} from "../extensions/eregion/one-for-all/types.js";
 
 const request: GetDocsRequest = {
-	type: "get_docs_request", phase: "build", requesterPhase: "build", requestId: "build-zod-1",
-	library: "zod", topic: "safeParse errors", problem: "Need exact error-shape handling.", why: "Implementation needs documented behaviour.",
+	type: "get_docs_request",
+	phase: "build",
+	requesterPhase: "build",
+	requestId: "build-zod-1",
+	library: "zod",
+	topic: "safeParse errors",
+	problem: "Need exact error-shape handling.",
+	why: "Implementation needs documented behaviour.",
 };
 const handoff: PhaseHandoff = {
-	phase: "get-docs", iteration: 1, status: "pass", requestId: request.requestId, requesterPhase: "build", library: "zod", topic: request.topic,
-	summary: "Documented safeParse errors", artifacts: [{ path: "docs/zod/safeparse-errors.md", description: "Errors", action: "created" }], decisions: [], completedAt: 1,
+	phase: "get-docs",
+	iteration: 1,
+	status: "pass",
+	requestId: request.requestId,
+	requesterPhase: "build",
+	library: "zod",
+	topic: request.topic,
+	summary: "Documented safeParse errors",
+	artifacts: [
+		{
+			path: "docs/zod/safeparse-errors.md",
+			description: "Errors",
+			action: "created",
+		},
+	],
+	decisions: [],
+	completedAt: 1,
 };
 
 test("Get-Docs task and return task preserve request and artifact correlation", () => {
@@ -24,7 +51,11 @@ test("Get-Docs task and return task preserve request and artifact correlation", 
 });
 
 test("Planner and Builder instructions require a Get-Docs pause instead of undocumented guesses", () => {
-	for (const file of ["agents/planner-simple.md", "agents/planner-interactive.md", "agents/builder.md"]) {
+	for (const file of [
+		"agents/planner-simple.md",
+		"agents/planner-interactive.md",
+		"agents/builder.md",
+	]) {
 		const prompt = fs.readFileSync(file, "utf8");
 		assert.match(prompt, /get_docs_request/);
 		assert.match(prompt, /Context7|external.*documentation/i);

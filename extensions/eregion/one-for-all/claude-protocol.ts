@@ -1,7 +1,8 @@
 import type { ProgressEvent } from "./types.js";
 
 const MAX_EVENT_TEXT = 4_000;
-const SECRET_KEYS = /(?:api[_-]?key|token|password|secret|authorization|credential)/i;
+const SECRET_KEYS =
+	/(?:api[_-]?key|token|password|secret|authorization|credential)/i;
 
 export interface ClaudeStreamEvent {
 	type: string;
@@ -22,11 +23,20 @@ export interface ClaudeControlRequest {
 	input: unknown;
 }
 
-export type ClaudePermissionResponse = { behavior: "allow"; updatedInput: Record<string, unknown> } | { behavior: "deny"; message: string };
+export type ClaudePermissionResponse =
+	| { behavior: "allow"; updatedInput: Record<string, unknown> }
+	| { behavior: "deny"; message: string };
 
 /** Extract a host-control request. Returns undefined for non-control frames or frames without a correlatable id. */
-export function parseClaudeControlRequest(event: ClaudeStreamEvent): ClaudeControlRequest | undefined {
-	if (event.type !== "control_request" || typeof event.request_id !== "string" || !event.request_id) return undefined;
+export function parseClaudeControlRequest(
+	event: ClaudeStreamEvent,
+): ClaudeControlRequest | undefined {
+	if (
+		event.type !== "control_request" ||
+		typeof event.request_id !== "string" ||
+		!event.request_id
+	)
+		return undefined;
 	const request = event.request;
 	return {
 		requestId: event.request_id,
@@ -37,11 +47,17 @@ export function parseClaudeControlRequest(event: ClaudeStreamEvent): ClaudeContr
 }
 
 /** The exact control-response frame for a pending request ID (newline-terminated). */
-export function encodeClaudeControlResponse(requestId: string, response: ClaudePermissionResponse): string {
+export function encodeClaudeControlResponse(
+	requestId: string,
+	response: ClaudePermissionResponse,
+): string {
 	return `${JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: requestId, response } })}\n`;
 }
 
-export function encodeClaudeControlError(requestId: string, error: string): string {
+export function encodeClaudeControlError(
+	requestId: string,
+	error: string,
+): string {
 	return `${JSON.stringify({ type: "control_response", response: { subtype: "error", request_id: requestId, error } })}\n`;
 }
 
@@ -64,35 +80,101 @@ export function encodeClaudeUserPrompt(task: string): string {
 	return `${JSON.stringify({ type: "user", message: { role: "user", content: `Task: ${task}` } })}\n`;
 }
 
-export function parseClaudeStreamEvent(line: string): ClaudeStreamEvent | undefined {
+export function parseClaudeStreamEvent(
+	line: string,
+): ClaudeStreamEvent | undefined {
 	try {
 		const value = JSON.parse(line);
-		return value && typeof value === "object" && typeof value.type === "string" ? value as ClaudeStreamEvent : undefined;
+		return value && typeof value === "object" && typeof value.type === "string"
+			? (value as ClaudeStreamEvent)
+			: undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-export function redactClaudeValue(value: unknown): unknown {
-	if (typeof value === "string") return value.length > MAX_EVENT_TEXT ? `${value.slice(0, MAX_EVENT_TEXT)}…` : value;
-	if (Array.isArray(value)) return value.map(redactClaudeValue);
-	if (!value || typeof value !== "object") return value;
-	return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, SECRET_KEYS.test(key) ? "[redacted]" : redactClaudeValue(item)]));
+type ClaudeContentPart = {
+	type?: unknown;
+	text?: unknown;
+	name?: unknown;
+	input?: unknown;
+	content?: unknown;
+};
+
+function contentParts(value: unknown): ClaudeContentPart[] {
+	return Array.isArray(value)
+		? value.filter(
+				(part): part is ClaudeContentPart =>
+					typeof part === "object" && part !== null,
+			)
+		: [];
 }
 
-export function progressFromClaudeEvent(event: ClaudeStreamEvent, agent: string, phase: string): Omit<ProgressEvent, "timestamp" | "agent" | "phase">[] {
+export function redactClaudeValue(value: unknown): unknown {
+	if (typeof value === "string")
+		return value.length > MAX_EVENT_TEXT
+			? `${value.slice(0, MAX_EVENT_TEXT)}…`
+			: value;
+	if (Array.isArray(value)) return value.map(redactClaudeValue);
+	if (!value || typeof value !== "object") return value;
+	return Object.fromEntries(
+		Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+			key,
+			SECRET_KEYS.test(key) ? "[redacted]" : redactClaudeValue(item),
+		]),
+	);
+}
+
+export function progressFromClaudeEvent(
+	event: ClaudeStreamEvent,
+	agent: string,
+	phase: string,
+): Omit<ProgressEvent, "timestamp" | "agent" | "phase">[] {
 	if (event.type === "assistant") {
-		const content = Array.isArray(event.message?.content) ? event.message!.content : [];
-		return content.flatMap((part: any) => {
-			if (part?.type === "text" && typeof part.text === "string") return [{ kind: "assistant" as const, message: redactClaudeValue(part.text) as string }];
-			if (part?.type === "tool_use") return [{ kind: "tool-start" as const, toolName: typeof part.name === "string" ? part.name : undefined, message: `${part.name || "tool"} started`, details: JSON.stringify(redactClaudeValue(part.input)) }];
+		const content = contentParts(event.message?.content);
+		return content.flatMap<
+			Omit<ProgressEvent, "timestamp" | "agent" | "phase">
+		>((part) => {
+			if (part.type === "text" && typeof part.text === "string")
+				return [
+					{
+						kind: "assistant" as const,
+						message: redactClaudeValue(part.text) as string,
+					},
+				];
+			if (part.type === "tool_use")
+				return [
+					{
+						kind: "tool-start" as const,
+						toolName: typeof part.name === "string" ? part.name : undefined,
+						message: `${part.name || "tool"} started`,
+						details: JSON.stringify(redactClaudeValue(part.input)),
+					},
+				];
 			return [];
 		});
 	}
 	if (event.type === "user") {
-		const content = Array.isArray(event.message?.content) ? event.message!.content : [];
-		return content.filter((part: any) => part?.type === "tool_result").map((part: any) => ({ kind: "tool-end" as const, message: "tool completed", details: typeof part.content === "string" ? redactClaudeValue(part.content) as string : undefined }));
+		const content = contentParts(event.message?.content);
+		return content
+			.filter((part) => part.type === "tool_result")
+			.map((part) => ({
+				kind: "tool-end" as const,
+				message: "tool completed",
+				details:
+					typeof part.content === "string"
+						? (redactClaudeValue(part.content) as string)
+						: undefined,
+			}));
 	}
-	if (event.type === "result") return [{ kind: event.is_error ? "failed" as const : "completed" as const, message: event.is_error ? "Claude Code result failed" : "Claude Code result completed" }];
+	if (event.type === "result")
+		return [
+			{
+				kind: event.is_error ? ("failed" as const) : ("completed" as const),
+				message: event.is_error
+					? "Claude Code result failed"
+					: "Claude Code result completed",
+			},
+		];
 	return [];
 }
