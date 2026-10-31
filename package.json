@@ -9,7 +9,7 @@
   "type": "module",
   "scripts": {
     "verify:unit": "bun test",
-    "verify:workflow-regression": "bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts",
+    "verify:workflow-regression": "bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
     "verify:integration": "bun run verify:workflow-regression",
     "verify:package-smoke": "bash scripts/verify-package-smoke.sh",
     "verify:all": "bun run verify:package-smoke && bun run verify:unit && bun run verify:integration"
