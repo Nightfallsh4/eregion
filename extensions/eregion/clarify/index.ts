@@ -336,7 +336,7 @@ export default function clarify(pi: ExtensionAPI) {
 
 						// Number shortcuts: 1-9
 						const num = parseInt(data, 10);
-						if (!isNaN(num) && num >= 1 && num <= opts.length) {
+						if (!Number.isNaN(num) && num >= 1 && num <= opts.length) {
 							selectOption(num - 1, q);
 							return;
 						}

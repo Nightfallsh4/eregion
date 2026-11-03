@@ -599,8 +599,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		if (INTERPRETERS.has(token)) {
 			const script = firstRealArgAfter(i);
 			if (
-				script &&
-				script.startsWith("/tmp/") &&
+				script?.startsWith("/tmp/") &&
 				!isApproved(resolve(cwd, script), cwd)
 			) {
 				return {

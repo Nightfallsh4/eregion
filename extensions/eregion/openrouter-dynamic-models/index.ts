@@ -100,7 +100,7 @@ const IMAGE_MODALITIES = new Set(["image", "vision"]);
 function parseCost(value: string | undefined | null): number {
 	if (!value) return 0;
 	const num = parseFloat(value);
-	return isNaN(num) || num < 0 ? 0 : num;
+	return Number.isNaN(num) || num < 0 ? 0 : num;
 }
 
 function supportsReasoning(model: OpenRouterModel): boolean {
@@ -126,12 +126,12 @@ function getThinkingLevelMap(
 		const map: Record<string, string | null> = {};
 
 		// Map pi thinking levels to OpenRouter efforts
-		map["off"] = model.reasoning.mandatory ? null : "off";
-		map["minimal"] = efforts.has("minimal") ? "minimal" : null;
-		map["low"] = efforts.has("low") ? "low" : null;
-		map["medium"] = efforts.has("medium") ? "medium" : null;
-		map["high"] = efforts.has("high") ? "high" : null;
-		map["xhigh"] = efforts.has("xhigh") ? "xhigh" : null;
+		map.off = model.reasoning.mandatory ? null : "off";
+		map.minimal = efforts.has("minimal") ? "minimal" : null;
+		map.low = efforts.has("low") ? "low" : null;
+		map.medium = efforts.has("medium") ? "medium" : null;
+		map.high = efforts.has("high") ? "high" : null;
+		map.xhigh = efforts.has("xhigh") ? "xhigh" : null;
 
 		return map;
 	}
