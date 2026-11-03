@@ -33,6 +33,7 @@
 
 import {
 	type ExtensionAPI,
+	type ExtensionContext,
 	isBashToolResult,
 	isToolCallEventType,
 } from "@mariozechner/pi-coding-agent";
@@ -135,8 +136,7 @@ export default function (pi: ExtensionAPI) {
 }
 
 async function guard(
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	ctx: any,
+	ctx: ExtensionContext,
 	tool: GuardrailTool,
 	input: { path?: string; command?: string },
 ): Promise<{ block: true; reason: string } | undefined> {
@@ -148,12 +148,21 @@ async function guard(
 // User prompt (workflow children relay this selector to their parent)
 // ─────────────────────────────────────────────────────
 
+function requireGuardrailCheck(
+	request: GuardrailRequest,
+): asserts request is GuardrailRequest & {
+	check: Exclude<GuardrailRequest["check"], null>;
+} {
+	if (!request.check)
+		throw new Error("Guardrail permission request requires an access check");
+}
+
 async function promptUser(
-	// eslint-disable-next-line @typescript-eslint/no-explicit-any
-	ctx: any,
+	ctx: ExtensionContext,
 	request: GuardrailRequest,
 ): Promise<{ block: true; reason: string } | undefined> {
-	const check = request.check!;
+	requireGuardrailCheck(request);
+	const check = request.check;
 	const operationDescription = request.operation;
 	const reasonLabel =
 		check.reasonType === "outside"
