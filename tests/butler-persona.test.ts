@@ -6,9 +6,12 @@ import butlerPersona, {
 } from "../extensions/eregion/global/butler-persona.js";
 
 test("butler persona appends its prompt without replacing an existing append prompt", () => {
-	let handler: ((event: any) => void) | undefined;
+	type ButlerStartEvent = {
+		systemPromptOptions: { appendSystemPrompt?: string };
+	};
+	let handler: ((event: ButlerStartEvent) => void) | undefined;
 	const pi = {
-		on(event: string, callback: (event: any) => void) {
+		on(event: string, callback: (event: ButlerStartEvent) => void) {
 			assert.equal(event, "before_agent_start");
 			handler = callback;
 		},

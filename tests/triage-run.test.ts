@@ -184,12 +184,13 @@ test("triage correlates durable state, activity, and role session evidence witho
 		].join("\n")}\n`,
 	);
 
-	const report = triageRun(cwd, runId) as any;
+	const report = triageRun(cwd, runId);
 	const expectedHash = createHash("sha256").update(prompt).digest("hex");
 	assert.deepEqual(
-		report.timeline.map((entry: any) => entry.timestamp),
-		[...report.timeline.map((entry: any) => entry.timestamp)].sort(),
+		report.timeline.map((entry) => entry.timestamp),
+		[...report.timeline.map((entry) => entry.timestamp)].sort(),
 	);
+	assert.ok(report.lastSuccessfulDurableBoundary);
 	assert.equal(report.lastSuccessfulDurableBoundary.phase, "build");
 	assert.equal(
 		report.lastSuccessfulDurableBoundary.completedAt,
@@ -221,7 +222,7 @@ test("triage correlates durable state, activity, and role session evidence witho
 	);
 	assert.doesNotMatch(JSON.stringify(report), new RegExp(prompt));
 	assert.equal(
-		report.sources.find((source: any) => source.kind === "activity").path,
+		report.sources.find((source) => source.kind === "activity")?.path,
 		path.join(runDir, "activity.jsonl"),
 	);
 });
@@ -286,8 +287,8 @@ test("triage pairs Claude journal permissions and reports unavailable Claude evi
 		].join("\n")}\n`,
 	);
 
-	const first = triageRun(cwd, runId) as any;
-	const second = triageRun(cwd, runId) as any;
+	const first = triageRun(cwd, runId);
+	const second = triageRun(cwd, runId);
 	assert.deepEqual(first.permissions, [
 		{
 			role: "builder",
@@ -315,7 +316,7 @@ test("triage pairs Claude journal permissions and reports unavailable Claude evi
 		},
 	]);
 	assert.deepEqual(
-		first.submissions.find((entry: any) => entry.role === "builder"),
+		first.submissions.find((entry) => entry.role === "builder"),
 		{
 			role: "builder",
 			path: builderJournal,
@@ -327,7 +328,7 @@ test("triage pairs Claude journal permissions and reports unavailable Claude evi
 		},
 	);
 	assert.equal(
-		first.sources.find((source: any) => source.path === builderJournal).kind,
+		first.sources.find((source) => source.path === builderJournal)?.kind,
 		"claude-journal",
 	);
 	assert.equal(renderTriageRunJson(first), renderTriageRunJson(second));
@@ -351,14 +352,19 @@ test("triage command delivers a structured JSON report and rejects invalid synta
 		JSON.stringify(minimalState(runId)),
 	);
 	const before = snapshot(cwd);
-	const commands = new Map<
-		string,
-		{ handler(args: string, ctx: ExtensionCommandContext): Promise<void> }
-	>();
-	const messages: any[] = [];
+	type TriageCommand = {
+		handler(args: string, ctx: ExtensionCommandContext): Promise<void>;
+	};
+	type TriageMessage = {
+		customType?: string;
+		details?: { run?: { id?: string } };
+		content?: string;
+	};
+	const commands = new Map<string, TriageCommand>();
+	const messages: TriageMessage[] = [];
 	const notices: string[] = [];
 	oneForAllExtension({
-		registerCommand(name: string, command: any) {
+		registerCommand(name: string, command: TriageCommand) {
 			commands.set(name, command);
 		},
 		registerMessageRenderer() {},
@@ -366,7 +372,8 @@ test("triage command delivers a structured JSON report and rejects invalid synta
 		on() {},
 		appendEntry() {},
 		sendMessage(message: unknown) {
-			messages.push(message);
+			if (typeof message === "object" && message !== null)
+				messages.push(message as TriageMessage);
 		},
 	} as unknown as ExtensionAPI);
 	const command = commands.get("triage-run");
@@ -382,7 +389,7 @@ test("triage command delivers a structured JSON report and rejects invalid synta
 	} as unknown as ExtensionCommandContext;
 	await command.handler(`${runId} --json`, ctx);
 	assert.equal(messages.at(-1)?.customType, "workflow-triage-report");
-	assert.equal(messages.at(-1)?.details.run.id, runId);
+	assert.equal(messages.at(-1)?.details?.run?.id, runId);
 	assert.match(messages.at(-1)?.content || "", /"schemaVersion": 1/);
 	for (const invalid of ["", `${runId} extra`, `${runId} --wat`, "missing-run"])
 		await command.handler(invalid, ctx);
