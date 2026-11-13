@@ -17,6 +17,12 @@ import type {
 	ExtensionContext,
 } from "@mariozechner/pi-coding-agent";
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
 // Destructive bash patterns that modify files or the system
 const DESTRUCTIVE_BASH_PATTERNS = [
 	/\brm\b/i,
@@ -96,14 +102,14 @@ export default function planOnlyExtension(pi: ExtensionAPI): void {
 		if (!persistedState) {
 			const entries = ctx.sessionManager.getEntries();
 			const stateEntry = entries
+				.map(asRecord)
 				.filter(
-					(e: any) => e.type === "custom" && e.customType === "plan-only-state",
+					(entry) =>
+						entry?.type === "custom" && entry.customType === "plan-only-state",
 				)
-				.pop() as { data?: { enabled: boolean } } | undefined;
-
-			if (stateEntry?.data) {
-				planOnlyEnabled = stateEntry.data.enabled ?? false;
-			}
+				.pop();
+			const data = stateEntry ? asRecord(stateEntry.data) : undefined;
+			if (data) planOnlyEnabled = data.enabled === true;
 			persistedState = true;
 		}
 
@@ -227,20 +233,24 @@ If the user asks you to make changes, explain what changes are needed but tell t
 		if (planOnlyEnabled) return;
 
 		return {
-			messages: event.messages.filter((m: any) => {
-				if (m.customType === "plan-only-context") return false;
-				if (m.role !== "user") return true;
+			messages: event.messages.filter((m) => {
+				const message = asRecord(m);
+				if (message?.customType === "plan-only-context") return false;
+				if (message?.role !== "user") return true;
 
-				const content = m.content;
+				const content = message.content;
 				if (typeof content === "string") {
 					return !content.includes("[PLAN-ONLY MODE ACTIVE]");
 				}
 				if (Array.isArray(content)) {
-					return !content.some(
-						(c: any) =>
-							c.type === "text" &&
-							(c as any).text?.includes("[PLAN-ONLY MODE ACTIVE]"),
-					);
+					return !content.some((part) => {
+						const text = asRecord(part)?.text;
+						return (
+							asRecord(part)?.type === "text" &&
+							typeof text === "string" &&
+							text.includes("[PLAN-ONLY MODE ACTIVE]")
+						);
+					});
 				}
 				return true;
 			}),
