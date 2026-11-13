@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+
+const { default: registerAgentProfiles } = await import("../extensions/eregion/agent-profiles/index.ts");
+const { missingPackageExtensionNames } = await import("../extensions/eregion/resources.ts");
+
+function fakePi() {
+	const handlers = new Map<string, Function[]>();
+	const commands = new Map<string, any>();
+	const flags = new Map<string, any>();
+	return {
+		handlers, commands, flags,
+		on(name: string, handler: Function) { handlers.set(name, [...(handlers.get(name) || []), handler]); },
+		registerCommand(name: string, options: any) { commands.set(name, options); },
+		registerFlag(name: string, options: any) { flags.set(name, options); },
+		getFlag() { return undefined; },
+		getActiveTools() { return ["read", "mcp__context7__query_docs", "mcp__github__search"]; },
+		setActiveTools() {},
+		getAllTools() { return []; },
+		getMcpServers() { return []; },
+		appendEntry() {},
+	};
+}
+
+test("registers agent profile commands, aliases, and profile CLI flag", () => {
+	const pi = fakePi();
+	registerAgentProfiles(pi as never);
+	for (const name of ["create-agent", "switch-agent", "swa", "list-agents", "la"]) assert.ok(pi.commands.has(name));
+	assert.ok(pi.flags.has("agent-profile"));
+});
+
+test("package entrypoint reserves agent-profiles under the collision policy", (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-agent-extension-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	assert.ok(missingPackageExtensionNames(root).includes("agent-profiles"));
+	fs.mkdirSync(path.join(root, ".pi", "extensions", "agent-profiles"), { recursive: true });
+	fs.writeFileSync(path.join(root, ".pi", "extensions", "agent-profiles", "index.ts"), "");
+	assert.ok(!missingPackageExtensionNames(root).includes("agent-profiles"));
+});
+
+test("before_agent_start filters profile skills and blocks unassigned MCP calls", async () => {
+	const pi = fakePi();
+	registerAgentProfiles(pi as never);
+	const ctx = { cwd: process.cwd(), ui: { setStatus() {}, notify() {} }, sessionManager: { getBranch: () => [] }, getSystemPromptOptions: () => ({ skills: [] }) };
+	await pi.handlers.get("session_start")![0]({}, ctx);
+	const options = { skills: [{ name: "writing-plans" }, { name: "test-driven-development" }], sections: {} as Record<string, string> };
+	await pi.handlers.get("before_agent_start")![0]({ systemPromptOptions: options }, ctx);
+	assert.deepEqual(options.skills, []);
+	assert.match(options.sections.agent_profile, /general/i);
+	const denied = await pi.handlers.get("tool_call")![0]({ toolName: "mcp__github__search", input: {} }, ctx);
+	assert.equal(denied.block, true);
+});

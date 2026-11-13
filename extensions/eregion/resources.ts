@@ -39,6 +39,7 @@ const PACKAGE_EXTENSION_FILES: Record<string, string[]> = {
 	"one-for-all": ["one-for-all/index.ts"],
 	"clarify": ["clarify/index.ts"],
 	"openrouter-dynamic-models": ["openrouter-dynamic-models/index.ts"],
+	"agent-profiles": ["agent-profiles/index.ts"],
 };
 
 /** Return bundled global-style extensions that are not already installed. */

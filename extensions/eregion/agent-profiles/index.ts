@@ -1,0 +1,67 @@
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { filterDirectMcpTools, filterSkills, isAllowedMcpCall, isAllowedSkillCommand } from "./policy.js";
+import { restoreSelectedProfile, resolveProfiles } from "./storage.js";
+import type { EffectiveProfile, ResolvedProfiles } from "./types.js";
+
+export default function registerAgentProfiles(pi: ExtensionAPI): void {
+	let resolved: ResolvedProfiles | undefined;
+	let selected = "general";
+
+	function refresh(ctx: any): void {
+		resolved = resolveProfiles(ctx.cwd, { globalDirectory: process.env.PI_CODING_AGENT_DIR || `${process.env.HOME || process.cwd()}/.pi/agent`, configDirectory: ".pi" });
+		selected = restoreSelectedProfile(ctx.sessionManager?.getBranch?.() || [], resolved.profiles, typeof pi.getFlag("agent-profile") === "string" ? pi.getFlag("agent-profile") as string : undefined);
+		applyTools();
+		ctx.ui?.setStatus?.("agent-profile", `agent:${selected}`);
+	}
+	function profile(): EffectiveProfile {
+		return resolved?.profiles.get(selected) || resolved?.profiles.get("general")!;
+	}
+	function applyTools(): void {
+		if (!resolved) return;
+		pi.setActiveTools(filterDirectMcpTools(pi.getActiveTools(), profile()));
+	}
+	function switchProfile(name: string, ctx: any): boolean {
+		if (!resolved?.profiles.has(name)) return false;
+		selected = name;
+		pi.appendEntry("agent-profile", { name });
+		applyTools();
+		ctx.ui?.setStatus?.("agent-profile", `agent:${selected}`);
+		return true;
+	}
+
+	pi.registerFlag("agent-profile", { description: "Select an Eregion agent profile for this Pi process", type: "string" });
+	pi.on("session_start", (_event, ctx) => refresh(ctx));
+	pi.on("session_tree", (_event, ctx) => refresh(ctx));
+	pi.on("before_agent_start", (event) => {
+		if (!resolved) return;
+		const active = profile();
+		event.systemPromptOptions.skills = filterSkills(event.systemPromptOptions.skills, active);
+		event.systemPromptOptions.sections.agent_profile = [
+			`Active agent profile: ${active.name}`,
+			active.description,
+			active.systemPrompt || "Use the role boundaries and capabilities assigned to this profile.",
+			`Assigned skills: ${active.skills.join(", ") || "none"}.`,
+			`Assigned MCP servers: ${active.mcps.join(", ") || "none"}.`,
+		].join("\n");
+	});
+	pi.on("input", (event) => {
+		if (!resolved) return;
+		const allowed = isAllowedSkillCommand(event.text, profile());
+		if (allowed === false) return { action: "handled" as const };
+	});
+	pi.on("tool_call", (event) => {
+		if (!resolved) return;
+		const allowed = isAllowedMcpCall(event.toolName, event.input, profile());
+		if (allowed === false) return { block: true, reason: `The active ${selected} profile is not assigned this MCP server.` };
+	});
+	pi.on("mcp_servers_change", () => applyTools());
+
+	const completions = () => [...(resolved?.profiles.keys() || [])].sort().map((name) => ({ value: name, label: name, description: resolved?.profiles.get(name)?.source }));
+	const switchHandler = async (args: string, ctx: any) => {
+		const name = args.trim();
+		if (!name || !switchProfile(name, ctx)) ctx.ui?.notify?.(`Unknown agent profile: ${name || "(missing name)"}`, "warning");
+	};
+	for (const name of ["switch-agent", "swa"]) pi.registerCommand(name, { description: "Switch the active Eregion agent profile", getArgumentCompletions: completions, handler: switchHandler });
+	for (const name of ["list-agents", "la"]) pi.registerCommand(name, { description: "List available Eregion agent profiles", handler: async (_args: string, ctx: any) => ctx.ui?.notify?.([... (resolved?.profiles.values() || [])].map((item) => `${item.name} (${item.source}): skills=${item.skills.join(",") || "none"}; mcps=${item.mcps.join(",") || "none"}`).join("\n") || "No profiles available", "info") });
+	pi.registerCommand("create-agent", { description: "Create an Eregion agent profile", handler: async (_args: string, ctx: any) => ctx.ui?.notify?.("Agent creation wizard is available after the profile UI is loaded.", "info") });
+}

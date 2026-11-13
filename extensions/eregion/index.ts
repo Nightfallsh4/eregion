@@ -9,6 +9,7 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import oneForAll from "./one-for-all/index.js";
 import clarify from "./clarify/index.js";
 import openRouterDynamicModels from "./openrouter-dynamic-models/index.js";
+import agentProfiles from "./agent-profiles/index.js";
 import butlerPersona from "./global/butler-persona.js";
 import guardrails from "./global/guardrails.js";
 import piAscii from "./global/pi-ascii.js";
@@ -31,6 +32,7 @@ export default function eregion(pi: ExtensionAPI): void {
 	if (projectExtensions.has("one-for-all")) oneForAll(pi);
 	if (projectExtensions.has("clarify")) clarify(pi);
 	if (projectExtensions.has("openrouter-dynamic-models")) openRouterDynamicModels(pi);
+	if (projectExtensions.has("agent-profiles")) agentProfiles(pi);
 
 	const missing = new Set(missingGlobalExtensionNames(process.cwd()));
 	if (missing.has("guardrails")) guardrails(pi);
