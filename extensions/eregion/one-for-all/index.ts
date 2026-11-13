@@ -616,7 +616,8 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		const requestParts: string[] = [];
 		const parts = args.trim().split(/\s+/).filter(Boolean);
 		for (let index = 0; index < parts.length; index++) {
-			const part = parts[index]!;
+			const part = parts[index];
+			if (!part) continue;
 			// --doc remains accepted for existing scripts; advertise --docs so its
 			// plural form clearly denotes the distinct documentation phase.
 			if (part === "--docs" || part === "--doc") documentationRequested = true;

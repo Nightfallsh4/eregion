@@ -135,15 +135,18 @@ export async function runWorkflow(
 		? path.dirname(path.resolve(resumeState.activityLogPath))
 		: path.join(cwd, RUNS_DIR, runId);
 	ensureDirectory(runDir);
+	const persistedBuilderPlanPath = resumeState?.builderPlanPath;
+	const persistedTesterPlanPath = resumeState?.testerPlanPath;
 	const hasPersistedPlanPaths = Boolean(
-		resumeState?.builderPlanPath && resumeState?.testerPlanPath,
+		persistedBuilderPlanPath && persistedTesterPlanPath,
 	);
-	const planPaths = hasPersistedPlanPaths
-		? {
-				builderPlanPath: resumeState?.builderPlanPath!,
-				testerPlanPath: resumeState?.testerPlanPath!,
-			}
-		: reservePlanPaths(cwd, request);
+	const planPaths =
+		persistedBuilderPlanPath && persistedTesterPlanPath
+			? {
+					builderPlanPath: persistedBuilderPlanPath,
+					testerPlanPath: persistedTesterPlanPath,
+				}
+			: reservePlanPaths(cwd, request);
 	// Keep the old variable as a Builder-facing compatibility alias until all
 	// downstream task builders receive their role-specific paths.
 	const planPath = planPaths.builderPlanPath;
@@ -503,6 +506,9 @@ export async function runWorkflow(
 			saveState(cwd, state, pi, false);
 		}
 
+		const activityLogPath = state.activityLogPath;
+		if (!activityLogPath)
+			throw new Error("Workflow requires an activity log path");
 		const progress = (agentName: SubagentRole, phase: string) => ({
 			agentName,
 			phase,
@@ -512,7 +518,7 @@ export async function runWorkflow(
 			claudeLifecycle,
 			permissionContext: ctx,
 			permissionWorkflow: useDesignReview ? "DPBT" : "PBT",
-			activityLogPath: state.activityLogPath!,
+			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
 				appendProgress(cwd, state, event);
 				saveState(cwd, state, pi, false);

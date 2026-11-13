@@ -523,8 +523,9 @@ function inspectClaudeJournals(
 	try {
 		for (const entry of fs.readdirSync(runDirectory, { withFileTypes: true })) {
 			const match = /^claude-(.+)\.events\.jsonl$/.exec(entry.name);
-			if (entry.isFile() && match)
-				journals.set(match[1]!, path.join(runDirectory, entry.name));
+			const agentName = match?.[1];
+			if (entry.isFile() && agentName)
+				journals.set(agentName, path.join(runDirectory, entry.name));
 		}
 	} catch {
 		// State remains usable if the run directory becomes unreadable after state loading.
