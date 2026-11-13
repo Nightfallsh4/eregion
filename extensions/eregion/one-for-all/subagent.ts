@@ -38,6 +38,12 @@ import type { AgentSessionRecord, ResolvedRoleExecution } from "./execution.js";
 import type { ClaudePhaseLifecycle } from "./claude-phase-lifecycle.js";
 import { runClaudeSubagent } from "./claude-subagent.js";
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return typeof value === "object" && value !== null
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
 export interface TuiSubagentContext {
 	/** Stable run identifier used to make the Herdr agent name unique. */
 	runId: string;
@@ -510,32 +516,36 @@ async function runSubagentHeadless(
 
 		const processLine = (line: string) => {
 			if (!line.trim()) return;
-			let event: any;
+			let event: Record<string, unknown> | undefined;
 			try {
-				event = JSON.parse(line);
+				event = asRecord(JSON.parse(line));
 			} catch {
 				emitProgress({ kind: "stderr", message: line });
 				return;
 			}
-			if (event.type === "tool_execution_start") {
+			if (event?.type === "tool_execution_start") {
+				const toolName =
+					typeof event.toolName === "string" ? event.toolName : undefined;
 				emitProgress({
 					kind: "tool-start",
-					toolName: event.toolName,
-					message: `${event.toolName || "tool"} started`,
+					toolName,
+					message: `${toolName || "tool"} started`,
 					details:
 						typeof event.args === "object"
 							? JSON.stringify(event.args)
 							: undefined,
 				});
 			}
-			if (event.type === "tool_execution_end") {
+			if (event?.type === "tool_execution_end") {
+				const toolName =
+					typeof event.toolName === "string" ? event.toolName : undefined;
 				emitProgress({
 					kind: "tool-end",
-					toolName: event.toolName,
-					message: `${event.toolName || "tool"} ${event.isError ? "failed" : "completed"}`,
+					toolName,
+					message: `${toolName || "tool"} ${event.isError === true ? "failed" : "completed"}`,
 				});
 			}
-			if (event.type === "message_end" && event.message) {
+			if (event?.type === "message_end" && event.message) {
 				handleAssistantMessage(
 					event.message as Message,
 					current,
@@ -684,7 +694,8 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
 	}
 
 	let sawCurrentPrompt = false;
-	const tailer = new SessionTailer(options.sessionPath, (entry) => {
+	const tailer = new SessionTailer(options.sessionPath, (rawEntry) => {
+		const entry = asRecord(rawEntry);
 		if (entry?.type !== "message" || !entry.message) return;
 		const message = entry.message as Message;
 		if (message.role === "user") {
@@ -694,7 +705,8 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
 		if (!sawCurrentPrompt) return;
 		if (message.role === "assistant") {
 			const content = Array.isArray(message.content) ? message.content : [];
-			for (const part of content as any[]) {
+			for (const rawPart of content) {
+				const part = asRecord(rawPart);
 				if (part?.type !== "toolCall") continue;
 				emitProgress({
 					kind: "tool-start",
@@ -710,14 +722,15 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
 			return;
 		}
 		if (message.role === "toolResult") {
-			const toolResult = message as any;
+			const toolResult = asRecord(message);
+			const toolName =
+				typeof toolResult?.toolName === "string"
+					? toolResult.toolName
+					: undefined;
 			emitProgress({
 				kind: "tool-end",
-				toolName:
-					typeof toolResult.toolName === "string"
-						? toolResult.toolName
-						: undefined,
-				message: `${toolResult.toolName || "tool"} ${toolResult.isError ? "failed" : "completed"}`,
+				toolName,
+				message: `${toolName || "tool"} ${toolResult?.isError === true ? "failed" : "completed"}`,
 			});
 		}
 	});
@@ -942,7 +955,7 @@ class SessionTailer {
 
 	constructor(
 		private readonly filePath: string,
-		private readonly onEntry: (entry: any) => void,
+		private readonly onEntry: (entry: unknown) => void,
 	) {}
 
 	/** Ignore a previous prompt's records in a persistent session. */
@@ -1054,7 +1067,7 @@ class SessionTailer {
 						if (message?.role !== "assistant") continue;
 						// Tool turns continue with another request. Any other stop reason
 						// is a completed model response, including clarification turns.
-						const stopReason = (message as any).stopReason;
+						const stopReason = asRecord(message)?.stopReason;
 						if (
 							accepted &&
 							stopReason &&
