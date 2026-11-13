@@ -6,10 +6,7 @@ import * as fs from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import type { Message } from "@mariozechner/pi-ai";
 
-const CONTROL_CHARACTERS = new RegExp(
-	"[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]",
-	"g",
-);
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 
 export function ensureDirectory(directory: string): void {
 	fs.mkdirSync(directory, { recursive: true });
