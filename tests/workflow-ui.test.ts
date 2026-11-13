@@ -615,9 +615,10 @@ test("an idle Herdr child tab follows a maxed-out run when it resumes", async (t
 			path.join(path.dirname(activityLogPath), "build.jsonl"),
 	});
 	const { pi } = makeAPI();
-	const hooks = new Map<string, (...args: any[]) => any>();
+	type Hook = (...args: unknown[]) => unknown;
+	const hooks = new Map<string, Hook>();
 	Object.assign(pi, {
-		on: (name: string, handler: (...args: any[]) => any) => {
+		on: (name: string, handler: Hook) => {
 			hooks.set(name, handler);
 		},
 	});
