@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { filterDirectMcpTools, filterSkills, isAllowedMcpCall, isAllowedSkillCommand } from "./policy.js";
 import { restoreSelectedProfile, resolveProfiles } from "./storage.js";
 import type { EffectiveProfile, ResolvedProfiles } from "./types.js";
+import { runCreateAgentWizard, showAgentProfiles } from "./ui.js";
 
 export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	let resolved: ResolvedProfiles | undefined;
@@ -62,6 +63,6 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 		if (!name || !switchProfile(name, ctx)) ctx.ui?.notify?.(`Unknown agent profile: ${name || "(missing name)"}`, "warning");
 	};
 	for (const name of ["switch-agent", "swa"]) pi.registerCommand(name, { description: "Switch the active Eregion agent profile", getArgumentCompletions: completions, handler: switchHandler });
-	for (const name of ["list-agents", "la"]) pi.registerCommand(name, { description: "List available Eregion agent profiles", handler: async (_args: string, ctx: any) => ctx.ui?.notify?.([... (resolved?.profiles.values() || [])].map((item) => `${item.name} (${item.source}): skills=${item.skills.join(",") || "none"}; mcps=${item.mcps.join(",") || "none"}`).join("\n") || "No profiles available", "info") });
-	pi.registerCommand("create-agent", { description: "Create an Eregion agent profile", handler: async (_args: string, ctx: any) => ctx.ui?.notify?.("Agent creation wizard is available after the profile UI is loaded.", "info") });
+	for (const name of ["list-agents", "la"]) pi.registerCommand(name, { description: "List available Eregion agent profiles", handler: async (_args: string, ctx: any) => { if (resolved) await showAgentProfiles(ctx, resolved); } });
+	pi.registerCommand("create-agent", { description: "Create an Eregion agent profile", handler: async (args: string, ctx: any) => { if (!resolved) refresh(ctx); try { const name = await runCreateAgentWizard(ctx, resolved!, args); refresh(ctx); switchProfile(name, ctx); ctx.ui?.notify?.(`Created project agent profile: ${name}`, "info"); } catch (error) { ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "warning"); } } });
 }
