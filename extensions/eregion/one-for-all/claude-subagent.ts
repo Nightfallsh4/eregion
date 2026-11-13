@@ -378,11 +378,14 @@ async function runInteractiveClaudeSubagent(
 	};
 	if (prepared?.action === "recover") {
 		bindHandoffLifecycle(prepared.turn.phaseTurnId);
+		const handoffPath = prepared.turn.handoffPath;
+		const handoffNonce = prepared.turn.handoffNonce;
 		try {
-			result.output = readClaudeInteractiveHandoff(
-				prepared.turn.handoffPath!,
-				prepared.turn.handoffNonce!,
-			);
+			if (!handoffPath || !handoffNonce)
+				throw new Error(
+					"Recovered interactive Claude turn lacks handoff metadata",
+				);
+			result.output = readClaudeInteractiveHandoff(handoffPath, handoffNonce);
 			options.claudeLifecycle?.transition(
 				prepared.turn.phaseTurnId,
 				"handoff-written",
@@ -411,8 +414,13 @@ async function runInteractiveClaudeSubagent(
 					prepared.turn.phaseTurnId,
 					"waiting-for-workspace-trust",
 				);
+				const herdrAgentName = prepared.turn.herdrAgentName;
+				if (!herdrAgentName)
+					throw new Error(
+						"Recovered interactive Claude turn lacks its Herdr agent",
+					);
 				await waitForClaudeIdleAfterTrust(
-					prepared.turn.herdrAgentName!,
+					herdrAgentName,
 					TIMEOUT_MS,
 					options.signal,
 				);
@@ -420,10 +428,11 @@ async function runInteractiveClaudeSubagent(
 			options.claudeLifecycle?.transition(prepared.turn.phaseTurnId, "working");
 			await new Promise((resolve) => setTimeout(resolve, 750));
 			try {
-				result.output = readClaudeInteractiveHandoff(
-					prepared.turn.handoffPath!,
-					prepared.turn.handoffNonce!,
-				);
+				if (!handoffPath || !handoffNonce)
+					throw new Error(
+						"Recovered interactive Claude turn lacks handoff metadata",
+					);
+				result.output = readClaudeInteractiveHandoff(handoffPath, handoffNonce);
 				options.claudeLifecycle?.transition(
 					prepared.turn.phaseTurnId,
 					"handoff-written",
@@ -551,7 +560,8 @@ async function runInteractiveClaudeSubagent(
 		if (phaseTurnId)
 			options.claudeLifecycle?.transition(phaseTurnId, "Claude-started");
 		checkpoint("running");
-		await herdrTabRename(tabId!, `⟳ ${label}`);
+		if (!tabId) throw new Error("Interactive Claude requires a Herdr tab");
+		await herdrTabRename(tabId, `⟳ ${label}`);
 		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;
 		if (phaseTurnId)
 			options.claudeLifecycle?.transition(
@@ -588,7 +598,7 @@ async function runInteractiveClaudeSubagent(
 			options.claudeLifecycle?.transition(phaseTurnId, "handoff-written");
 		result.exitCode = 0;
 		checkpoint("completed");
-		await herdrTabRename(tabId!, `✓ ${label}`);
+		await herdrTabRename(tabId, `✓ ${label}`);
 		emit({
 			kind: "completed",
 			message: `interactive Claude settled in Herdr tab ${tabId}`,
@@ -600,9 +610,13 @@ async function runInteractiveClaudeSubagent(
 		const turn = phaseTurnId
 			? options.claudeLifecycle?.get(phaseTurnId)
 			: undefined;
-		if (turn && !["completed", "failed", "stopped"].includes(turn.state))
+		if (
+			phaseTurnId &&
+			turn &&
+			!["completed", "failed", "stopped"].includes(turn.state)
+		)
 			options.claudeLifecycle?.transition(
-				phaseTurnId!,
+				phaseTurnId,
 				options.signal.aborted ? "stopped" : "failed",
 				{ reason: result.errorMessage },
 			);
@@ -668,8 +682,12 @@ export async function runClaudeSubagent(
 		const turn = phaseTurnId
 			? options.claudeLifecycle?.get(phaseTurnId)
 			: undefined;
-		if (turn && !["completed", "failed", "stopped"].includes(turn.state))
-			options.claudeLifecycle?.transition(phaseTurnId!, state, { reason });
+		if (
+			phaseTurnId &&
+			turn &&
+			!["completed", "failed", "stopped"].includes(turn.state)
+		)
+			options.claudeLifecycle?.transition(phaseTurnId, state, { reason });
 	};
 	const updateSession = (status: AgentSessionRecord["status"]) => {
 		const record = {
@@ -701,9 +719,9 @@ export async function runClaudeSubagent(
 		const turn = phaseTurnId
 			? options.claudeLifecycle?.get(phaseTurnId)
 			: undefined;
-		if (turn?.state === "handoff-written") {
-			options.claudeLifecycle?.transition(phaseTurnId!, "handoff-validated");
-			options.claudeLifecycle?.transition(phaseTurnId!, "completed");
+		if (phaseTurnId && turn?.state === "handoff-written") {
+			options.claudeLifecycle?.transition(phaseTurnId, "handoff-validated");
+			options.claudeLifecycle?.transition(phaseTurnId, "completed");
 		}
 	};
 	result.onHandoffFailed = (reason) => transitionTerminal("failed", reason);
