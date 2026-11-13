@@ -11,6 +11,7 @@ import { GUARDRAIL_CHOICES, selectGuardrailPermission, type GuardrailChoice } fr
 import { herdrPaneInterrupt, herdrPaneRun, herdrTabCreate, herdrTabRename, herdrAgentGet, herdrAgentPromptWait, herdrClaudeStart, herdrAgentInterrupt } from "./herdr.js";
 import { createClaudeInteractivePhaseArtifacts, readClaudeInteractiveHandoff } from "./claude-interactive.js";
 import { startGuardrailRelay } from "../global/guardrails-relay.js";
+import { renderProfilePrompt } from "../agent-profiles/storage.js";
 
 const TIMEOUT_MS = 30 * 60_000;
 
@@ -354,9 +355,12 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 		}
 	};
 	result.onHandoffFailed = (reason) => transitionTerminal("failed", reason);
-	const args = buildClaudeSubagentArgs({ agentPath: options.agentPath, taskSchema: phaseHandoffJsonSchema(), sessionId, resume: Boolean(options.execution.session?.sessionId), claude: options.execution.claude });
+	const profilePromptPath = path.join(path.dirname(journalPath), `.agent-profile-${randomUUID()}.md`);
+	fs.writeFileSync(profilePromptPath, `${fs.readFileSync(options.agentPath, "utf8")}\n\n${renderProfilePrompt(options.cwd, options.role || options.agentName)}`, { mode: 0o600 });
+	const args = buildClaudeSubagentArgs({ agentPath: profilePromptPath, taskSchema: phaseHandoffJsonSchema(), sessionId, resume: Boolean(options.execution.session?.sessionId), claude: options.execution.claude });
 	await new Promise<void>((resolve) => {
 		const child = spawn(claudeBinary(), args, { cwd: options.cwd, shell: false, stdio: ["pipe", "pipe", "pipe"] });
+		child.once("close", () => fs.rmSync(profilePromptPath, { force: true }));
 		let stdout = "";
 		let finished = false;
 		let timedOut = false;

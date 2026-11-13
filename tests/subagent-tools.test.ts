@@ -38,7 +38,8 @@ test("starts a plan-only Reviewer with the explicit final-commit exception", () 
 		task: "Review the change",
 		planOnly: true,
 		reviewerCommitException: true,
+		profile: "reviewer",
 	});
 	assert.ok(args.includes("--plan-only"));
-	assert.deepEqual(args.slice(-5), ["--tools", "read,bash,web_search,url_context", "Task: Review the change", "--plan-only", "--reviewer-commit-exception"]);
+	assert.deepEqual(args.slice(-7), ["--tools", "read,bash,web_search,url_context", "--agent-profile", "reviewer", "Task: Review the change", "--plan-only", "--reviewer-commit-exception"]);
 });

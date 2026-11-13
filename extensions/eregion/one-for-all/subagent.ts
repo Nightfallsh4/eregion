@@ -33,6 +33,7 @@ import { GUARDRAIL_RELAY_ENV, startGuardrailRelay, type GuardrailRelayEndpoint }
 import type { AgentSessionRecord, ResolvedRoleExecution } from "./execution.js";
 import type { ClaudePhaseLifecycle } from "./claude-phase-lifecycle.js";
 import { runClaudeSubagent } from "./claude-subagent.js";
+import { profileForRole } from "../agent-profiles/storage.js";
 
 export interface TuiSubagentContext {
   /** Stable run identifier used to make the Herdr agent name unique. */
@@ -75,6 +76,8 @@ export interface SubagentOptions {
   onSession?: (record: AgentSessionRecord) => void;
   /** Durable Claude-only phase lifecycle; absent preserves existing callers. */
   claudeLifecycle?: ClaudePhaseLifecycle;
+  /** Independently scoped capability profile for this child. */
+  profile?: string;
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
@@ -314,7 +317,7 @@ export function resolveSubagentEfforts(efforts: SubagentEfforts = {}): Record<Su
 }
 
 /** Build Pi CLI arguments shared by headless Reviewer and ordinary child sessions. */
-export function buildPiSubagentArgs(options: Pick<SubagentOptions, "agentPath" | "effort" | "model" | "planOnly" | "reviewerCommitException" | "sessionPath" | "task" | "tools">): string[] {
+export function buildPiSubagentArgs(options: Pick<SubagentOptions, "agentPath" | "effort" | "model" | "planOnly" | "reviewerCommitException" | "sessionPath" | "task" | "tools" | "profile">): string[] {
   const args = ["--mode", "json", "-p"];
   if (options.sessionPath) args.push("--session", options.sessionPath);
   else args.push("--no-session");
@@ -326,6 +329,8 @@ export function buildPiSubagentArgs(options: Pick<SubagentOptions, "agentPath" |
     options.agentPath,
     "--tools",
     resolveSubagentTools(options.tools).join(","),
+    "--agent-profile",
+    options.profile || "general",
     `Task: ${options.task}`,
   );
   if (options.planOnly) args.push("--plan-only");
@@ -351,7 +356,7 @@ export async function runSubagent(
       execution: options.execution,
       permissionContext: options.permissionContext,
       permissionWorkflow: options.permissionWorkflow,
-      role: options.agentName,
+      role: options.profile || profileForRole(options.agentName),
       onProgress: options.onProgress,
       onOutput: options.onOutput,
       onSession: options.onSession,
@@ -384,7 +389,7 @@ async function runSubagentHeadless(
       "No authenticated model is available for PBT subagents. Select an authenticated model in the parent session or set PBT_FLOW_MODEL=provider/model.",
     );
   }
-  const args = buildPiSubagentArgs(options);
+  const args = buildPiSubagentArgs({ ...options, profile: options.profile || profileForRole(options.agentName) });
 
   const emitProgress = (
     event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">,
@@ -577,6 +582,8 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
         options.agentPath,
         "--tools",
         resolveSubagentTools(options.tools).join(","),
+        "--agent-profile",
+        options.profile || profileForRole(options.agentName),
         ...(options.planOnly ? ["--plan-only"] : []),
         ...(options.reviewerCommitException ? ["--reviewer-commit-exception"] : []),
       ];

@@ -166,6 +166,19 @@ export function profileForRole(role: string): string {
 	return role === "getDocs" ? "get-docs" : role;
 }
 
+/** Render a role profile for non-Pi executors; Pi children enforce this at runtime. */
+export function renderProfilePrompt(cwd: string, profileName: string): string {
+	const profile = resolveProfiles(cwd).profiles.get(profileName) || resolveProfiles(cwd).profiles.get("general")!;
+	return [
+		`Eregion role profile: ${profile.name}`,
+		profile.description,
+		profile.systemPrompt || "Remain within the role and capabilities below.",
+		`Assigned skills: ${profile.skills.join(", ") || "none"}.`,
+		`Assigned MCP servers: ${profile.mcps.join(", ") || "none"}.`,
+		"Claude Code is not protected by Pi's runtime MCP gate; honour these capability limits yourself.",
+	].join("\n");
+}
+
 export function restoreSelectedProfile(entries: readonly unknown[], profiles: ReadonlyMap<string, unknown>, explicitName?: string): string {
 	if (explicitName && profiles.has(explicitName)) return explicitName;
 	for (let index = entries.length - 1; index >= 0; index--) {
