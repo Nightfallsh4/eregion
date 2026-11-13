@@ -43,6 +43,49 @@ export interface HerdrAgentInfo {
 	interactive_ready?: boolean;
 }
 
+type HerdrPayload = Record<string, unknown>;
+
+function asPayload(value: unknown): HerdrPayload | undefined {
+	return typeof value === "object" && value !== null
+		? (value as HerdrPayload)
+		: undefined;
+}
+
+function responseResult(response: HerdrPayload): HerdrPayload | undefined {
+	return asPayload(response.result);
+}
+
+export function herdrResponseList(
+	response: HerdrPayload,
+	key: string,
+): HerdrPayload[] {
+	const list = responseResult(response)?.[key];
+	return Array.isArray(list)
+		? list
+				.map(asPayload)
+				.filter((entry): entry is HerdrPayload => Boolean(entry))
+		: [];
+}
+
+function responseAgent(response: HerdrPayload): HerdrAgentInfo | undefined {
+	const agent = responseResult(response)?.agent;
+	const payload = asPayload(agent);
+	if (!payload) return undefined;
+	return {
+		name: typeof payload.name === "string" ? payload.name : undefined,
+		agent_status:
+			typeof payload.agent_status === "string"
+				? payload.agent_status
+				: undefined,
+		pane_id: typeof payload.pane_id === "string" ? payload.pane_id : undefined,
+		tab_id: typeof payload.tab_id === "string" ? payload.tab_id : undefined,
+		interactive_ready:
+			typeof payload.interactive_ready === "boolean"
+				? payload.interactive_ready
+				: undefined,
+	};
+}
+
 function parseErrorPayload(text: string): { message: string; code?: string } {
 	try {
 		const parsed = JSON.parse(text);
@@ -71,7 +114,7 @@ function parseErrorPayload(text: string): { message: string; code?: string } {
 export function herdrCommand(
 	args: string[],
 	options: { signal?: AbortSignal; killAfterMs?: number } = {},
-): Promise<any> {
+): Promise<HerdrPayload> {
 	return new Promise((resolve, reject) => {
 		const child = spawn("herdr", args, {
 			shell: false,
@@ -125,9 +168,18 @@ export function herdrCommand(
 			options.signal?.removeEventListener("abort", onAbort);
 			if (code === 0) {
 				try {
-					resolve(JSON.parse(stdout));
-				} catch {
-					resolve(stdout);
+					const payload = asPayload(JSON.parse(stdout));
+					if (!payload)
+						throw new Error("Herdr command returned a non-object JSON payload");
+					resolve(payload);
+				} catch (error) {
+					reject(
+						new HerdrError(
+							error instanceof Error
+								? error.message
+								: "Herdr command returned invalid JSON",
+						),
+					);
 				}
 				return;
 			}
@@ -160,8 +212,9 @@ export async function herdrTabCreate(options: {
 		signal: options.signal,
 		killAfterMs: 30_000,
 	});
-	const tabId = response?.result?.tab?.tab_id;
-	const paneId = response?.result?.root_pane?.pane_id;
+	const result = responseResult(response);
+	const tabId = asPayload(result?.tab)?.tab_id;
+	const paneId = asPayload(result?.root_pane)?.pane_id;
 	if (typeof tabId !== "string" || typeof paneId !== "string") {
 		throw new HerdrError(
 			`herdr tab create returned an unexpected payload: ${JSON.stringify(response)}`,
@@ -220,7 +273,7 @@ export async function herdrClaudeStart(options: {
 		],
 		{ signal: options.signal, killAfterMs: timeoutMs + 30_000 },
 	);
-	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
+	return responseAgent(response) ?? {};
 }
 
 /** Start a pi TUI agent in an existing shell pane and wait until it is ready. */
@@ -248,7 +301,7 @@ export async function herdrAgentStart(options: {
 		],
 		{ signal: options.signal, killAfterMs: timeoutMs + 30_000 },
 	);
-	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
+	return responseAgent(response) ?? {};
 }
 
 /**
@@ -273,7 +326,7 @@ export async function herdrAgentPromptWait(options: {
 		],
 		{ signal: options.signal, killAfterMs: options.timeoutMs + 30_000 },
 	);
-	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
+	return responseAgent(response) ?? {};
 }
 
 /** Wait for an already-running agent to return to a lifecycle state. */
@@ -294,7 +347,7 @@ export async function herdrAgentWait(options: {
 		],
 		{ signal: options.signal, killAfterMs: options.timeoutMs + 30_000 },
 	);
-	return (response?.result?.agent ?? {}) as HerdrAgentInfo;
+	return responseAgent(response) ?? {};
 }
 
 /** Look up a live agent by name; undefined when no such agent exists. */
@@ -305,10 +358,7 @@ export async function herdrAgentGet(
 		const response = await herdrCommand(["agent", "get", name], {
 			killAfterMs: 15_000,
 		});
-		const agent = response?.result?.agent;
-		return agent && typeof agent === "object"
-			? (agent as HerdrAgentInfo)
-			: undefined;
+		return responseAgent(response);
 	} catch {
 		return undefined;
 	}

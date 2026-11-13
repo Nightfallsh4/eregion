@@ -3,7 +3,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WorkflowState } from "./types.js";
-import { herdrCommand } from "./herdr.js";
+import { herdrCommand, herdrResponseList } from "./herdr.js";
 import { runDirectory } from "./state.js";
 import { stopDesignPreviewServer } from "./design-review.js";
 import { guardrailRelayFile } from "../global/guardrails-relay.js";
@@ -108,10 +108,11 @@ async function closeHerdrTabsForRun(
 		const response = await herdrCommand(["agent", "list"], {
 			killAfterMs: 15_000,
 		});
-		for (const agent of response?.result?.agents || []) {
-			if (!agentNames.has(agent?.name)) continue;
-			if (workspaceId && agent?.workspace_id !== workspaceId) continue;
-			if (typeof agent?.tab_id === "string") tabIds.add(agent.tab_id);
+		for (const agent of herdrResponseList(response, "agents")) {
+			const name = agent.name;
+			if (typeof name !== "string" || !agentNames.has(name)) continue;
+			if (workspaceId && agent.workspace_id !== workspaceId) continue;
+			if (typeof agent.tab_id === "string") tabIds.add(agent.tab_id);
 		}
 	} catch (error) {
 		warnings.push(
@@ -130,12 +131,10 @@ async function closeHerdrTabsForRun(
 				),
 			),
 		);
-		for (const tab of response?.result?.tabs || []) {
+		for (const tab of herdrResponseList(response, "tabs")) {
 			const label =
-				typeof tab?.label === "string"
-					? tab.label.replace(/^[✓✗⟳]\s+/, "")
-					: "";
-			if (labels.has(label) && typeof tab?.tab_id === "string")
+				typeof tab.label === "string" ? tab.label.replace(/^[✓✗⟳]\s+/, "") : "";
+			if (labels.has(label) && typeof tab.tab_id === "string")
 				tabIds.add(tab.tab_id);
 		}
 	} catch (error) {
