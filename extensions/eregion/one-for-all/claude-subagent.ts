@@ -45,6 +45,20 @@ import {
 } from "./claude-interactive.js";
 import { startGuardrailRelay } from "../global/guardrails-relay.js";
 
+type ClaudeContentPart = {
+	type?: string;
+	id?: string;
+	name?: string;
+	tool_use_id?: string;
+	text?: string;
+};
+
+function asClaudeContentPart(value: unknown): ClaudeContentPart | undefined {
+	return typeof value === "object" && value !== null
+		? (value as ClaudeContentPart)
+		: undefined;
+}
+
 const TIMEOUT_MS = 30 * 60_000;
 
 export type ClaudePermissionContext = Parameters<
@@ -965,20 +979,21 @@ export async function runClaudeSubagent(
 				return;
 			}
 			if (event.type === "assistant") {
-				for (const part of event.message?.content || []) {
+				for (const rawPart of event.message?.content || []) {
+					const part = asClaudeContentPart(rawPart);
 					if (
-						(part as any)?.type === "tool_use" &&
-						typeof (part as any).id === "string" &&
-						typeof (part as any).name === "string"
+						part?.type === "tool_use" &&
+						typeof part.id === "string" &&
+						typeof part.name === "string"
 					)
-						toolNames.set((part as any).id, (part as any).name);
+						toolNames.set(part.id, part.name);
 				}
 			}
-			const finishedToolId =
+			const finishedTool =
 				event.type === "user"
-					? ((event.message?.content || []).find(
-							(part: any) => part?.type === "tool_result",
-						) as any)
+					? (event.message?.content || [])
+							.map(asClaudeContentPart)
+							.find((part) => part?.type === "tool_result")
 					: undefined;
 			for (const progress of progressFromClaudeEvent(
 				event,
@@ -986,17 +1001,22 @@ export async function runClaudeSubagent(
 				options.phase,
 			))
 				emit(
-					progress.kind === "tool-end" && finishedToolId?.tool_use_id
+					progress.kind === "tool-end" && finishedTool?.tool_use_id
 						? {
 								...progress,
-								toolName: toolNames.get(finishedToolId.tool_use_id),
+								toolName: toolNames.get(finishedTool.tool_use_id),
 							}
 						: progress,
 				);
 			if (event.type === "assistant") {
 				const text = event.message?.content
-					?.filter((part: any) => part?.type === "text")
-					.map((part: any) => part.text)
+					?.map((rawPart) => {
+						const part = asClaudeContentPart(rawPart);
+						return part?.type === "text" && typeof part.text === "string"
+							? part.text
+							: undefined;
+					})
+					.filter((part): part is string => typeof part === "string")
 					.join("\n");
 				if (text) options.onOutput?.(text);
 			}
