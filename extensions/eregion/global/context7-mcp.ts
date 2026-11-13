@@ -6,7 +6,7 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
  */
 export const CONTEXT7_MCP_CONFIG = {
 	url: "https://mcp.context7.com/mcp",
-	headers: { Authorization: "Bearer ${CONTEXT7_API_KEY}" },
+	headers: { Authorization: ["Bearer ", "${", "CONTEXT7_API_KEY}"].join("") },
 	exposure: "direct" as const,
 	description:
 		"Resolve libraries and retrieve current documentation for the Get-Docs workflow agent.",

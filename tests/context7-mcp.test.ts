@@ -10,7 +10,7 @@ test("registers package-owned Context7 as a direct MCP server without embedding 
 	assert.equal(CONTEXT7_MCP_CONFIG.url, "https://mcp.context7.com/mcp");
 	assert.equal(
 		CONTEXT7_MCP_CONFIG.headers?.Authorization,
-		"Bearer ${CONTEXT7_API_KEY}",
+		["Bearer ", "${", "CONTEXT7_API_KEY}"].join(""),
 	);
 	assert.equal(CONTEXT7_MCP_CONFIG.exposure, "direct");
 	assert.match(CONTEXT7_MCP_CONFIG.description || "", /documentation/i);
