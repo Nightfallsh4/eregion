@@ -327,9 +327,11 @@ function inspectActivity(
 		.split("\n")
 		.entries()) {
 		if (!line.trim()) continue;
-		let event: any;
+		let event: Record<string, unknown>;
 		try {
-			event = JSON.parse(line);
+			const parsed: unknown = JSON.parse(line);
+			if (typeof parsed !== "object" || parsed === null) continue;
+			event = parsed as Record<string, unknown>;
 		} catch {
 			handoffFailures.push({
 				kind: "malformed-jsonl",
@@ -433,9 +435,11 @@ function inspectSessions(
 			.split("\n")
 			.entries()) {
 			if (!line.trim()) continue;
-			let entry: any;
+			let entry: Record<string, unknown>;
 			try {
-				entry = JSON.parse(line);
+				const parsed: unknown = JSON.parse(line);
+				if (typeof parsed !== "object" || parsed === null) continue;
+				entry = parsed as Record<string, unknown>;
 			} catch {
 				handoffFailures.push({
 					kind: "malformed-jsonl",
@@ -448,7 +452,7 @@ function inspectSessions(
 				entry?.type === "message" &&
 				entry.message &&
 				typeof entry.message === "object"
-					? entry.message
+					? (entry.message as Record<string, unknown>)
 					: undefined;
 			if (!message) continue;
 			const entryTimestamp = timestamp(
@@ -596,9 +600,11 @@ function inspectClaudeJournals(
 			.split("\n")
 			.entries()) {
 			if (!line.trim()) continue;
-			let event: any;
+			let event: Record<string, unknown>;
 			try {
-				event = JSON.parse(line);
+				const parsed: unknown = JSON.parse(line);
+				if (typeof parsed !== "object" || parsed === null) continue;
+				event = parsed as Record<string, unknown>;
 			} catch {
 				handoffFailures.push({
 					kind: "malformed-jsonl",
