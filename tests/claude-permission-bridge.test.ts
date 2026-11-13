@@ -144,7 +144,8 @@ test("shared policy classifies sensitive/outside paths and keeps choice semantic
 		const sensitive = classifyGuardrailRequest(
 			{ tool: "read", path: ".env" },
 			cwd,
-		)!;
+		);
+		assert.ok(sensitive);
 		assert.equal(sensitive.check?.reasonType, "sensitive");
 		assert.match(
 			renderGuardrailPrompt(sensitive),
@@ -158,7 +159,7 @@ test("shared policy classifies sensitive/outside paths and keeps choice semantic
 			classifyGuardrailRequest(
 				{ tool: "bash", command: "cat /etc/passwd" },
 				cwd,
-			)!.check?.reasonType,
+			)?.check?.reasonType,
 			"outside",
 		);
 		assert.deepEqual(applyGuardrailChoice("Allow this once", sensitive, cwd), {

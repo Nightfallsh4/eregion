@@ -124,7 +124,8 @@ test("workflow effort configuration supports role and phase overrides", (t) => {
 
 	const definition = loadWorkflowDefinitions(cwd).find(
 		(candidate) => candidate.id === "pbt-simple",
-	)!;
+	);
+	assert.ok(definition);
 	assert.deepEqual(definition.efforts, {
 		default: "low",
 		planner: "xhigh",

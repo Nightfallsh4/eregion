@@ -475,7 +475,8 @@ test("resuming PBT/DPBT retires earlier errors from the transcript but keeps his
 			const { ctx, getWidget, notices } = makeContext(cwd);
 			const { pi, renderers, messages } = makeAPI();
 			oneForAllExtension(pi);
-			const renderer = renderers.get("workflow-final-report")!;
+			const renderer = renderers.get("workflow-final-report");
+			assert.ok(renderer);
 			const theme = {
 				fg: (_color: string, text: string) => text,
 			} as Parameters<typeof renderer>[2];
@@ -504,7 +505,8 @@ test("resuming PBT/DPBT retires earlier errors from the transcript but keeps his
 			saveState(cwd, state, pi);
 			finishReport(pi, ctx, state);
 			assert.equal(notices.length, 0);
-			const report = messages.at(-1)!;
+			const report = messages.at(-1);
+			assert.ok(report);
 			const view = renderer(
 				{
 					role: "custom",
@@ -516,7 +518,8 @@ test("resuming PBT/DPBT retires earlier errors from the transcript but keeps his
 				},
 				{ expanded: false },
 				theme,
-			)!;
+			);
+			assert.ok(view);
 			assert.match(
 				view.render(120).join("\n"),
 				/Workflow (failed|max-iterations-reached)/,
@@ -556,7 +559,8 @@ test("resuming PBT/DPBT retires earlier errors from the transcript but keeps his
 			});
 			saveState(cwd, state, pi);
 			finishReport(pi, ctx, state);
-			const resumed = messages.at(-1)!;
+			const resumed = messages.at(-1);
+			assert.ok(resumed);
 			const success = renderer(
 				{
 					role: "custom",
@@ -568,7 +572,8 @@ test("resuming PBT/DPBT retires earlier errors from the transcript but keeps his
 				},
 				{ expanded: true },
 				theme,
-			)!;
+			);
+			assert.ok(success);
 			assert.match(success.render(120).join("\n"), /Workflow completed/);
 			assert.doesNotMatch(
 				success.render(120).join("\n"),
@@ -603,9 +608,11 @@ test("an idle Herdr child tab follows a maxed-out run when it resumes", async (t
 		state.runId,
 		"activity.jsonl",
 	);
+	const activityLogPath = state.activityLogPath;
+	assert.ok(activityLogPath);
 	Object.assign(ctx.sessionManager, {
 		getSessionFile: () =>
-			path.join(path.dirname(state.activityLogPath!), "build.jsonl"),
+			path.join(path.dirname(activityLogPath), "build.jsonl"),
 	});
 	const { pi } = makeAPI();
 	const hooks = new Map<string, (...args: any[]) => any>();
@@ -617,7 +624,7 @@ test("an idle Herdr child tab follows a maxed-out run when it resumes", async (t
 	oneForAllExtension(pi);
 	saveState(cwd, state, pi);
 	try {
-		await hooks.get("session_start")!({}, ctx);
+		await hooks.get("session_start")?.({}, ctx);
 		assert.match(getWidget().render(120).join("\n"), /max-iterations-reached/);
 		state.status = "running";
 		state.stopReason = undefined;
@@ -630,7 +637,7 @@ test("an idle Herdr child tab follows a maxed-out run when it resumes", async (t
 			/max-iterations-reached/,
 		);
 	} finally {
-		hooks.get("session_shutdown")!();
+		hooks.get("session_shutdown")?.();
 	}
 });
 
@@ -672,7 +679,7 @@ test("/pbt-lint-setup starts a visible, current-session quality-profile setup tu
 	const { ctx } = makeContext(cwd);
 	const { pi, commands, userMessages } = makeAPI();
 	oneForAllExtension(pi);
-	await commands.get("pbt-lint-setup")!.handler("", ctx);
+	await commands.get("pbt-lint-setup")?.handler("", ctx);
 	assert.equal(userMessages.length, 1);
 	assert.match(userMessages[0], /current session/);
 	assert.match(
@@ -691,28 +698,31 @@ test("/project-setup starts a visible framework-agnostic setup turn and rejects 
 	const { pi, commands, userMessages } = makeAPI();
 	oneForAllExtension(pi);
 
-	await commands.get("project-setup")!.handler("", ctx);
+	await commands.get("project-setup")?.handler("", ctx);
 	assert.equal(userMessages.length, 1);
 	assert.match(userMessages[0], /current session/i);
 	assert.match(userMessages[0], /initiali[sz]e Git/i);
 	assert.match(userMessages[0], /\.pi[\\/]quality\.json/);
 	assert.doesNotMatch(userMessages[0], /React|Vite|Express|Python/i);
 
-	await commands.get("project-setup")!.handler("Create a desktop timer.", ctx);
+	await commands.get("project-setup")?.handler("Create a desktop timer.", ctx);
 	assert.equal(userMessages.length, 2);
 	assert.match(userMessages[1], /Create a desktop timer\./);
 
-	await commands.get("project-setup")!.handler("--force", ctx);
+	await commands.get("project-setup")?.handler("--force", ctx);
 	assert.equal(userMessages.length, 2);
-	assert.equal(notices.at(-1)!.type, "warning");
-	assert.match(notices.at(-1)!.text, /Usage: \/project-setup \[description\]/);
+	assert.equal(notices.at(-1)?.type, "warning");
+	assert.match(
+		notices.at(-1)?.text ?? "",
+		/Usage: \/project-setup \[description\]/,
+	);
 });
 
 test("/doc starts a visible maintenance turn in its invoking session", async () => {
 	const { ctx } = makeContext();
 	const { pi, commands, messages, userMessages } = makeAPI();
 	oneForAllExtension(pi);
-	await commands.get("doc")!.handler("", ctx);
+	await commands.get("doc")?.handler("", ctx);
 	assert.equal(userMessages.length, 1);
 	assert.equal(messages.length, 0);
 	assert.match(userMessages[0], /project in the current working directory/i);
@@ -736,11 +746,14 @@ test("--docs requests the separate final documentation phase", async (t) => {
 	oneForAllExtension(pi);
 	// The missing lint configuration stops before any child starts, while the
 	// persisted state proves --docs was parsed as a final workflow phase.
-	await commands.get("pbt")!.handler("--docs document the feature", ctx);
+	await commands.get("pbt")?.handler("--docs document the feature", ctx);
 	const state = listStates(cwd)[0];
 	assert.equal(state.documentationRequested, true);
 	assert.equal(state.status, "failed");
-	assert.match(state.failureReason!, /quality configuration is not available/);
+	assert.match(
+		state.failureReason ?? "",
+		/quality configuration is not available/,
+	);
 });
 
 test("a session delivery failure does not fall back to raw stdout in the TUI", (t) => {
@@ -803,15 +816,15 @@ for (const [command, args, resume] of [
 		const { pi, commands, messages } = makeAPI();
 		oneForAllExtension(pi);
 		// Missing lint setup fails deterministically before any subagent starts.
-		await commands.get(command)!.handler(args, ctx);
+		await commands.get(command)?.handler(args, ctx);
 		const state = listStates(cwd)[0];
 		assert.equal(state.status, "failed");
 		assert.match(
-			state.failureReason!,
+			state.failureReason ?? "",
 			/quality configuration is not available/,
 		);
 		assert.equal(notices.filter((notice) => notice.type === "error").length, 0);
-		await commands.get(resume)!.handler(state.runId, ctx);
+		await commands.get(resume)?.handler(state.runId, ctx);
 		assert.equal(notices.filter((notice) => notice.type === "error").length, 0);
 		assert.equal(
 			messages.filter(
@@ -820,10 +833,10 @@ for (const [command, args, resume] of [
 			2,
 		);
 		assert.equal(log.mock.callCount(), 0);
-		await commands.get("pbt-status")!.handler(state.runId, ctx);
-		await commands.get("pbt-inspect")!.handler(state.runId, ctx);
+		await commands.get("pbt-status")?.handler(state.runId, ctx);
+		await commands.get("pbt-inspect")?.handler(state.runId, ctx);
 		assert.match(
-			messages.at(-1)!.content,
+			messages.at(-1)?.content ?? "",
 			/failure: .*quality configuration is not available/,
 		);
 		assert.equal(log.mock.callCount(), 0);
@@ -860,7 +873,8 @@ test("/pbt returns while its workflow runs so /pbt-stop can abort it", async (t)
 	// Force the child runner to use the controlled `pi` binary rather than
 	// recursively invoking this test file as Pi's executable.
 	process.argv[1] = path.join(cwd, "not-a-pi-entrypoint");
-	const started = commands.get("pbt")!.handler("keep running", ctx);
+	const started = commands.get("pbt")?.handler("keep running", ctx);
+	assert.ok(started);
 	const runId = listStates(cwd)[0]?.runId;
 	try {
 		const returnedPromptly = await Promise.race([
@@ -872,12 +886,13 @@ test("/pbt returns while its workflow runs so /pbt-stop can abort it", async (t)
 			true,
 			"/pbt must release the command loop while its workflow is active",
 		);
-		const running = listStates(cwd)[0]!;
+		const running = listStates(cwd)[0];
+		assert.ok(running);
 		assert.equal(running.status, "running");
-		await commands.get("pbt-stop")!.handler(running.runId, ctx);
-		assert.equal(listStates(cwd)[0]!.status, "aborted");
+		await commands.get("pbt-stop")?.handler(running.runId, ctx);
+		assert.equal(listStates(cwd)[0]?.status, "aborted");
 	} finally {
-		await commands.get("pbt-stop")!.handler("", ctx);
+		await commands.get("pbt-stop")?.handler("", ctx);
 		if (runId) await waitForWorkflowExit(runId);
 		await started;
 		if (previous.path === undefined) delete process.env.PATH;
@@ -966,10 +981,11 @@ for (const [command, workflowId] of [
 		const { pi, commands } = makeAPI();
 		oneForAllExtension(pi);
 		const [name, ...rest] = command.split(" ");
+		assert.ok(name);
 		await withProviderEnv(fakeVersionBinary(cwd), async () => {
 			await commands
-				.get(name!)!
-				.handler(
+				.get(name)
+				?.handler(
 					[
 						...rest,
 						"--provider",
@@ -989,7 +1005,8 @@ for (const [command, workflowId] of [
 			notices.filter((notice) => /Usage/.test(notice.text)),
 			[],
 		);
-		const state = listStates(cwd)[0]!;
+		const state = listStates(cwd)[0];
+		assert.ok(state);
 		assert.equal(state.workflowId, workflowId);
 		assert.equal(state.request, "add feature");
 		assert.equal(state.agentExecutors?.builder, "claude");
@@ -1008,14 +1025,15 @@ test("--pc selects Claude for every role and is stripped from a new workflow req
 	const { pi, commands } = makeAPI();
 	oneForAllExtension(pi);
 	await withProviderEnv(fakeVersionBinary(cwd), async () => {
-		await commands.get("pbt")!.handler("--pc add feature", ctx);
+		await commands.get("pbt")?.handler("--pc add feature", ctx);
 		await waitForTerminalWorkflow(cwd);
 	});
 	assert.deepEqual(
 		notices.filter((notice) => /Usage/.test(notice.text)),
 		[],
 	);
-	const state = listStates(cwd)[0]!;
+	const state = listStates(cwd)[0];
+	assert.ok(state);
 	assert.equal(state.request, "add feature");
 	assert.equal(state.agentExecutors?.planner, "claude");
 	assert.equal(state.agentExecutors?.tester, "claude");
@@ -1031,14 +1049,15 @@ test("provider flags coexist with --interactive and --docs", async (t) => {
 	oneForAllExtension(pi);
 	await withProviderEnv(fakeVersionBinary(cwd), async () => {
 		await commands
-			.get("pbt")!
-			.handler(
+			.get("pbt")
+			?.handler(
 				"--interactive --provider claude --provider-tester pi --docs add feature",
 				ctx,
 			);
 		await waitForTerminalWorkflow(cwd);
 	});
-	const state = listStates(cwd)[0]!;
+	const state = listStates(cwd)[0];
+	assert.ok(state);
 	assert.equal(state.interactive, true);
 	assert.equal(state.documentationRequested, true);
 	assert.equal(state.request, "add feature");
@@ -1064,10 +1083,10 @@ for (const [command, args] of [
 		const { ctx, notices } = makeContext(cwd);
 		const { pi, commands } = makeAPI();
 		oneForAllExtension(pi);
-		await commands.get(command)!.handler(args, ctx);
+		await commands.get(command)?.handler(args, ctx);
 		assert.equal(listStates(cwd).length, 0);
 		assert.match(
-			notices.at(-1)!.text,
+			notices.at(-1)?.text ?? "",
 			/Usage: .*--provider pi\|claude.*--provider-<role> pi\|claude/s,
 		);
 	});
@@ -1088,7 +1107,8 @@ test("pbt_start exposes provider and per-role provider parameters and applies th
 		tool,
 	) => tools.set((tool as { name: string }).name, tool);
 	oneForAllExtension(pi);
-	const tool = tools.get("pbt_start")!;
+	const tool = tools.get("pbt_start");
+	assert.ok(tool);
 	for (const key of [
 		"provider",
 		"providerDesigner",

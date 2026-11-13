@@ -78,7 +78,7 @@ export function buildFinalReport(state: WorkflowState): string {
 			(turn) => `- Claude phase turn: ${turn}`,
 		),
 		`- Stop reason: ${state.stopReason || "none"}`,
-		`- Required quality commands: ${state.qualityProfile?.required.length ? state.qualityProfile.required.map((name) => `${name}=${state.qualityProfile!.commands[name]}`).join(", ") : "not configured"}`,
+		`- Required quality commands: ${state.qualityProfile?.required.length ? state.qualityProfile.required.map((name) => `${name}=${state.qualityProfile?.commands[name]}`).join(", ") : "not configured"}`,
 		`- Issue ledger: ${state.issueLedger?.length ? state.issueLedger.map((entry) => `${entry.issue.id}=${entry.status} (${entry.attempts} attempt${entry.attempts === 1 ? "" : "s"})`).join(", ") : "none"}`,
 		...(reviewWorkflow
 			? [`- Reviewer commit: ${state.reviewCommitSha || "not verified"}`]

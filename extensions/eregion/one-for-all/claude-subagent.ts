@@ -208,7 +208,7 @@ function claudeGuardrailRequest(
 	const context = [
 		`Claude tool:   ${sanitizeText(control.toolName, 100)}`,
 		target
-			? `${mapping!.tool === "bash" ? "Command" : "Path"}:       ${sanitizeText(target)}`
+			? `${mapping?.tool === "bash" ? "Command" : "Path"}:       ${sanitizeText(target)}`
 			: `Input:         ${describeClaudeInput(input)}`,
 	];
 	return classified
@@ -364,16 +364,16 @@ async function runInteractiveClaudeSubagent(
 		result.claudePhaseTurnId = phaseTurnId;
 		result.onHandoffValidated = () => {
 			if (
-				options.claudeLifecycle!.get(phaseTurnId)?.state === "handoff-written"
+				options.claudeLifecycle?.get(phaseTurnId)?.state === "handoff-written"
 			) {
-				options.claudeLifecycle!.transition(phaseTurnId, "handoff-validated");
-				options.claudeLifecycle!.transition(phaseTurnId, "completed");
+				options.claudeLifecycle?.transition(phaseTurnId, "handoff-validated");
+				options.claudeLifecycle?.transition(phaseTurnId, "completed");
 			}
 		};
 		result.onHandoffFailed = (reason) => {
-			const turn = options.claudeLifecycle!.get(phaseTurnId);
+			const turn = options.claudeLifecycle?.get(phaseTurnId);
 			if (turn && !["completed", "failed", "stopped"].includes(turn.state))
-				options.claudeLifecycle!.transition(phaseTurnId, "failed", { reason });
+				options.claudeLifecycle?.transition(phaseTurnId, "failed", { reason });
 		};
 	};
 	if (prepared?.action === "recover") {
@@ -383,7 +383,7 @@ async function runInteractiveClaudeSubagent(
 				prepared.turn.handoffPath!,
 				prepared.turn.handoffNonce!,
 			);
-			options.claudeLifecycle!.transition(
+			options.claudeLifecycle?.transition(
 				prepared.turn.phaseTurnId,
 				"handoff-written",
 			);
@@ -394,7 +394,7 @@ async function runInteractiveClaudeSubagent(
 				? await herdrAgentGet(prepared.turn.herdrAgentName)
 				: undefined;
 			if (!agent) {
-				options.claudeLifecycle!.transition(
+				options.claudeLifecycle?.transition(
 					prepared.turn.phaseTurnId,
 					"stopped",
 					{
@@ -407,7 +407,7 @@ async function runInteractiveClaudeSubagent(
 				return result;
 			}
 			if (agent.agent_status === "blocked") {
-				options.claudeLifecycle!.transition(
+				options.claudeLifecycle?.transition(
 					prepared.turn.phaseTurnId,
 					"waiting-for-workspace-trust",
 				);
@@ -417,21 +417,21 @@ async function runInteractiveClaudeSubagent(
 					options.signal,
 				);
 			}
-			options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "working");
+			options.claudeLifecycle?.transition(prepared.turn.phaseTurnId, "working");
 			await new Promise((resolve) => setTimeout(resolve, 750));
 			try {
 				result.output = readClaudeInteractiveHandoff(
 					prepared.turn.handoffPath!,
 					prepared.turn.handoffNonce!,
 				);
-				options.claudeLifecycle!.transition(
+				options.claudeLifecycle?.transition(
 					prepared.turn.phaseTurnId,
 					"handoff-written",
 				);
 				result.exitCode = 0;
 				return result;
 			} catch (error) {
-				options.claudeLifecycle!.transition(
+				options.claudeLifecycle?.transition(
 					prepared.turn.phaseTurnId,
 					"stopped",
 					{ reason: error instanceof Error ? error.message : String(error) },
@@ -476,7 +476,7 @@ async function runInteractiveClaudeSubagent(
 	let tabId = options.execution.session?.herdrTabId;
 	let paneId = options.execution.session?.herdrPaneId;
 	if (phaseTurnId)
-		options.claudeLifecycle!.attachSession(phaseTurnId, {
+		options.claudeLifecycle?.attachSession(phaseTurnId, {
 			sessionId,
 			herdrAgentName: agentName,
 			handoffPath: artifacts.handoffPath,
@@ -497,7 +497,7 @@ async function runInteractiveClaudeSubagent(
 		};
 		options.onSession?.(record);
 		if (phaseTurnId)
-			options.claudeLifecycle!.attachSession(phaseTurnId, record);
+			options.claudeLifecycle?.attachSession(phaseTurnId, record);
 	};
 	try {
 		const args = [
@@ -549,12 +549,12 @@ async function runInteractiveClaudeSubagent(
 					}),
 			});
 		if (phaseTurnId)
-			options.claudeLifecycle!.transition(phaseTurnId, "Claude-started");
+			options.claudeLifecycle?.transition(phaseTurnId, "Claude-started");
 		checkpoint("running");
 		await herdrTabRename(tabId!, `⟳ ${label}`);
 		const task = `${options.task}\n\nWhen work is complete, atomically write exactly {"nonce":${JSON.stringify(artifacts.nonce)},"handoff":<your phase handoff JSON>} to ${artifacts.handoffPath}. Do not merely print the handoff.`;
 		if (phaseTurnId)
-			options.claudeLifecycle!.transition(
+			options.claudeLifecycle?.transition(
 				phaseTurnId,
 				"phase-prompt-submitted",
 			);
@@ -566,7 +566,7 @@ async function runInteractiveClaudeSubagent(
 		});
 		if (settled.agent_status === "blocked") {
 			if (phaseTurnId)
-				options.claudeLifecycle!.transition(
+				options.claudeLifecycle?.transition(
 					phaseTurnId,
 					"waiting-for-workspace-trust",
 				);
@@ -578,14 +578,14 @@ async function runInteractiveClaudeSubagent(
 			await waitForClaudeIdleAfterTrust(agentName, TIMEOUT_MS, options.signal);
 		}
 		if (phaseTurnId)
-			options.claudeLifecycle!.transition(phaseTurnId, "working");
+			options.claudeLifecycle?.transition(phaseTurnId, "working");
 		await new Promise((resolve) => setTimeout(resolve, 750));
 		result.output = readClaudeInteractiveHandoff(
 			artifacts.handoffPath,
 			artifacts.nonce,
 		);
 		if (phaseTurnId)
-			options.claudeLifecycle!.transition(phaseTurnId, "handoff-written");
+			options.claudeLifecycle?.transition(phaseTurnId, "handoff-written");
 		result.exitCode = 0;
 		checkpoint("completed");
 		await herdrTabRename(tabId!, `✓ ${label}`);
@@ -601,7 +601,7 @@ async function runInteractiveClaudeSubagent(
 			? options.claudeLifecycle?.get(phaseTurnId)
 			: undefined;
 		if (turn && !["completed", "failed", "stopped"].includes(turn.state))
-			options.claudeLifecycle!.transition(
+			options.claudeLifecycle?.transition(
 				phaseTurnId!,
 				options.signal.aborted ? "stopped" : "failed",
 				{ reason: result.errorMessage },
@@ -632,7 +632,7 @@ export async function runClaudeSubagent(
 		mode: "host-streamed",
 	});
 	if (prepared?.action === "recover") {
-		options.claudeLifecycle!.transition(prepared.turn.phaseTurnId, "stopped", {
+		options.claudeLifecycle?.transition(prepared.turn.phaseTurnId, "stopped", {
 			reason:
 				"Submitted host-streamed phase cannot be recovered after its parent process ended; prompt was not replayed",
 		});
@@ -669,7 +669,7 @@ export async function runClaudeSubagent(
 			? options.claudeLifecycle?.get(phaseTurnId)
 			: undefined;
 		if (turn && !["completed", "failed", "stopped"].includes(turn.state))
-			options.claudeLifecycle!.transition(phaseTurnId!, state, { reason });
+			options.claudeLifecycle?.transition(phaseTurnId!, state, { reason });
 	};
 	const updateSession = (status: AgentSessionRecord["status"]) => {
 		const record = {
@@ -684,11 +684,11 @@ export async function runClaudeSubagent(
 		};
 		options.onSession?.(record);
 		if (phaseTurnId)
-			options.claudeLifecycle!.attachSession(phaseTurnId, record);
+			options.claudeLifecycle?.attachSession(phaseTurnId, record);
 	};
 	if (phaseTurnId) {
-		options.claudeLifecycle!.attachSession(phaseTurnId, { sessionId });
-		options.claudeLifecycle!.transition(phaseTurnId, "Claude-started");
+		options.claudeLifecycle?.attachSession(phaseTurnId, { sessionId });
+		options.claudeLifecycle?.transition(phaseTurnId, "Claude-started");
 	}
 	visibleTerminal = await startVisibleClaudeMirror(
 		options,
@@ -702,8 +702,8 @@ export async function runClaudeSubagent(
 			? options.claudeLifecycle?.get(phaseTurnId)
 			: undefined;
 		if (turn?.state === "handoff-written") {
-			options.claudeLifecycle!.transition(phaseTurnId!, "handoff-validated");
-			options.claudeLifecycle!.transition(phaseTurnId!, "completed");
+			options.claudeLifecycle?.transition(phaseTurnId!, "handoff-validated");
+			options.claudeLifecycle?.transition(phaseTurnId!, "completed");
 		}
 	};
 	result.onHandoffFailed = (reason) => transitionTerminal("failed", reason);
@@ -785,9 +785,9 @@ export async function runClaudeSubagent(
 		const handleControl = async (control: ClaudeControlRequest) => {
 			if (
 				phaseTurnId &&
-				options.claudeLifecycle!.get(phaseTurnId)?.state === "working"
+				options.claudeLifecycle?.get(phaseTurnId)?.state === "working"
 			)
-				options.claudeLifecycle!.transition(
+				options.claudeLifecycle?.transition(
 					phaseTurnId,
 					"waiting-for-permission",
 				);
@@ -989,14 +989,14 @@ export async function runClaudeSubagent(
 				if (event.is_error)
 					result.errorMessage = event.result || "Claude Code returned an error";
 				else if (phaseTurnId) {
-					const turn = options.claudeLifecycle!.get(phaseTurnId);
+					const turn = options.claudeLifecycle?.get(phaseTurnId);
 					if (
 						turn &&
 						!["handoff-written", "handoff-validated", "completed"].includes(
 							turn.state,
 						)
 					)
-						options.claudeLifecycle!.transition(phaseTurnId, "handoff-written");
+						options.claudeLifecycle?.transition(phaseTurnId, "handoff-written");
 				}
 				child.stdin.end();
 			}
@@ -1044,11 +1044,11 @@ export async function runClaudeSubagent(
 		});
 		// Keep stdin open so control responses can be written; it is closed when the result arrives.
 		if (phaseTurnId) {
-			options.claudeLifecycle!.transition(
+			options.claudeLifecycle?.transition(
 				phaseTurnId,
 				"phase-prompt-submitted",
 			);
-			options.claudeLifecycle!.transition(phaseTurnId, "working");
+			options.claudeLifecycle?.transition(phaseTurnId, "working");
 		}
 		child.stdin.write(encodeClaudeUserPrompt(options.task));
 	});

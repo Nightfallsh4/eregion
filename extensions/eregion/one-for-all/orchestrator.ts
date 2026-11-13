@@ -140,8 +140,8 @@ export async function runWorkflow(
 	);
 	const planPaths = hasPersistedPlanPaths
 		? {
-				builderPlanPath: resumeState!.builderPlanPath!,
-				testerPlanPath: resumeState!.testerPlanPath!,
+				builderPlanPath: resumeState?.builderPlanPath!,
+				testerPlanPath: resumeState?.testerPlanPath!,
 			}
 		: reservePlanPaths(cwd, request);
 	// Keep the old variable as a Builder-facing compatibility alias until all
@@ -913,7 +913,7 @@ export async function runWorkflow(
 				if (
 					designHandoff &&
 					!designHandoff.artifacts.some(
-						(item) => item.path === state.design!.decisionPath,
+						(item) => item.path === state.design?.decisionPath,
 					)
 				)
 					designHandoff.artifacts.push({
@@ -1397,14 +1397,18 @@ export async function runWorkflow(
 						lintFixHandoff.iterationCycle = currentCycle;
 						validateAuthoringHandoff(lintFixHandoff);
 						state.handoffs.push(lintFixHandoff);
+						if (!testAuthorHandoff)
+							throw new Error(
+								"Test authoring handoff is required before lint repair",
+							);
 						testAuthorHandoff = {
 							...lintFixHandoff,
 							testStrategy:
-								lintFixHandoff.testStrategy || testAuthorHandoff!.testStrategy,
+								lintFixHandoff.testStrategy || testAuthorHandoff?.testStrategy,
 							artifacts: [
 								...new Map(
 									[
-										...testAuthorHandoff!.artifacts,
+										...testAuthorHandoff.artifacts,
 										...lintFixHandoff.artifacts,
 									].map((artifact) => [artifact.path, artifact]),
 								).values(),

@@ -236,10 +236,9 @@ test("headless/ephemeral children forward through their environment even without
 		"PBT · Phase: plan · Agent: planner",
 	);
 	process.env[GUARDRAIL_RELAY_ENV] = JSON.stringify(server.endpoint);
-	assert.match(
-		(await child(cwd, undefined, false).call())!.reason,
-		/rejected by user/,
-	);
+	const rejection = await child(cwd, undefined, false).call();
+	assert.ok(rejection?.reason);
+	assert.match(rejection.reason, /rejected by user/);
 });
 
 test("all grants and reject/stop keep their child-side scope and effects", async (t) => {
@@ -278,9 +277,13 @@ test("all grants and reject/stop keep their child-side scope and effects", async
 			.whitelist,
 		[join(cwd, ".env.global")],
 	);
-	assert.match((await agent.call(".env.reject"))!.reason, /rejected by user/);
+	const rejected = await agent.call(".env.reject");
+	assert.ok(rejected?.reason);
+	assert.match(rejected.reason, /rejected by user/);
 	assert.equal(agent.aborts, 0);
-	assert.match((await agent.call(".env.stop"))!.reason, /stopping execution/);
+	const stopped = await agent.call(".env.stop");
+	assert.ok(stopped?.reason);
+	assert.match(stopped.reason, /stopping execution/);
 	assert.equal(agent.aborts, 1);
 	assert.equal(prompts, 5);
 });
@@ -320,7 +323,7 @@ test("workflow abort cancels the active parent dialog and skips queued requests"
 	const ctx = parent((_title, _choices, options) => {
 		prompts++;
 		return new Promise((resolve) =>
-			options!.signal!.addEventListener(
+			options?.signal?.addEventListener(
 				"abort",
 				() => {
 					dismissed++;
@@ -351,7 +354,7 @@ test("child cancellation dismisses only its parent dialog", async (t) => {
 		parent((_title, _choices, options) => {
 			opened = true;
 			return new Promise((resolve) =>
-				options!.signal!.addEventListener(
+				options?.signal?.addEventListener(
 					"abort",
 					() => {
 						dismissed = true;
@@ -400,7 +403,9 @@ test("persistent sessions rebind to the new parent's relay; stale endpoints fail
 	);
 	assert.deepEqual(readGuardrailRelay(sessionPath), second.endpoint);
 	assert.notEqual(second.endpoint.token, first.endpoint.token);
-	assert.match((await agent.call())!.reason, /rejected by user/);
+	const rejection = await agent.call();
+	assert.ok(rejection?.reason);
+	assert.match(rejection.reason, /rejected by user/);
 	assert.equal(
 		await requestGuardrailPermission(
 			{ ...second.endpoint, token: first.endpoint.token },
@@ -496,10 +501,10 @@ for (const persistent of [false, true]) {
 		assert.equal(result.exitCode, 0, result.stderr);
 		assert.equal(result.output, "Allow this once");
 		assert.equal(prompts, 1);
-		if (sessionPath)
-			assert.equal(
-				existsSync(readGuardrailRelay(sessionPath)!.socketPath),
-				false,
-			);
+		if (sessionPath) {
+			const endpoint = readGuardrailRelay(sessionPath);
+			assert.ok(endpoint?.socketPath);
+			assert.equal(existsSync(endpoint.socketPath), false);
+		}
 	});
 }

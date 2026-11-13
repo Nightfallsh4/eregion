@@ -292,22 +292,22 @@ test("a Claude review is read-only first, then the same session finalizes the co
 	assert.equal(run.state.status, "completed", run.state.failureReason ?? "");
 	assert.equal(run.reviewerCalls.length, 2);
 	const [first, second] = run.reviewerCalls;
-	assert.equal(flag(first!.args, "--permission-mode"), "plan");
-	assert.ok(first!.args.includes("--session-id"));
-	assert.match(first!.task, /Do not (stage|commit)|must not commit/i);
-	assert.doesNotMatch(first!.task, /under the reviewer commit exception/);
-	assert.equal(flag(second!.args, "--permission-mode"), "manual");
+	assert.equal(flag(first?.args, "--permission-mode"), "plan");
+	assert.ok(first?.args.includes("--session-id"));
+	assert.match(first?.task, /Do not (stage|commit)|must not commit/i);
+	assert.doesNotMatch(first?.task, /under the reviewer commit exception/);
+	assert.equal(flag(second?.args, "--permission-mode"), "manual");
 	assert.equal(
-		flag(second!.args, "--resume"),
-		flag(first!.args, "--session-id"),
+		flag(second?.args, "--resume"),
+		flag(first?.args, "--session-id"),
 	);
-	assert.match(second!.task, /review-finalize/);
+	assert.match(second?.task, /review-finalize/);
 	assert.equal(
 		run.prompts.length,
 		1,
 		"the finalization commit goes through the visible permission bridge",
 	);
-	assert.match(run.prompts[0]!, /git commit/);
+	assert.match(run.prompts[0] ?? "", /git commit/);
 	assert.notEqual(run.head, run.baseline);
 	assert.equal(run.state.reviewCommitSha, run.head);
 	assert.deepEqual(

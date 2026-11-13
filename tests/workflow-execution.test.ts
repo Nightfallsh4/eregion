@@ -222,7 +222,8 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 			) as never,
 		);
 		assert.equal(first.exitCode, 0);
-		const sessionId = records[0]!.sessionId!;
+		const sessionId = records[0]?.sessionId;
+		assert.ok(sessionId);
 		assert.deepEqual(
 			records.map((record) => record.status),
 			["running", "completed"],
@@ -244,17 +245,17 @@ test("runSubagent dispatches Claude executions to the Claude runner, reports ses
 			) as never,
 		);
 		assert.equal(second.exitCode, 0);
-		assert.equal(records.at(-1)!.sessionId, sessionId);
+		assert.equal(records.at(-1)?.sessionId, sessionId);
 		const argv = fs
 			.readFileSync(calls, "utf8")
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line) as string[]);
-		assert.ok(argv[0]!.includes("--session-id"));
+		assert.ok(argv[0]?.includes("--session-id"));
 		assert.deepEqual(
-			argv[1]!.slice(
-				argv[1]!.indexOf("--resume"),
-				argv[1]!.indexOf("--resume") + 2,
+			argv[1]?.slice(
+				argv[1]?.indexOf("--resume"),
+				argv[1]?.indexOf("--resume") + 2,
 			),
 			["--resume", sessionId],
 		);
@@ -570,7 +571,8 @@ test("a configured Claude /b run persists its execution, reuses the Builder sess
 				permissionMode: "manual",
 			});
 			assert.equal(state.claudeCliVersion, "2.1.310-fake");
-			const persisted = loadState(directory, state.runId)!;
+			const persisted = loadState(directory, state.runId);
+			assert.ok(persisted);
 			const sessionId = persisted.agentSessions?.builder?.sessionId;
 			assert.ok(sessionId);
 			assert.equal(persisted.agentSessions?.builder?.status, "completed");
@@ -601,8 +603,8 @@ test("a configured Claude /b run persists its execution, reuses the Builder sess
 				.split("\n")
 				.map((line) => JSON.parse(line) as string[]);
 			assert.equal(argv.length, 2);
-			assert.ok(argv[1]!.includes("--resume"));
-			assert.equal(argv[1]![argv[1]!.indexOf("--resume") + 1], sessionId);
+			assert.ok(argv[1]?.includes("--resume"));
+			assert.equal(argv[1]?.[argv[1]?.indexOf("--resume") + 1], sessionId);
 			assert.match(summarizeState(resumed), /executors:.*builder=claude/);
 			assert.match(
 				summarizeState(resumed),
@@ -733,7 +735,8 @@ test("a configured Claude documentation phase runs through Claude and records it
 		agentExecutors: { documentation: "claude" },
 		claudeOptions: { documentation: { permissionMode: "manual" } },
 	} as unknown as WorkflowState;
-	fs.mkdirSync(path.dirname(state.activityLogPath!), { recursive: true });
+	assert.ok(state.activityLogPath);
+	fs.mkdirSync(path.dirname(state.activityLogPath), { recursive: true });
 	await withEnv(
 		{ CLAUDE_CODE_BIN: bin, CLAUDE_FAKE_PHASE: "documentation" },
 		async () => {
