@@ -244,6 +244,12 @@ export async function runBuildWorkflow(
 		saveState(cwd, state, pi);
 
 		const cycle = state.iterationCycle || 0;
+		const activityLogPath = state.activityLogPath;
+		if (!activityLogPath)
+			throw new Error("Just-build workflow requires an activity log path");
+		const maxLintRepairs = state.maxLintRepairs;
+		if (typeof maxLintRepairs !== "number")
+			throw new Error("Just-build workflow requires a lint repair limit");
 		const progress = (
 			phase: string,
 			agentName: SubagentRole = "builder",
@@ -258,7 +264,7 @@ export async function runBuildWorkflow(
 			claudeLifecycle,
 			permissionContext: ctx,
 			permissionWorkflow: "B",
-			activityLogPath: state.activityLogPath!,
+			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
 				appendProgress(cwd, state, event);
 				saveState(cwd, state, pi, false);
@@ -327,7 +333,7 @@ export async function runBuildWorkflow(
 			state.iteration = 1;
 		}
 
-		for (let attempt = 1; attempt <= state.maxLintRepairs! + 1; attempt++) {
+		for (let attempt = 1; attempt <= maxLintRepairs + 1; attempt++) {
 			if (controller.signal.aborted) throw new Error("Workflow aborted");
 			state.phase = "build quality";
 			state.status = "running";
@@ -398,7 +404,7 @@ export async function runBuildWorkflow(
 			}
 
 			const diagnostics = failed.map(renderQualityFailure).join("\n\n");
-			if (attempt > state.maxLintRepairs!) {
+			if (attempt > maxLintRepairs) {
 				throw new Error(
 					`Required project quality commands still fail after ${state.maxLintRepairs} repair attempt(s); just-build cannot complete.\n${diagnostics}`,
 				);

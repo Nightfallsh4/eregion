@@ -184,6 +184,9 @@ export async function runReviewWorkflow(
 			probeClaudeCli,
 		);
 	const baselineHead = gitHead(cwd);
+	const activityLogPath = state.activityLogPath;
+	if (!activityLogPath)
+		throw new Error("Review workflow requires an activity log path");
 	const subagentExecution = (role: SubagentRole) =>
 		executionForRole(state, role);
 	const claudeLifecycle = workflowClaudeLifecycle(cwd, state, pi);
@@ -202,7 +205,7 @@ export async function runReviewWorkflow(
 		claudeLifecycle,
 		permissionContext: ctx,
 		permissionWorkflow: useDesignReview ? "DPBR" : "PBR",
-		activityLogPath: state.activityLogPath!,
+		activityLogPath,
 		onProgress: (event: ProgressEvent) => {
 			appendProgress(cwd, state, event);
 			saveState(cwd, state, pi, false);

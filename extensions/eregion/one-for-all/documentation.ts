@@ -54,7 +54,10 @@ export async function runDocumentationPhase(
 	if (existing) return existing;
 
 	const prefix = workflowPrefix(state);
-	const runDir = path.dirname(state.activityLogPath!);
+	const activityLogPath = state.activityLogPath;
+	if (!activityLogPath)
+		throw new Error("Documentation requires an activity log path");
+	const runDir = path.dirname(activityLogPath);
 	const model =
 		state.agentModels?.documentation ||
 		resolveSubagentModels(ctx, models).documentation;
@@ -97,7 +100,7 @@ export async function runDocumentationPhase(
 		onOutput: (output) => updateUI(ctx, state, output),
 		agentName: "documentation",
 		phase: "documentation",
-		activityLogPath: state.activityLogPath!,
+		activityLogPath,
 		permissionContext: ctx,
 		permissionWorkflow: prefix.toUpperCase(),
 		execution: executionForRole(state, "documentation"),
