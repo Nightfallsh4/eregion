@@ -15,6 +15,18 @@ import { renderProfilePrompt } from "../agent-profiles/storage.js";
 
 const TIMEOUT_MS = 30 * 60_000;
 
+export function createClaudeProfilePrompt(options: { cwd: string; agentPath: string; role: string; directory: string }): { path: string; cleanup: () => void } {
+	const directory = fs.mkdtempSync(path.join(options.directory, ".agent-profile-"));
+	try {
+		const file = path.join(directory, path.basename(options.agentPath));
+		fs.writeFileSync(file, `${fs.readFileSync(options.agentPath, "utf8")}\n\n${renderProfilePrompt(options.cwd, options.role)}`, { mode: 0o600 });
+		return { path: file, cleanup: () => fs.rmSync(directory, { recursive: true, force: true }) };
+	} catch (error) {
+		fs.rmSync(directory, { recursive: true, force: true });
+		throw error;
+	}
+}
+
 export type ClaudePermissionContext = Parameters<typeof selectGuardrailPermission>[0];
 
 export interface ClaudeSubagentOptions {
@@ -254,8 +266,10 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		options.onSession?.(record);
 		if (phaseTurnId) options.claudeLifecycle!.attachSession(phaseTurnId, record);
 	};
+	let profilePrompt: ReturnType<typeof createClaudeProfilePrompt> | undefined;
 	try {
-		const args = ["--append-system-prompt-file", options.agentPath, "--settings", artifacts.settingsPath, "--permission-mode", options.execution.claude?.permissionMode || "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
+		profilePrompt = createClaudeProfilePrompt({ cwd: options.cwd, agentPath: options.agentPath, role: options.role || options.agentName, directory: runDirectory });
+		const args = ["--append-system-prompt-file", profilePrompt.path, "--settings", artifacts.settingsPath, "--permission-mode", options.execution.claude?.permissionMode || "manual", ...(options.execution.session?.sessionId ? ["--resume", sessionId] : ["--session-id", sessionId]), ...(options.execution.claude?.model ? ["--model", options.execution.claude.model] : []), ...(options.execution.claude?.effort ? ["--effort", options.execution.claude.effort] : [])];
 		const existing = await herdrAgentGet(agentName);
 		if (existing?.pane_id) {
 			tabId = existing.tab_id;
@@ -305,7 +319,7 @@ async function runInteractiveClaudeSubagent(options: ClaudeSubagentOptions): Pro
 		if (agentName) await herdrAgentInterrupt(agentName);
 		if (tabId) await herdrTabRename(tabId, `✗ ${label}`);
 		emit({ kind: "failed", message: result.errorMessage });
-	} finally { relay.close(); artifacts.cleanup(); }
+	} finally { profilePrompt?.cleanup(); relay.close(); artifacts.cleanup(); }
 	return result;
 }
 
@@ -355,13 +369,11 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 		}
 	};
 	result.onHandoffFailed = (reason) => transitionTerminal("failed", reason);
-	const profilePromptDir = fs.mkdtempSync(path.join(path.dirname(journalPath), ".agent-profile-"));
-	const profilePromptPath = path.join(profilePromptDir, path.basename(options.agentPath));
-	fs.writeFileSync(profilePromptPath, `${fs.readFileSync(options.agentPath, "utf8")}\n\n${renderProfilePrompt(options.cwd, options.role || options.agentName)}`, { mode: 0o600 });
-	const args = buildClaudeSubagentArgs({ agentPath: profilePromptPath, taskSchema: phaseHandoffJsonSchema(), sessionId, resume: Boolean(options.execution.session?.sessionId), claude: options.execution.claude });
+	const profilePrompt = createClaudeProfilePrompt({ cwd: options.cwd, agentPath: options.agentPath, role: options.role || options.agentName, directory: path.dirname(journalPath) });
+	const args = buildClaudeSubagentArgs({ agentPath: profilePrompt.path, taskSchema: phaseHandoffJsonSchema(), sessionId, resume: Boolean(options.execution.session?.sessionId), claude: options.execution.claude });
 	await new Promise<void>((resolve) => {
 		const child = spawn(claudeBinary(), args, { cwd: options.cwd, shell: false, stdio: ["pipe", "pipe", "pipe"] });
-		child.once("close", () => fs.rmSync(profilePromptDir, { recursive: true, force: true }));
+		child.once("close", () => profilePrompt.cleanup());
 		let stdout = "";
 		let finished = false;
 		let timedOut = false;

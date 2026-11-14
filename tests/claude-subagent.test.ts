@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { buildClaudeSubagentArgs, runClaudeSubagent } from "../extensions/eregion/one-for-all/claude-subagent.js";
+import { buildClaudeSubagentArgs, createClaudeProfilePrompt, runClaudeSubagent } from "../extensions/eregion/one-for-all/claude-subagent.js";
 import { createClaudePhaseLifecycle } from "../extensions/eregion/one-for-all/claude-phase-lifecycle.js";
 import { requireHandoff } from "../extensions/eregion/one-for-all/handoffs.js";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
@@ -39,6 +39,20 @@ function options(cwd: string, sessionId?: string) {
 		},
 	};
 }
+
+test("creates a private role prompt usable by interactive and streamed children and cleans it up", (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "claude-profile-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+	const agentPath = path.join(cwd, "builder.md");
+	fs.writeFileSync(agentPath, "Builder agent instructions");
+	const artifact = createClaudeProfilePrompt({ cwd, agentPath, role: "builder", directory: cwd });
+	const text = fs.readFileSync(artifact.path, "utf8");
+	assert.match(text, /Builder agent instructions/);
+	assert.match(text, /Eregion role profile: builder/);
+	assert.match(text, /not protected by Pi's runtime MCP gate/);
+	artifact.cleanup();
+	assert.equal(fs.existsSync(artifact.path), false);
+});
 
 test("builds a foreground streamed Claude invocation without unsafe switches", () => {
 	const args = buildClaudeSubagentArgs({
