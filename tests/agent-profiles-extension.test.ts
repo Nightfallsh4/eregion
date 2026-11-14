@@ -56,6 +56,19 @@ test("package entrypoint reserves agent-profiles under the collision policy", (t
 	assert.ok(!missingPackageExtensionNames(root).includes("agent-profiles"));
 });
 
+test("switching profiles restores a previously hidden allowed MCP tool", async () => {
+	const pi = fakePi();
+	let active = ["read", "mcp__context7__query_docs"];
+	pi.getActiveTools = () => [...active];
+	pi.setActiveTools = (tools: string[]) => { active = tools; };
+	registerAgentProfiles(pi as never);
+	const ctx = { cwd: process.cwd(), isProjectTrusted: () => true, ui: { setStatus() {}, notify() {} }, sessionManager: { getBranch: () => [] } };
+	await pi.handlers.get("session_start")![0]({}, ctx);
+	assert.deepEqual(active, ["read"]);
+	await pi.commands.get("swa").handler("get-docs", ctx);
+	assert.ok(active.includes("mcp__context7__query_docs"));
+});
+
 test("before_agent_start filters profile skills and blocks unassigned MCP calls", async () => {
 	const pi = fakePi();
 	registerAgentProfiles(pi as never);

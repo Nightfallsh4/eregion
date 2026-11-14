@@ -7,6 +7,7 @@ import { runCreateAgentWizard, showAgentProfiles } from "./ui.js";
 export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	let resolved: ResolvedProfiles | undefined;
 	let selected = "general";
+	const profileHiddenTools = new Set<string>();
 
 	function refresh(ctx: any): void {
 		resolved = resolveProfiles(ctx.cwd, { globalDirectory: process.env.PI_CODING_AGENT_DIR || `${process.env.HOME || process.cwd()}/.pi/agent`, configDirectory: ".pi", projectTrusted: ctx.isProjectTrusted?.() === true });
@@ -19,7 +20,12 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	}
 	function applyTools(): void {
 		if (!resolved) return;
-		pi.setActiveTools(filterDirectMcpTools(pi.getActiveTools(), profile()));
+		const active = pi.getActiveTools();
+		const candidates = [...new Set([...active, ...profileHiddenTools])];
+		const allowed = filterDirectMcpTools(candidates, profile());
+		profileHiddenTools.clear();
+		for (const name of candidates) if (!allowed.includes(name)) profileHiddenTools.add(name);
+		pi.setActiveTools(allowed);
 	}
 	function switchProfile(name: string, ctx: any): boolean {
 		if (!resolved?.profiles.has(name)) return false;
