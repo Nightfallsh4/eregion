@@ -26,6 +26,7 @@ export function isAllowedMcpCall(toolName: string, input: unknown, profile: Pick
 	if (resourceServer) return allowedServer(resourceServer, profile);
 	if (/^(?:list_mcp_resources|list_mcp_resource_templates|read_mcp_resource)$/.test(toolName)) return false;
 	const server = mcpServerForTool(toolName);
+	if (!server && toolName.startsWith("mcp__")) return false;
 	return allowedServer(server, profile);
 }
 

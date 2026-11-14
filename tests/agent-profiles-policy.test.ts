@@ -23,6 +23,7 @@ test("denies unassigned direct, nested, and resource MCP calls", () => {
 	assert.equal(isAllowedMcpCall("read_mcp_resource", { server: "github", uri: "docs://x" }, profile), false);
 	assert.equal(isAllowedMcpCall("read_mcp_resource", { server: "context7", uri: "docs://x" }, profile), true);
 	assert.equal(isAllowedMcpCall("read", {}, profile), undefined);
+	assert.equal(isAllowedMcpCall("mcp__broken", {}, profile), false);
 });
 
 test("removes only unassigned direct MCP tools", () => {
