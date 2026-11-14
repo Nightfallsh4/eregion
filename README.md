@@ -458,9 +458,10 @@ pi update git:github.com/Nightfallsh4/eregion
 The package uses only pi-provided peer dependencies. Extensions execute with
 full system access; review code before installing a GitHub copy.
 
-## Agent profiles
+## Agent profiles (experimental)
 
-Profiles scope the skills and MCP servers advertised to an Eregion assistant;
+The profile-management UI and runtime enforcement are incomplete; do not rely on
+profiles as a security boundary. Profiles scope the skills and MCP servers advertised to an Eregion assistant;
 they do not install capabilities or sandbox shell/file access. Built-in role
 profiles include `planner`, `builder`, `tester`, `reviewer`, `designer`,
 `documentation`, and `get-docs` (the latter receives Context7). Definitions
@@ -468,10 +469,8 @@ live globally in `~/.pi/agent/agent-profiles.json` or per project in
 `.pi/agent-profiles.json`; a project definition overrides a same-named global
 one, while shared grants from both scopes combine.
 
-Use `/create-agent <lowercase-name> <responsibility>` to add a project profile,
+Use `/create-agent` to create a profile interactively, or `/create-agent <lowercase-name> <responsibility>` to supply its name and role,
 `/switch-agent <name>` (or `/swa`) to select it for the current session, and
 `/list-agents` (or `/la`) to inspect effective sources and assignments. The
 selection is session-scoped; profile definitions persist. Workflow children use
-their own canonical role profiles. Pi enforces assigned MCP access for Pi
-children, but Claude Code children receive the policy as instructions only, not
-a Pi runtime sandbox.
+their own canonical role profiles. MCP enforcement is still under development. Headless Claude Code receives profile instructions, not a Pi runtime sandbox; interactive Claude integration remains incomplete.

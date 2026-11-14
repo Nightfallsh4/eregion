@@ -731,7 +731,8 @@ orchestrator and subagents — if you keep it, the existing agent definitions
 Each workflow child resolves its own role profile (`designer`, `planner`,
 `builder`, `tester`, `reviewer`, `documentation`, or `get-docs`) rather than
 inheriting the invoking assistant's profile. Pi and Herdr Pi children receive
-`--agent-profile <role>`, which filters advertised skills and enforces assigned
-MCP servers. Claude Code receives the role prompt and capability summary, but
-cannot be subject to Pi's runtime MCP tool gate; it remains governed by its own
-permission bridge and the supplied instructions.
+`--agent-profile <role>`. Headless Claude Code receives a role prompt and
+capability summary; interactive Claude integration remains incomplete. Claude
+Code cannot be subject to Pi's runtime MCP tool gate and remains governed by its
+own permission bridge and supplied instructions. The profile gate is still
+under development and should not be relied on as a security boundary.
