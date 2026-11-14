@@ -355,12 +355,13 @@ export async function runClaudeSubagent(options: ClaudeSubagentOptions): Promise
 		}
 	};
 	result.onHandoffFailed = (reason) => transitionTerminal("failed", reason);
-	const profilePromptPath = path.join(path.dirname(journalPath), `.agent-profile-${randomUUID()}.md`);
+	const profilePromptDir = fs.mkdtempSync(path.join(path.dirname(journalPath), ".agent-profile-"));
+	const profilePromptPath = path.join(profilePromptDir, path.basename(options.agentPath));
 	fs.writeFileSync(profilePromptPath, `${fs.readFileSync(options.agentPath, "utf8")}\n\n${renderProfilePrompt(options.cwd, options.role || options.agentName)}`, { mode: 0o600 });
 	const args = buildClaudeSubagentArgs({ agentPath: profilePromptPath, taskSchema: phaseHandoffJsonSchema(), sessionId, resume: Boolean(options.execution.session?.sessionId), claude: options.execution.claude });
 	await new Promise<void>((resolve) => {
 		const child = spawn(claudeBinary(), args, { cwd: options.cwd, shell: false, stdio: ["pipe", "pipe", "pipe"] });
-		child.once("close", () => fs.rmSync(profilePromptPath, { force: true }));
+		child.once("close", () => fs.rmSync(profilePromptDir, { recursive: true, force: true }));
 		let stdout = "";
 		let finished = false;
 		let timedOut = false;
