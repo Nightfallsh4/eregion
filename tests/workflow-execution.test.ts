@@ -13,6 +13,7 @@ import {
 	type WorkflowDefinition,
 } from "../extensions/eregion/one-for-all/workflows.js";
 import type { WorkflowState } from "../extensions/eregion/one-for-all/types.js";
+import type { AgentSessionRecord } from "../extensions/eregion/one-for-all/execution.js";
 
 const roles = [
 	"designer",
@@ -308,7 +309,7 @@ esac
 `,
 	);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
-	const records: any[] = [];
+	const records: AgentSessionRecord[] = [];
 	const lifecycleState = {
 		workflowName: "b",
 		request: "r",
@@ -347,7 +348,7 @@ esac
 							signal: new AbortController().signal,
 							ui: { select: async () => "Reject" },
 						},
-						onSession: (record: unknown) => records.push(record),
+						onSession: (record: AgentSessionRecord) => records.push(record),
 						claudeLifecycle: lifecycle,
 					},
 				) as never,
@@ -359,6 +360,7 @@ esac
 			assert.equal(turn?.handoffNonce?.length, 36);
 			assert.equal(first.exitCode, 0);
 			const session = records.at(-1);
+			assert.ok(session);
 			assert.equal(session.herdrTabId, "claude-tab");
 			const second = await runSubagent(
 				subagentOptions(
@@ -375,7 +377,7 @@ esac
 							signal: new AbortController().signal,
 							ui: { select: async () => "Reject" },
 						},
-						onSession: (record: unknown) => records.push(record),
+						onSession: (record: AgentSessionRecord) => records.push(record),
 					},
 				) as never,
 			);
@@ -440,7 +442,7 @@ console.log(JSON.stringify({ result: { agent } }));
 `,
 	);
 	fs.chmodSync(path.join(herdrBin, "herdr"), 0o755);
-	const records: any[] = [];
+	const records: AgentSessionRecord[] = [];
 	const titles: string[] = [];
 	const permissionContext = {
 		hasUI: true,
@@ -455,7 +457,7 @@ console.log(JSON.stringify({ result: { agent } }));
 	const extra = {
 		tui: { runId: "run-live-reuse", agentKey: "builder", tabLabel: "builder" },
 		permissionContext,
-		onSession: (record: unknown) => records.push(record),
+		onSession: (record: AgentSessionRecord) => records.push(record),
 	};
 	await withEnv(
 		{ CLAUDE_CODE_BIN: bin, PATH: `${herdrBin}:${process.env.PATH}` },
@@ -503,7 +505,9 @@ console.log(JSON.stringify({ result: { agent } }));
 		),
 		["allow", "allow"],
 	);
-	assert.equal(records[0].sessionId, records.at(-1).sessionId);
+	assert.ok(records[0]);
+	assert.ok(records.at(-1));
+	assert.equal(records[0].sessionId, records.at(-1)?.sessionId);
 });
 
 function stubContext(cwd: string) {

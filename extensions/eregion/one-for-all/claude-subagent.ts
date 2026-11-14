@@ -105,7 +105,8 @@ const CLAUDE_TOOLS: Record<string, { tool: GuardrailTool; keys: string[] }> = {
 	Bash: { tool: "bash", keys: ["command"] },
 };
 
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]+/g;
+const CONTROL_CHARACTER_PATTERN = "[\\u0000-\\u001f\\u007f]+";
+const CONTROL_CHARACTERS = new RegExp(CONTROL_CHARACTER_PATTERN, "g");
 
 function sanitizeText(value: string, max = 500): string {
 	const clean = value.replace(CONTROL_CHARACTERS, " ");

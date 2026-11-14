@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import type { ExtensionContext } from "@mariozechner/pi-coding-agent";
 import {
 	getSubagentEffort,
 	getSubagentModel,
@@ -60,7 +61,7 @@ test("Get-Docs model and effort environment overrides take precedence", () => {
 			getAvailable: () => [{ provider: "test", id: "fallback" }],
 		},
 		cwd: os.tmpdir(),
-	} as any;
+	} as unknown as ExtensionContext;
 	try {
 		process.env[modelKey] = "context7/docs-model";
 		process.env[effortKey] = "max";

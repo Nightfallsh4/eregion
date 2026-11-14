@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
-import { runClaudeSubagent } from "../extensions/eregion/one-for-all/claude-subagent.js";
+import {
+	runClaudeSubagent,
+	type ClaudeSubagentOptions,
+} from "../extensions/eregion/one-for-all/claude-subagent.js";
+import type { ProgressEvent } from "../extensions/eregion/one-for-all/types.js";
 import {
 	applyGuardrailChoice,
 	classifyGuardrailRequest,
@@ -62,21 +66,38 @@ const request = (
 	request: { subtype, tool_name, input },
 });
 
-function run(cwd: string, ctx: unknown, extra: Record<string, unknown> = {}) {
+type TestContextPicker = {
+	pick: (
+		title: string,
+		choices: string[],
+		opts: { signal: AbortSignal },
+	) => string | undefined | Promise<string | undefined>;
+	hasUI?: boolean;
+};
+
+function run(
+	cwd: string,
+	ctx: TestContextPicker | undefined,
+	extra: Partial<ClaudeSubagentOptions> = {},
+) {
 	const prompts: string[] = [];
 	const controller = new AbortController();
-	const events: any[] = [];
+	const events: ProgressEvent[] = [];
 	const wrapped =
 		ctx === undefined
 			? undefined
 			: {
 					hasUI: true,
 					signal: controller.signal,
-					...(ctx as any),
+					...ctx,
 					ui: {
-						select: async (title: string, choices: string[], opts: unknown) => {
+						select: async (
+							title: string,
+							choices: string[],
+							opts: { signal: AbortSignal },
+						) => {
 							prompts.push(title);
-							return (ctx as any).pick(title, choices, opts);
+							return ctx.pick(title, choices, opts);
 						},
 					},
 				};
@@ -88,21 +109,21 @@ function run(cwd: string, ctx: unknown, extra: Record<string, unknown> = {}) {
 		agentName: "builder",
 		phase: "build",
 		activityLogPath: path.join(cwd, "activity.jsonl"),
-		onProgress: (event: unknown) => events.push(event),
+		onProgress: (event: ProgressEvent) => events.push(event),
 		execution: { executor: "claude", claude: { permissionMode: "manual" } },
-		permissionContext: wrapped,
+		permissionContext: wrapped as ClaudeSubagentOptions["permissionContext"],
 		permissionWorkflow: "PBT run",
 		...extra,
-	} as any);
+	});
 	return { promise, prompts, controller, events };
 }
 
-const handoff = (output: string): any[] =>
+const handoff = (output: string): { id: string; behavior: string }[] =>
 	JSON.parse(JSON.parse(output).summary);
 
 test("protocol adapter parses can_use_tool frames and encodes exact allow/deny responses", () => {
 	const parsed = parseClaudeControlRequest(
-		request("r1", "Bash", { command: "ls" }) as any,
+		request("r1", "Bash", { command: "ls" }),
 	);
 	assert.deepEqual(parsed, {
 		requestId: "r1",
@@ -110,10 +131,7 @@ test("protocol adapter parses can_use_tool frames and encodes exact allow/deny r
 		toolName: "Bash",
 		input: { command: "ls" },
 	});
-	assert.equal(
-		parseClaudeControlRequest({ type: "assistant" } as any),
-		undefined,
-	);
+	assert.equal(parseClaudeControlRequest({ type: "assistant" }), undefined);
 	assert.deepEqual(
 		JSON.parse(
 			encodeClaudeControlResponse("r1", {

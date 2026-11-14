@@ -14,7 +14,8 @@ const TERMINAL_STATES = new Set<ClaudePhaseTurnState>([
 ]);
 const MAX_REASON_LENGTH = 512;
 const _MAX_RETRY_HISTORY = 10;
-const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]+/g;
+const CONTROL_CHARACTER_PATTERN = "[\\u0000-\\u001f\\u007f]+";
+const CONTROL_CHARACTERS = new RegExp(CONTROL_CHARACTER_PATTERN, "g");
 
 const TRANSITIONS: Readonly<
 	Record<ClaudePhaseTurnState, readonly ClaudePhaseTurnState[]>

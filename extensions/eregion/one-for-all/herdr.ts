@@ -51,12 +51,12 @@ function asPayload(value: unknown): HerdrPayload | undefined {
 		: undefined;
 }
 
-function responseResult(response: HerdrPayload): HerdrPayload | undefined {
-	return asPayload(response.result);
+function responseResult(response: unknown): HerdrPayload | undefined {
+	return asPayload(asPayload(response)?.result);
 }
 
 export function herdrResponseList(
-	response: HerdrPayload,
+	response: unknown,
 	key: string,
 ): HerdrPayload[] {
 	const list = responseResult(response)?.[key];
@@ -67,7 +67,7 @@ export function herdrResponseList(
 		: [];
 }
 
-function responseAgent(response: HerdrPayload): HerdrAgentInfo | undefined {
+function responseAgent(response: unknown): HerdrAgentInfo | undefined {
 	const agent = responseResult(response)?.agent;
 	const payload = asPayload(agent);
 	if (!payload) return undefined;
@@ -114,7 +114,7 @@ function parseErrorPayload(text: string): { message: string; code?: string } {
 export function herdrCommand(
 	args: string[],
 	options: { signal?: AbortSignal; killAfterMs?: number } = {},
-): Promise<HerdrPayload> {
+): Promise<unknown> {
 	return new Promise((resolve, reject) => {
 		const child = spawn("herdr", args, {
 			shell: false,
@@ -168,18 +168,9 @@ export function herdrCommand(
 			options.signal?.removeEventListener("abort", onAbort);
 			if (code === 0) {
 				try {
-					const payload = asPayload(JSON.parse(stdout));
-					if (!payload)
-						throw new Error("Herdr command returned a non-object JSON payload");
-					resolve(payload);
-				} catch (error) {
-					reject(
-						new HerdrError(
-							error instanceof Error
-								? error.message
-								: "Herdr command returned invalid JSON",
-						),
-					);
+					resolve(JSON.parse(stdout));
+				} catch {
+					resolve(stdout);
 				}
 				return;
 			}

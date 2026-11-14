@@ -34,9 +34,12 @@ const diagnostics =
 	"\x1b[31mProvider failed\x1b[0m\r\n\x1b]0;unwanted title\x07\x1b[2J" +
 	"Compiler error: 界界 🚨 — a long diagnostic\n".repeat(2_000) +
 	"LAST_DIAGNOSTIC";
-const CONTROL_CHARACTERS = /[\x00-\x1f\x7f-\x9f]/;
-const SGR_RESET = /\x1b\[0m/g;
-const TERMINAL_CONTROL_CHARACTERS = /\x1b|\x07|\r/;
+const CONTROL_PATTERN = "[\\x00-\\x1f\\x7f-\\x9f]";
+const SGR_PATTERN = "\\x1b\\[0m";
+const TERMINAL_PATTERN = "\\x1b|\\x07|\\r";
+const CONTROL_CHARACTERS = new RegExp(CONTROL_PATTERN);
+const SGR_RESET = new RegExp(SGR_PATTERN, "g");
+const TERMINAL_CONTROL_CHARACTERS = new RegExp(TERMINAL_PATTERN);
 
 type Widget = { render(width: number): string[]; invalidate(): void };
 type Command = {
