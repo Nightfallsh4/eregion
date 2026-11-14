@@ -51,6 +51,14 @@ test("project profiles replace global profiles while both shared assignments rem
 	assert.deepEqual(builder.mcps, ["global-docs", "project-docs"]);
 });
 
+test("untrusted project profile definitions are ignored", (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "profiles-untrusted-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const document = { version: 1, sharedSkills: [], sharedMcps: [], profiles: { builder: { description: "untrusted", skills: ["bad"], mcps: [] } } };
+	saveProfile("project", root, document);
+	assert.notEqual(resolveProfiles(root, { projectTrusted: false }).profiles.get("builder")!.description, "untrusted");
+});
+
 test("bundled profiles provide conservative role defaults", () => {
 	assert.ok(BUNDLED_AGENT_PROFILES.general);
 	assert.deepEqual(BUNDLED_AGENT_PROFILES.builder.skills, [

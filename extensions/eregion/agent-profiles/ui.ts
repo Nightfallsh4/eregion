@@ -24,16 +24,42 @@ export function saveCustomProfile(options: { cwd: string; scope: ProfileScope; n
 	saveProfile(options.scope, options.cwd, document, { globalDirectory: options.globalDirectory });
 }
 
-/** Minimal interactive adapter: robust terminals receive explicit command arguments rather than an opaque modal. */
 export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, args = ""): Promise<string> {
-	const [name = "", ...descriptionParts] = args.split(/\s+/);
-	const description = descriptionParts.join(" ").trim();
-	if (!name || !description) throw new Error("Usage: /create-agent <lowercase-name> <responsibility>. Use profile files for advanced capability assignments.");
-	const scope: ProfileScope = "project";
-	if (ctx.isTrusted === false) throw new Error("Cannot save a project profile until the project is trusted.");
+	const [argName = "", ...descriptionParts] = args.trim().split(/\s+/);
+	let name = argName;
+	let description = descriptionParts.join(" ").trim();
+	let prompt: string | undefined;
+	let skills: string[] = [];
+	let mcps: string[] = [];
+	let scope: ProfileScope = "project";
+	if (ctx.hasUI) {
+		name = (name || await ctx.ui.input("Agent name (lowercase, hyphens)"))?.trim();
+		if (!name) throw new Error("Agent creation cancelled.");
+		const problem = validateProfileName(name);
+		if (problem) throw new Error(problem);
+		description = (description || await ctx.ui.input("Agent responsibility"))?.trim();
+		if (!description) throw new Error("Agent creation cancelled.");
+		prompt = await ctx.ui.editor("Review the agent prompt", buildCustomProfilePrompt(name, description));
+		if (prompt === undefined) throw new Error("Agent creation cancelled.");
+		const skillText = await ctx.ui.input("Assigned skills (comma-separated; empty for none)", "");
+		if (skillText === undefined) throw new Error("Agent creation cancelled.");
+		const mcpText = await ctx.ui.input("Assigned MCP servers (comma-separated; empty for none)", "");
+		if (mcpText === undefined) throw new Error("Agent creation cancelled.");
+		skills = skillText.split(",").map((x: string) => x.trim()).filter(Boolean);
+		mcps = mcpText.split(",").map((x: string) => x.trim()).filter(Boolean);
+		const selected = await ctx.ui.select("Save profile scope", ["project", "global"]);
+		if (selected !== "project" && selected !== "global") throw new Error("Agent creation cancelled.");
+		scope = selected;
+	}
+	if (!name || !description) throw new Error("Usage: /create-agent <lowercase-name> <responsibility>");
+	if (scope === "project" && !ctx.isProjectTrusted?.()) throw new Error("Cannot save a project profile until the project is trusted.");
 	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
-	if (Object.hasOwn(existing.profiles, name)) throw new Error(`Project profile '${name}' already exists; it was not overwritten.`);
-	saveCustomProfile({ cwd: ctx.cwd, scope, name, description, existing });
+	if (Object.hasOwn(existing.profiles, name) && (!ctx.hasUI || !await ctx.ui.confirm("Replace profile?", `Replace ${name} in ${scope} scope?`))) throw new Error(`Profile '${name}' was not overwritten.`);
+	const document = structuredClone(existing);
+	document.profiles[name] = { description, systemPrompt: prompt ?? buildCustomProfilePrompt(name, description), skills: [...new Set(skills)], mcps: [...new Set(mcps)] };
+	const problem = validateProfileName(name);
+	if (problem) throw new Error(problem);
+	saveProfile(scope, ctx.cwd, document, { globalDirectory: state.layers.global.path.replace(/[/\\]agent-profiles\.json$/, "") });
 	return name;
 }
 

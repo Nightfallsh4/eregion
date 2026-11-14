@@ -18,6 +18,7 @@ const PROFILE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export interface ProfileStorageOptions {
 	globalDirectory?: string;
 	configDirectory?: string;
+	projectTrusted?: boolean;
 }
 
 export interface ProfilePaths {
@@ -108,7 +109,7 @@ export function loadProfileLayers(cwd: string, options: ProfileStorageOptions = 
 	const diagnostics: string[] = [];
 	return {
 		global: readLayer("global", paths.global, diagnostics),
-		project: readLayer("project", paths.project, diagnostics),
+		project: options.projectTrusted === false ? { scope: "project", path: paths.project } : readLayer("project", paths.project, diagnostics),
 		diagnostics,
 	};
 }

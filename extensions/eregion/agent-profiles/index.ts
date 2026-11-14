@@ -9,7 +9,7 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	let selected = "general";
 
 	function refresh(ctx: any): void {
-		resolved = resolveProfiles(ctx.cwd, { globalDirectory: process.env.PI_CODING_AGENT_DIR || `${process.env.HOME || process.cwd()}/.pi/agent`, configDirectory: ".pi" });
+		resolved = resolveProfiles(ctx.cwd, { globalDirectory: process.env.PI_CODING_AGENT_DIR || `${process.env.HOME || process.cwd()}/.pi/agent`, configDirectory: ".pi", projectTrusted: ctx.isProjectTrusted?.() === true });
 		selected = restoreSelectedProfile(ctx.sessionManager?.getBranch?.() || [], resolved.profiles, typeof pi.getFlag("agent-profile") === "string" ? pi.getFlag("agent-profile") as string : undefined);
 		applyTools();
 		ctx.ui?.setStatus?.("agent-profile", `agent:${selected}`);

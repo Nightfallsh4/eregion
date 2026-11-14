@@ -6,6 +6,8 @@ import { test } from "node:test";
 
 const { default: registerAgentProfiles } = await import("../extensions/eregion/agent-profiles/index.ts");
 const { missingPackageExtensionNames } = await import("../extensions/eregion/resources.ts");
+const { runCreateAgentWizard } = await import("../extensions/eregion/agent-profiles/ui.ts");
+const { resolveProfiles } = await import("../extensions/eregion/agent-profiles/storage.ts");
 
 function fakePi() {
 	const handlers = new Map<string, Function[]>();
@@ -24,6 +26,19 @@ function fakePi() {
 		appendEntry() {},
 	};
 }
+
+test("interactive creation reviews a prompt and saves selected skills and MCPs", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-wizard-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const answers = ["release-manager", "Coordinates releases", "writing-plans", "context7"];
+	const ctx = { cwd: root, hasUI: true, isProjectTrusted: () => true, ui: { input: async () => answers.shift(), editor: async () => "Reviewed role prompt", select: async () => "project", confirm: async () => true } };
+	const state = resolveProfiles(root, { globalDirectory: path.join(root, "global") });
+	assert.equal(await runCreateAgentWizard(ctx, state), "release-manager");
+	const saved = resolveProfiles(root, { globalDirectory: path.join(root, "global") }).profiles.get("release-manager")!;
+	assert.equal(saved.systemPrompt, "Reviewed role prompt");
+	assert.deepEqual(saved.skills, ["writing-plans"]);
+	assert.deepEqual(saved.mcps, ["context7"]);
+});
 
 test("registers agent profile commands, aliases, and profile CLI flag", () => {
 	const pi = fakePi();
