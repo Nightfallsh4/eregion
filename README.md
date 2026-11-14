@@ -473,4 +473,4 @@ Use `/create-agent` to create a profile interactively, or `/create-agent <lowerc
 `/switch-agent <name>` (or `/swa`) to select it for the current session, and
 `/list-agents` (or `/la`) to inspect effective sources and assignments. The
 selection is session-scoped; profile definitions persist. Workflow children use
-their own canonical role profiles. MCP enforcement is still under development. Headless Claude Code receives profile instructions, not a Pi runtime sandbox; interactive Claude integration remains incomplete.
+their own canonical role profiles. MCP enforcement is still under development. Claude Code children receive profile instructions, not a Pi runtime sandbox.
