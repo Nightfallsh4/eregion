@@ -32,6 +32,7 @@ export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, ar
 	const scope: ProfileScope = "project";
 	if (ctx.isTrusted === false) throw new Error("Cannot save a project profile until the project is trusted.");
 	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
+	if (Object.hasOwn(existing.profiles, name)) throw new Error(`Project profile '${name}' already exists; it was not overwritten.`);
 	saveCustomProfile({ cwd: ctx.cwd, scope, name, description, existing });
 	return name;
 }
