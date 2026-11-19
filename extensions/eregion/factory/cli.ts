@@ -14,6 +14,11 @@ import {
 } from "./contracts.js";
 import { readBoundedJson, record } from "./files.js";
 import {
+	DEFAULT_RETENTION,
+	indexJobArtifacts,
+	sweepRetention,
+} from "./retention.js";
+import {
 	BoundaryRejectedError,
 	coordinatorIdentity,
 	type LinuxSandboxProfile,
@@ -304,6 +309,11 @@ export class FactoryCoordinator {
 					);
 				}
 				this.launched.delete(worker);
+				indexJobArtifacts(
+					this.store,
+					running.key,
+					Boolean(input) && !running.cancelRequested,
+				);
 			}
 		}
 		const job = this.store
@@ -436,6 +446,7 @@ export async function runFactoryCli(
 								cancelRequested: job.cancelRequested,
 								workerId: job.state === "running" ? job.workerId : undefined,
 								runId: job.runId,
+								retention: store.artifactTotals(job.key.jobId),
 								...(request
 									? {
 											request: {
@@ -526,8 +537,30 @@ async function serve(
 	process.on("SIGTERM", stop);
 	try {
 		output("Factory coordinator started");
+		let nextSweep = 0;
 		while (!controller.signal.aborted) {
 			try {
+				const now = Date.now();
+				if (now >= nextSweep) {
+					nextSweep = now + 86_400_000;
+					for (const job of store.jobs()) {
+						if (!job.closed || job.configFingerprint !== fingerprint(config))
+							continue;
+						let includeEngine = false;
+						if (job.workspace) {
+							try {
+								await worktrees.validate(job.key, config.repo, job.workspace);
+								includeEngine = true;
+							} catch {
+								/* Do not index engine paths from an unverified workspace. */
+							}
+						}
+						indexJobArtifacts(store, job.key, includeEngine);
+					}
+					const report = await sweepRetention(store, now, DEFAULT_RETENTION);
+					if (report.pressure)
+						output("Factory retention quota exceeded; protected files kept");
+				}
 				await service.tick();
 			} catch {
 				output("Factory tick failed; inspect status and the configured runner");
