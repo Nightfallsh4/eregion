@@ -69,11 +69,11 @@ The `skills/profiles/` directories (`eregion-core`, `eregion-ui`,
 `eregion-wallet`, and `eregion-workflow-dev`) organise the source material; they
 do not require activation or environment configuration.
 
-Pi advertises only each skill's name, concise routing description, and path at
-startup. It reads a skill's full `SKILL.md` instructions—and any references or
-assets it requests—only when that skill is relevant. Thus `frontend-design`,
-`ows`, and specialist workflow-maintenance skills remain discoverable without
-filling ordinary workflow sessions with their detailed instructions.
+Pi discovers each skill's name, routing description, and path. The active agent
+profile filters which of those are advertised or invoked in a session; installed
+skills remain available to assign to another profile. Pi reads a skill's full
+`SKILL.md` instructions—and any references or assets it requests—only when the
+skill is used.
 
 Eregion registers every skill individually after checking for project/global
 same-name copies. Those higher-priority skills still win over bundled Eregion
@@ -469,8 +469,12 @@ live globally in `~/.pi/agent/agent-profiles.json` or per project in
 `.pi/agent-profiles.json`; a project definition overrides a same-named global
 one, while shared grants from both scopes combine.
 
-Use `/create-agent` to create a profile interactively, or `/create-agent <lowercase-name> <responsibility>` to supply its name and role,
-`/switch-agent <name>` (or `/swa`) to select it for the current session, and
-`/list-agents` (or `/la`) to inspect effective sources and assignments. The
-selection is session-scoped; profile definitions persist. Workflow children use
-their own canonical role profiles. MCP enforcement is still under development. Claude Code children receive profile instructions, not a Pi runtime sandbox.
+Use `/create-agent` to create a profile interactively, or `/create-agent <lowercase-name> <responsibility>` to supply its name and role.
+Use `/switch-agent <name>` (or `/swa`) to select it for the current session, and
+`/list-agents` (or `/la`) to inspect profiles, edit descriptions, prompts and
+assignments, delete overrides, or edit shared assignments. The selection is
+session-scoped; profile definitions persist. Workflow children use their own
+canonical role profiles. MCP enforcement is still under development. Claude
+Code children receive profile instructions, not a Pi runtime sandbox. MCP tool
+names containing multiple `__` separators are currently denied because their
+server identity cannot be determined unambiguously from their name alone.
