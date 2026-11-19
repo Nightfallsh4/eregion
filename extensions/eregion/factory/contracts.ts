@@ -1,0 +1,227 @@
+import type { QualityConfig } from "../one-for-all/quality.js";
+
+export type ProjectId = string;
+export type RepoId = string;
+export type TaskId = string;
+export type JobId = string;
+export type RequestId = string;
+export type RunId = string;
+export type CheckpointId = string;
+
+export interface RepoRunKey {
+	projectId: ProjectId;
+	taskId: TaskId;
+	repoId: RepoId;
+	jobId: JobId;
+}
+
+export interface DecisionScope {
+	projectId: ProjectId;
+	taskId: TaskId;
+	repoId?: RepoId;
+	jobId?: JobId;
+}
+
+export type AuthenticatedActor = {
+	id: string;
+	role: "operator" | "coordinator";
+};
+export interface FactoryQuestion {
+	id: string;
+	text: string;
+	options?: string[];
+	allowFreeform?: boolean;
+}
+export type DecisionPayload =
+	| { kind: "clarification"; payload: { questions: FactoryQuestion[] } }
+	| {
+			kind: "permission";
+			payload: { operation: "dependency-access"; scope: { registry: string } };
+	  };
+export type DecisionInput = DecisionPayload & {
+	requester: AuthenticatedActor;
+	assignee: string;
+	reason: string;
+	scope: DecisionScope;
+	checkpointId?: CheckpointId;
+	expiresAt: number;
+};
+export type Decision =
+	| { action: "answer"; answers: Record<string, string> }
+	| { action: "approve" | "deny" };
+export interface DecisionResolution {
+	requestId: RequestId;
+	scope: DecisionScope;
+	version: number;
+	decision: Decision;
+}
+export type DecisionRequest = DecisionInput & {
+	requestId: RequestId;
+	version: number;
+	status: "pending" | "resolved" | "cancelled";
+	resolution?: { actor: AuthenticatedActor; decision: Decision };
+};
+export interface FactoryEvent {
+	cursor: number;
+	timestamp: number;
+	scope: DecisionScope;
+	type: string;
+	summary: string;
+}
+export interface WorktreeLease {
+	branch: string;
+	path: string;
+	baseSha: string;
+}
+export interface EnrolledRepo {
+	projectId: ProjectId;
+	repoId: RepoId;
+	clonePath: string;
+	workspaceRoot: string;
+	baseRef: string;
+	qualityProfile: QualityConfig;
+	worktrunkPolicy: "hooks-disabled";
+}
+export interface PinnedPbtOptions {
+	request: string;
+	qualityProfile: QualityConfig;
+	model?: string;
+}
+export interface FactoryCheckpoint {
+	id: CheckpointId;
+	questions: FactoryQuestion[];
+}
+export interface FactoryWorkflowInvocation {
+	key: RepoRunKey;
+	runId: RunId;
+	version: number;
+	qualityProfile: QualityConfig;
+	model: string;
+	response?: CheckpointResponse;
+	/** Trusted runtime entry point, never read from an invocation file. */
+	phaseEntrypoint: string;
+}
+export interface CheckpointResponse {
+	key: RepoRunKey;
+	runId: RunId;
+	checkpointId: CheckpointId;
+	answers: Record<string, string>;
+}
+export interface WorkerInvocation {
+	key: RepoRunKey;
+	runId: RunId;
+	workspace: WorktreeLease;
+	options: PinnedPbtOptions;
+	response?: CheckpointResponse;
+	priorResponses?: CheckpointResponse[];
+}
+export type WorkerOutcome =
+	| { status: "completed" | "failed" | "cancelled" }
+	| {
+			status: "paused";
+			checkpointId: CheckpointId;
+			request: Extract<DecisionPayload, { kind: "clarification" }>;
+	  };
+export interface JobLease {
+	key: RepoRunKey;
+	runId: RunId;
+	version: number;
+}
+export type JobState =
+	| "queued"
+	| "running"
+	| "waiting"
+	| "blocked"
+	| "completed"
+	| "failed"
+	| "cancelled";
+export interface ProcessIdentity {
+	pid: number;
+	bootId: string;
+	startTime: string;
+}
+export type Liveness = "live" | "dead" | "unknown";
+export interface FactoryJob extends JobLease {
+	state: JobState;
+	title?: string;
+	options?: PinnedPbtOptions;
+	workspace?: WorktreeLease;
+	baseSha?: string;
+	owner?: ProcessIdentity;
+	workerId?: string;
+	response?: CheckpointResponse;
+	answerHistory?: CheckpointResponse[];
+	requestId?: RequestId;
+	cancelRequested?: boolean;
+	terminalAt?: number;
+	closed?: boolean;
+	recoveryHold?: boolean;
+	configFingerprint?: string;
+}
+
+export function sameScope(a: DecisionScope, b: DecisionScope): boolean {
+	return (
+		Boolean(a && b) &&
+		a.projectId === b.projectId &&
+		a.taskId === b.taskId &&
+		a.repoId === b.repoId &&
+		a.jobId === b.jobId
+	);
+}
+
+export function validAnswers(
+	questions: FactoryQuestion[],
+	answers: unknown,
+): answers is Record<string, string> {
+	if (!answers || typeof answers !== "object" || Array.isArray(answers))
+		return false;
+	const entries = Object.entries(answers);
+	return (
+		entries.length === questions.length &&
+		questions.every(
+			({ id, options, allowFreeform }) =>
+				Object.hasOwn(answers, id) &&
+				(allowFreeform !== false ||
+					options?.includes((answers as Record<string, string>)[id])),
+		) &&
+		entries.every(
+			([, value]) =>
+				typeof value === "string" &&
+				value.trim().length > 0 &&
+				value.length <= 8192,
+		) &&
+		Buffer.byteLength(JSON.stringify(entries)) <= 32 * 1024
+	);
+}
+
+export function validQuestions(
+	questions: unknown,
+): questions is FactoryQuestion[] {
+	if (
+		!Array.isArray(questions) ||
+		questions.length < 1 ||
+		questions.length > 20
+	)
+		return false;
+	return (
+		questions.every(
+			(q) =>
+				q &&
+				typeof q.id === "string" &&
+				/^[a-zA-Z0-9_-]{1,128}$/.test(q.id) &&
+				typeof q.text === "string" &&
+				q.text.trim().length > 0 &&
+				q.text.length <= 4096 &&
+				(q.allowFreeform === undefined ||
+					typeof q.allowFreeform === "boolean") &&
+				(q.options === undefined ||
+					(Array.isArray(q.options) &&
+						q.options.length <= 20 &&
+						q.options.every(
+							(item: unknown) =>
+								typeof item === "string" && item.trim() && item.length <= 1024,
+						))) &&
+				(q.allowFreeform !== false || Boolean(q.options?.length)),
+		) && new Set(questions.map((q) => q.id)).size === questions.length
+	);
+}
