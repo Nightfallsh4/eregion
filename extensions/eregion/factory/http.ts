@@ -5,9 +5,13 @@ export function startDashboard(
 	services: DashboardServices,
 	port = 4318,
 ): ReturnType<typeof Bun.serve> {
-	return Bun.serve({
+	let origin = "";
+	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port,
-		fetch: createDashboardHandler(services),
+		maxRequestBodySize: 64 * 1024,
+		fetch: createDashboardHandler(services, () => origin),
 	});
+	origin = server.url.origin;
+	return server;
 }

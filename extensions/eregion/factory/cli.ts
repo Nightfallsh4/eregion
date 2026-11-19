@@ -6,6 +6,7 @@ import {
 	type Decision,
 	type EnrolledRepo,
 	type FactoryJob,
+	type DecisionScope,
 	type RepoRunKey,
 	sameScope,
 	type WorkerInvocation,
@@ -29,6 +30,9 @@ import { assertPrivate, FactoryStore } from "./store.js";
 import { loadProjectRegistry, type ProjectRegistry } from "./projects.js";
 import { createTaskService } from "./tasks.js";
 import { startDashboard } from "./http.js";
+import { createFactoryDashboard } from "./dashboard.js";
+import { resolveOperatorDecision } from "./decision-service.js";
+import { createScheduler } from "./scheduler.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
 import {
 	safeComponent,
@@ -40,6 +44,8 @@ export interface FactoryConfig {
 	stateDir: string;
 	operatorId: string;
 	repo: EnrolledRepo;
+	/** If configured, overrides the legacy single enrollment. */
+	repos?: EnrolledRepo[];
 	sandbox: LinuxSandboxProfile;
 	model?: string;
 	projectRegistry?: ProjectRegistry;
@@ -65,10 +71,44 @@ function privateJson(path: string): Record<string, unknown> {
 	assertPrivate(absolute, "file");
 	return record(readBoundedJson(absolute, 512 * 1024));
 }
+function enrollment(value: unknown): EnrolledRepo {
+	const repo = record(value);
+	if (repo.worktrunkPolicy !== "hooks-disabled")
+		throw new Error("Invalid Worktrunk policy");
+	return {
+		projectId: component(repo.projectId),
+		repoId: component(repo.repoId),
+		clonePath: safeMountPath(text(repo.clonePath, "clone path", 4096)),
+		workspaceRoot: safeMountPath(
+			text(repo.workspaceRoot, "workspace root", 4096),
+		),
+		baseRef: text(repo.baseRef, "base ref", 1024),
+		qualityProfile: parsePinnedQuality(repo.qualityProfile),
+		worktrunkPolicy: "hooks-disabled",
+	};
+}
+
 export function loadFactoryConfig(path: string): FactoryConfig {
 	const input = privateJson(path);
-	const repo = record(input.repo);
 	const sandbox = record(input.sandbox);
+	const projectRegistry =
+		input.projects === undefined && input.intent === undefined
+			? undefined
+			: loadProjectRegistry(path);
+	let repos: EnrolledRepo[] | undefined;
+	if (input.repos !== undefined) {
+		if (
+			input.repo !== undefined ||
+			!projectRegistry ||
+			!Array.isArray(input.repos) ||
+			!input.repos.length ||
+			input.repos.length > 100
+		)
+			throw new Error(
+				"Portfolio repos require a project registry and replace the single repo setting",
+			);
+		repos = input.repos.map(enrollment);
+	}
 	const config: FactoryConfig = {
 		stateDir: safeMountPath(
 			text(
@@ -78,17 +118,8 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			),
 		),
 		operatorId: component(input.operatorId),
-		repo: {
-			projectId: component(repo.projectId),
-			repoId: component(repo.repoId),
-			clonePath: safeMountPath(text(repo.clonePath, "clone path", 4096)),
-			workspaceRoot: safeMountPath(
-				text(repo.workspaceRoot, "workspace root", 4096),
-			),
-			baseRef: text(repo.baseRef, "base ref", 1024),
-			qualityProfile: parsePinnedQuality(repo.qualityProfile),
-			worktrunkPolicy: "hooks-disabled",
-		},
+		repo: repos?.[0] ?? enrollment(input.repo),
+		repos,
 		sandbox: {
 			runner: safeMountPath(text(sandbox.runner, "runner path", 4096)),
 			image: text(sandbox.image, "image ID", 71),
@@ -97,10 +128,7 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			input.model === undefined
 				? undefined
 				: text(input.model, "pinned provider/model", 512),
-		projectRegistry:
-			input.projects === undefined && input.intent === undefined
-				? undefined
-				: loadProjectRegistry(path),
+		projectRegistry,
 		dashboard:
 			input.dashboard === undefined
 				? undefined
@@ -110,7 +138,7 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 						if (
 							typeof port !== "number" ||
 							!Number.isSafeInteger(port) ||
-							port < 1 ||
+							port < 0 ||
 							port > 65535
 						)
 							throw new Error("Invalid dashboard port");
@@ -121,15 +149,30 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 					})(),
 	};
 	if (
-		repo.worktrunkPolicy !== "hooks-disabled" ||
 		!/^sha256:[a-f0-9]{64}$/.test(config.sandbox.image) ||
 		(config.model && !/^[a-zA-Z0-9_.-]+\/[^\s]+$/.test(config.model))
 	)
 		throw new Error("Invalid Worktrunk or sandbox policy");
+	const enrolled = config.repos ?? [config.repo];
+	const identities = new Set<string>();
+	for (const repo of enrolled) {
+		const key = JSON.stringify([repo.projectId, repo.repoId]);
+		const charter = projectRegistry?.project(repo.projectId);
+		if (
+			identities.has(key) ||
+			(projectRegistry && !charter?.repos.some(({ id }) => id === repo.repoId))
+		)
+			throw new Error(
+				"Duplicate worker enrollment or repository outside its project charter",
+			);
+		identities.add(key);
+	}
 	const dirs = [
 		config.stateDir,
-		config.repo.clonePath,
-		config.repo.workspaceRoot,
+		...enrolled.flatMap(({ clonePath, workspaceRoot }) => [
+			clonePath,
+			workspaceRoot,
+		]),
 	];
 	if (
 		dirs.some((dir, i) =>
@@ -139,9 +182,21 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 		)
 	)
 		throw new Error("Factory state, clone and workspaces must be separate");
-	assertPrivate(config.repo.clonePath, "directory");
-	assertPrivate(config.repo.workspaceRoot, "directory");
+	for (const repo of enrolled) {
+		assertPrivate(repo.clonePath, "directory");
+		assertPrivate(repo.workspaceRoot, "directory");
+	}
 	return config;
+}
+
+function allowsScope(config: FactoryConfig, scope: DecisionScope): boolean {
+	if (!scope.repoId && config.projectRegistry)
+		return Boolean(config.projectRegistry.project(scope.projectId));
+	return (config.repos ?? [config.repo]).some(
+		(repo) =>
+			repo.projectId === scope.projectId &&
+			(!scope.repoId || repo.repoId === scope.repoId),
+	);
 }
 
 function fingerprint(config: FactoryConfig): string {
@@ -224,6 +279,13 @@ interface CoordinatorOptions {
 	ownerLiveness?: typeof processLiveness;
 	readOutcome?: typeof recoverOutcome;
 	now?: () => number;
+	capacity?: number;
+}
+
+interface FactoryRuntimeOptions {
+	signal?: AbortSignal;
+	worktrees?: Provisioner & Pick<WorktreeProvisioner, "validate">;
+	createSandbox?: (repo: EnrolledRepo, store: FactoryStore) => Sandbox;
 }
 
 export class FactoryCoordinator {
@@ -253,9 +315,13 @@ export class FactoryCoordinator {
 	}
 	private async advance(): Promise<void> {
 		const now = (this.options.now ?? Date.now)();
-		const running = this.store.jobs("running")[0];
+		const configFingerprint = fingerprint(this.config);
+		const ownsJob = (job: FactoryJob) =>
+			job.configFingerprint === configFingerprint &&
+			job.key.projectId === this.config.repo.projectId &&
+			job.key.repoId === this.config.repo.repoId;
+		const running = this.store.jobs("running").find(ownsJob);
 		if (running) {
-			if (running.configFingerprint !== fingerprint(this.config)) return;
 			const worker = running.workerId;
 			const ownerLiveness = (this.options.ownerLiveness ?? processLiveness)(
 				running.owner,
@@ -343,12 +409,15 @@ export class FactoryCoordinator {
 				);
 			}
 		}
-		const job = this.store
-			.jobs("queued")
-			.find((item) => item.configFingerprint === fingerprint(this.config));
+		const job = this.store.dispatchableJobs().find(ownsJob);
 		if (!job) return;
 		await this.sandbox.verify();
-		const lease = this.store.reserveJob(job.key, now, this.owner);
+		const lease = this.store.reserveJob(
+			job.key,
+			now,
+			this.owner,
+			this.options.capacity,
+		);
 		if (!lease) return;
 		let worker: string | undefined;
 		try {
@@ -405,6 +474,7 @@ const routes: Record<string, string[]> = {
 export async function runFactoryCli(
 	argv: string[],
 	output: (line: string) => void = console.log,
+	runtime: FactoryRuntimeOptions = {},
 ): Promise<void> {
 	const [route, ...args] = argv[0] === "--" ? argv.slice(1) : argv;
 	if (!Object.hasOwn(routes, route))
@@ -488,33 +558,36 @@ export async function runFactoryCli(
 			case "status":
 				output(
 					JSON.stringify(
-						store.jobs().map((job) => {
-							const request =
-								job.state === "waiting" && job.requestId
-									? store.getDecision(job.requestId)
-									: undefined;
-							return {
-								...job.key,
-								title: job.title,
-								state: job.state,
-								cancelRequested: job.cancelRequested,
-								workerId: job.state === "running" ? job.workerId : undefined,
-								runId: job.runId,
-								retention: store.artifactTotals(job.key.jobId),
-								...(request
-									? {
-											request: {
-												requestId: request.requestId,
-												kind: request.kind,
-												status: request.status,
-												version: request.version,
-												expiresAt: request.expiresAt,
-												payload: request.payload,
-											},
-										}
-									: {}),
-							};
-						}),
+						store
+							.jobs()
+							.filter((job) => allowsScope(config, job.key))
+							.map((job) => {
+								const request =
+									job.state === "waiting" && job.requestId
+										? store.getDecision(job.requestId)
+										: undefined;
+								return {
+									...job.key,
+									title: job.title,
+									state: job.state,
+									cancelRequested: job.cancelRequested,
+									workerId: job.state === "running" ? job.workerId : undefined,
+									runId: job.runId,
+									retention: store.artifactTotals(job.key.jobId),
+									...(request
+										? {
+												request: {
+													requestId: request.requestId,
+													kind: request.kind,
+													status: request.status,
+													version: request.version,
+													expiresAt: request.expiresAt,
+													payload: request.payload,
+												},
+											}
+										: {}),
+								};
+							}),
 						null,
 						2,
 					),
@@ -525,7 +598,7 @@ export async function runFactoryCli(
 					.jobs()
 					.find(
 						(job) =>
-							job.key.projectId === config.repo.projectId &&
+							allowsScope(config, job.key) &&
 							job.key.taskId === flags.get("task"),
 					);
 				if (!job) throw new Error("Unknown task");
@@ -533,25 +606,17 @@ export async function runFactoryCli(
 				break;
 			}
 			case "resolve": {
-				const request = store.getDecision(flags.get("request") ?? "");
-				if (
-					!request ||
-					request.scope.projectId !== config.repo.projectId ||
-					(request.scope.repoId && request.scope.repoId !== config.repo.repoId)
-				)
-					throw new Error("Unknown decision in this enrollment");
 				const version = flags.get("version") ?? "";
 				if (!/^[1-9][0-9]*$/.test(version))
 					throw new Error("Invalid displayed version");
 				const decision = privateJson(flags.get("decision") ?? "") as Decision;
-				const resolved = store.resolveDecision(
-					{
-						requestId: request.requestId,
-						scope: request.scope,
-						version: Number(version),
-						decision,
-					},
+				const resolved = resolveOperatorDecision(
+					store,
+					flags.get("request") ?? "",
+					Number(version),
+					decision,
 					actor,
+					(scope) => allowsScope(config, scope),
 					now,
 				);
 				output(
@@ -564,7 +629,7 @@ export async function runFactoryCli(
 				break;
 			}
 			case "serve":
-				await serve(config, store, output);
+				await serve(config, store, output, runtime);
 				break;
 		}
 	} finally {
@@ -576,34 +641,84 @@ async function serve(
 	config: FactoryConfig,
 	store: FactoryStore,
 	output: (line: string) => void,
+	runtime: FactoryRuntimeOptions,
 ): Promise<void> {
-	const sandbox = new WorkerSandbox(
-		config.sandbox,
-		config.repo,
-		store.stateDir,
-	);
-	await sandbox.verify();
-	const worktrees = new WorktreeProvisioner();
-	const service = new FactoryCoordinator(store, config, worktrees, sandbox);
+	const worktrees = runtime.worktrees ?? new WorktreeProvisioner();
+	const capacity = config.projectRegistry ? 2 : 1;
+	const workers = (config.repos ?? [config.repo]).map((repo) => {
+		const workerConfig = { ...config, repo };
+		const sandbox =
+			runtime.createSandbox?.(repo, store) ??
+			new WorkerSandbox(config.sandbox, repo, store.stateDir);
+		return {
+			repo,
+			fingerprint: fingerprint(workerConfig),
+			sandbox,
+			service: new FactoryCoordinator(store, workerConfig, worktrees, sandbox, {
+				capacity,
+			}),
+		};
+	});
+	await Promise.all(workers.map(({ sandbox }) => sandbox.verify()));
+	const registry = config.projectRegistry;
+	const tasks = registry && createTaskService({ store, registry });
+	const scheduler =
+		registry &&
+		createScheduler({
+			store,
+			registry,
+			capacity,
+			prepareJob: (task) => {
+				const charter = registry.project(task.projectId);
+				const enrolled = workers.filter(
+					({ repo }) =>
+						repo.projectId === task.projectId &&
+						charter?.repos.some(({ id }) => id === repo.repoId),
+				);
+				if (
+					enrolled.length !== 1 ||
+					charter?.version !== task.charterVersion ||
+					!charter.workflows.includes("pbt") ||
+					!charter.actions.includes("create-branch")
+				)
+					return null;
+				const [{ repo, fingerprint }] = enrolled;
+				return {
+					repoId: repo.repoId,
+					configFingerprint: fingerprint,
+					options: {
+						request: task.request,
+						qualityProfile: repo.qualityProfile,
+						model: config.model,
+					},
+				};
+			},
+		});
 	const controller = new AbortController();
 	const stop = () => controller.abort();
 	process.on("SIGINT", stop);
 	process.on("SIGTERM", stop);
+	if (runtime.signal?.aborted) stop();
+	runtime.signal?.addEventListener("abort", stop, { once: true });
 	let dashboard: ReturnType<typeof startDashboard> | undefined;
 	try {
 		dashboard = config.dashboard
 			? startDashboard(
-					{
+					createFactoryDashboard({
 						secret: config.dashboard.secret,
-						snapshot: () => ({
-							tasks: store.tasks(),
-							events: store.eventsAfter(0, 1000),
-						}),
-					},
+						store,
+						tasks,
+						actor: { id: config.operatorId, role: "operator" },
+						allowsScope: (scope) => allowsScope(config, scope),
+					}),
 					config.dashboard.port,
 				)
 			: undefined;
-		output("Factory coordinator started");
+		output(
+			dashboard
+				? `Factory coordinator started; dashboard at http://127.0.0.1:${dashboard.port}`
+				: "Factory coordinator started",
+		);
 		let nextSweep = 0;
 		while (!controller.signal.aborted) {
 			try {
@@ -611,12 +726,14 @@ async function serve(
 				if (now >= nextSweep) {
 					nextSweep = now + 86_400_000;
 					for (const job of store.jobs()) {
-						if (!job.closed || job.configFingerprint !== fingerprint(config))
-							continue;
+						const worker = workers.find(
+							({ fingerprint }) => fingerprint === job.configFingerprint,
+						);
+						if (!job.closed || !worker) continue;
 						let includeEngine = false;
 						if (job.workspace) {
 							try {
-								await worktrees.validate(job.key, config.repo, job.workspace);
+								await worktrees.validate(job.key, worker.repo, job.workspace);
 								includeEngine = true;
 							} catch {
 								/* Do not index engine paths from an unverified workspace. */
@@ -628,7 +745,13 @@ async function serve(
 					if (report.pressure)
 						output("Factory retention quota exceeded; protected files kept");
 				}
-				await service.tick();
+				await scheduler?.tickScheduler(now);
+				// Wait for every tick, even if one worker reports an error.
+				const results = await Promise.allSettled(
+					workers.map(({ service }) => service.tick()),
+				);
+				if (results.some(({ status }) => status === "rejected"))
+					throw new Error("A worker tick failed");
 			} catch {
 				output("Factory tick failed; inspect status and the configured runner");
 			}
@@ -638,6 +761,7 @@ async function serve(
 		}
 	} finally {
 		dashboard?.stop(true);
+		runtime.signal?.removeEventListener("abort", stop);
 		process.off("SIGINT", stop);
 		process.off("SIGTERM", stop);
 	}

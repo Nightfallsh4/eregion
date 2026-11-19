@@ -285,7 +285,7 @@ visible and interruptible agent turn there rather than a background subagent.
 
 ## Software factory pilot (opt-in)
 
-The pilot runs one `pbt-interactive` job at a time for one manually enrolled repository. It does not start with Pi and does not change ordinary Pi clarification. The coordinator only reads operator commands from a private SQLite home; there is no server port, source integration, publishing, or deployment.
+The pilot runs isolated `pbt-interactive` jobs from a private SQLite queue. A legacy `repo` enrollment uses one slot; a chartered portfolio uses two slots and at most one active task per project. It does not start with Pi or change ordinary Pi clarification. The authenticated dashboard is optional and loopback-only. There is no external source integration, publishing, or deployment.
 
 ### Register a fixture or project
 
@@ -321,6 +321,30 @@ Example `config.json` (substitute the local image ID, model and verification com
 }
 ```
 
+For a portfolio, replace `repo` with a `repos` array of the same enrollment objects and add `projects` and `intent`. Every enrollment must name a repo in its project's charter, and all clone, workspace and state directories must be separate. Repositories may use the same ID in different projects, but never the same paths. For example, an enrollment with `projectId: "pilot"` and `repoId: "fixture"` uses this charter and intent:
+
+```json
+{
+  "projects": [{
+    "id": "pilot",
+    "version": 1,
+    "productContext": "Disposable fixture",
+    "goals": ["Verify the pilot"],
+    "repos": [{ "id": "fixture" }],
+    "workflows": ["pbt"],
+    "actions": ["create-branch"]
+  }],
+  "intent": {
+    "version": 1,
+    "standingPreferences": ["Ask when requirements are unclear"],
+    "priorities": { "pilot": 0 }
+  },
+  "dashboard": { "secret": "replace-with-a-long-random-operator-secret", "port": 4318 }
+}
+```
+
+Add one enrollment and charter per project for this pilot. Task dispatch requires a current charter permitting `pbt` and `create-branch` and exactly one matching worker enrollment; it will not guess a repository. Start `serve` and open the printed dashboard URL to sign in, see task jobs and their branches, and answer or approve/deny requests assigned to the configured `operatorId`. Each decision form submits the displayed version. JSON clients can access `/api/tasks/<task-id>` and `/api/requests` after signing in. Set the dashboard port to `0` to let the OS choose a free loopback port.
+
 ### Run and recover a job
 
 ```bash
@@ -342,7 +366,7 @@ On startup and daily, the coordinator indexes known raw files from closed runs a
 
 Pilot acceptance passed with rootless Podman 6.1.4 and Worktrunk 0.80.0 using a disposable repository and an offline fixture model. The same run resumed after a coordinator crash. From inside the worker, direct reads of host-config and second-project sentinels and the coordinator database failed; effective and bounding capabilities were zero. Retention removed expired raw files without moving the branch or deleting its job summary.
 
-`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **2**: core state in migration 1 and artifact index in migration 2); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
+`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **4**: core state in migration 1, artifact index in migration 2, tasks in migration 3 and task/job links in migration 4); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
 
 ## Guardrails whitelist
 

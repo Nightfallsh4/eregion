@@ -158,6 +158,40 @@ test("priority_update_selects_next_project_without_interrupting_a_worker", async
 	expect(f.store.getTask(gamma.id)?.state).toBe("running");
 });
 
+test("revoked_enrollment_blocks_reserved_but_unstarted_job_after_restart", async () => {
+	const f = fixture();
+	const task = submit(f, "alpha", "alpha-revoked");
+	const scheduler = createScheduler({
+		store: f.store,
+		registry: f.registry,
+		prepareJob: () => ({
+			repoId: "shared-repo",
+			configFingerprint: "prior-enrollment",
+			options: {
+				request: task.request,
+				qualityProfile: {
+					required: ["unit"],
+					commands: { unit: "true" },
+					timeoutMs: 1000,
+				},
+			},
+		}),
+	});
+	await scheduler.tickScheduler(200);
+	const [job] = f.store.dispatchableJobs();
+	expect(job?.key.taskId).toBe(task.id);
+	const reopened = FactoryStore.open(f.store.stateDir);
+	stores.push(reopened);
+	await createScheduler({
+		store: reopened,
+		registry: f.registry,
+		prepareJob: () => null,
+	}).tickScheduler(201);
+	expect(reopened.getTask(task.id)?.state).toBe("blocked");
+	expect(reopened.getJob(job.key)?.state).toBe("blocked");
+	expect(reopened.reserveJob(job.key, 202)).toBeNull();
+});
+
 test("busy_project_cannot_starve_next_eligible_project", async () => {
 	const f = fixture();
 	const alphaOne = submit(f, "alpha", "alpha-1");

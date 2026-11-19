@@ -24,7 +24,7 @@ import {
 	validQuestions,
 } from "./contracts.js";
 
-export const FACTORY_SCHEMA = 3;
+export const FACTORY_SCHEMA = 4;
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -41,6 +41,31 @@ const taskMigration = `
  CREATE TABLE tasks (id TEXT PRIMARY KEY, project TEXT NOT NULL, source_kind TEXT NOT NULL, source_external TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(project, source_kind, source_external));
  CREATE INDEX tasks_by_state ON tasks(state, project);
 `;
+
+const portfolioMigration = `
+ DROP INDEX one_running_job;
+ CREATE INDEX jobs_by_state ON jobs(state);
+ CREATE TABLE task_jobs (task TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL);
+`;
+
+export interface TaskJobSpec {
+	repoId: string;
+	options: NonNullable<FactoryJob["options"]>;
+	configFingerprint: string;
+}
+
+function matchesEnrollment(
+	job: FactoryJob,
+	task: Task,
+	spec: TaskJobSpec,
+): boolean {
+	return (
+		job.key.projectId === task.projectId &&
+		job.key.taskId === task.id &&
+		job.key.repoId === spec.repoId &&
+		job.configFingerprint === spec.configFingerprint
+	);
+}
 
 export const JOB_ARTIFACTS = [
 	"invocation.json",
@@ -156,6 +181,8 @@ export class FactoryStore {
 					db.exec(`${retentionMigration} PRAGMA user_version=2;`);
 				if (user_version < 3)
 					db.exec(`${taskMigration} PRAGMA user_version=3;`);
+				if (user_version < 4)
+					db.exec(`${portfolioMigration} PRAGMA user_version=4;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -213,6 +240,14 @@ export class FactoryStore {
 			: this.db.query<Body, []>("SELECT body FROM jobs ORDER BY rowid").all();
 		return rows.map((row) => JSON.parse(row.body));
 	}
+	dispatchableJobs(): FactoryJob[] {
+		return this.db
+			.query<Body, []>(`SELECT jobs.body FROM jobs
+		 LEFT JOIN task_jobs ON task_jobs.job=jobs.id LEFT JOIN tasks ON tasks.id=task_jobs.task
+		 WHERE jobs.state='queued' AND (task_jobs.task IS NULL OR tasks.state='running') ORDER BY jobs.rowid`)
+			.all()
+			.map((row) => JSON.parse(row.body));
+	}
 	getTask(id: string): Task | undefined {
 		return decode<Task>(
 			this.db
@@ -263,11 +298,43 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	/** Recheck admissions that survived shutdown before the worker obtained a lease. */
+	revalidateTaskAdmissions(
+		prepareJob: (task: Task) => TaskJobSpec | null,
+		now: number,
+	): void {
+		this.db
+			.transaction(() => {
+				const rows = this.db
+					.query<{ task: string; job: string }, []>(`
+			 SELECT tasks.body AS task, jobs.body AS job FROM task_jobs
+			 JOIN tasks ON tasks.id=task_jobs.task JOIN jobs ON jobs.id=task_jobs.job
+			 WHERE tasks.state='running' AND jobs.state='queued'`)
+					.all();
+				for (const row of rows) {
+					const task: Task = JSON.parse(row.task);
+					const job: FactoryJob = JSON.parse(row.job);
+					const spec = prepareJob(task);
+					if (spec && matchesEnrollment(job, task, spec)) continue;
+					this.saveJob({ ...job, state: "blocked" });
+					this.syncTask(job.key, "blocked", now);
+					this.event(
+						now,
+						job.key,
+						"job.blocked",
+						"Worker enrollment or charter changed before launch; inspect configuration",
+					);
+				}
+			})
+			.immediate();
+	}
+	/** Reserve a parent and (when configured) create its job in one transaction. */
 	reserveTask(
 		id: string,
 		intentVersion: number,
 		now: number,
 		capacity: number,
+		prepareJob?: (task: Task) => TaskJobSpec | null,
 	): Task | null {
 		return this.db
 			.transaction(() => {
@@ -289,6 +356,54 @@ export class FactoryStore {
 						)
 						.get(task.projectId)?.count ?? 0;
 				if (projectRunning > 0) return null;
+				if (prepareJob) {
+					const spec = prepareJob(task);
+					const existing = decode<FactoryJob>(
+						this.db
+							.query<Body, [string]>(
+								"SELECT jobs.body FROM task_jobs JOIN jobs ON jobs.id=task_jobs.job WHERE task_jobs.task=?",
+							)
+							.get(task.id),
+					);
+					if (
+						!spec ||
+						(existing &&
+							(existing.state !== "queued" ||
+								!matchesEnrollment(existing, task, spec)))
+					) {
+						this.saveTask({
+							...task,
+							state: "blocked",
+							waitingReason: "blocker",
+						});
+						this.event(
+							now,
+							{ projectId: task.projectId, taskId: task.id },
+							"task.blocked",
+							"No current charter and matching PBT worker enrollment; inspect configuration",
+						);
+						return null;
+					}
+					if (!existing) {
+						const key = {
+							projectId: task.projectId,
+							taskId: task.id,
+							repoId: spec.repoId,
+							jobId: randomUUID(),
+						};
+						this.submitJob(
+							key,
+							task.title,
+							spec.options,
+							spec.configFingerprint,
+							now,
+						);
+						this.db.run("INSERT INTO task_jobs VALUES (?,?)", [
+							task.id,
+							key.jobId,
+						]);
+					}
+				}
 				const reserved: Task = {
 					...task,
 					state: "running",
@@ -370,11 +485,21 @@ export class FactoryStore {
 		key: RepoRunKey,
 		now: number,
 		owner?: ProcessIdentity,
+		capacity = 1,
 	): JobLease | null {
 		return this.db
 			.transaction(() => {
-				if (this.db.query("SELECT 1 FROM jobs WHERE state = 'running'").get())
+				if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 100)
+					throw new Error("Invalid worker capacity");
+				const running = this.jobs("running");
+				if (
+					running.length >= capacity ||
+					running.some((job) => job.key.projectId === key.projectId)
+				)
 					return null;
+				// An answered job must be readmitted by the project scheduler.
+				const parent = this.linkedTask(key);
+				if (parent && parent.state !== "running") return null;
 				const job = this.getJob(key) ?? {
 					key,
 					runId: randomUUID(),
@@ -394,6 +519,36 @@ export class FactoryStore {
 				return lease;
 			})
 			.immediate();
+	}
+	private linkedTask(key: RepoRunKey): Task | undefined {
+		const task = decode<Task>(
+			this.db
+				.query<Body, [string, string, string]>(
+					"SELECT tasks.body FROM task_jobs JOIN tasks ON tasks.id=task_jobs.task WHERE task_jobs.job=? AND tasks.id=? AND tasks.project=?",
+				)
+				.get(key.jobId, key.taskId, key.projectId),
+		);
+		return task;
+	}
+	private syncTask(key: RepoRunKey, state: TaskState, now: number): void {
+		const task = this.linkedTask(key);
+		if (!task) return;
+		this.saveTask({
+			...task,
+			state,
+			waitingReason:
+				state === "waiting"
+					? "decision"
+					: state === "blocked"
+						? "blocker"
+						: undefined,
+		});
+		this.event(
+			now,
+			{ projectId: key.projectId, taskId: key.taskId },
+			`task.${state}`,
+			"Task state updated from its job",
+		);
 	}
 	private fenced(key: RepoRunKey, version: number): FactoryJob {
 		const job = this.getJob(key);
@@ -467,6 +622,7 @@ export class FactoryStore {
 					this.finish(job, outcome ?? { status: "cancelled" }, now, assignee);
 				else {
 					this.saveJob({ ...job, state: "blocked" });
+					this.syncTask(key, "blocked", now);
 					this.event(
 						now,
 						key,
@@ -506,6 +662,7 @@ export class FactoryStore {
 				requestId: request.requestId,
 				response: undefined,
 			});
+			this.syncTask(job.key, "waiting", now);
 			this.event(
 				now,
 				job.key,
@@ -520,6 +677,7 @@ export class FactoryStore {
 				closed: true,
 				response: undefined,
 			});
+			this.syncTask(job.key, outcome.status, now);
 			this.event(
 				now,
 				job.key,
@@ -912,6 +1070,7 @@ export class FactoryStore {
 						response,
 						answerHistory: [...(job.answerHistory ?? []), response],
 					});
+					this.syncTask(job.key, "queued", now);
 				}
 				const result: DecisionRequest = {
 					...request,

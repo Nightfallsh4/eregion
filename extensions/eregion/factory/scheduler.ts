@@ -1,13 +1,15 @@
 import type { DispatchSummary, Task } from "./contracts.js";
 import type { ProjectRegistry } from "./projects.js";
-import type { FactoryStore } from "./store.js";
+import type { FactoryStore, TaskJobSpec } from "./store.js";
 
-export interface SchedulerOptions {
+export type SchedulerOptions = {
 	store: FactoryStore;
 	registry: ProjectRegistry;
 	capacity?: number;
-	dispatch: (task: Task) => Promise<void>;
-}
+} & (
+	| { dispatch: (task: Task) => Promise<void>; prepareJob?: never }
+	| { prepareJob: (task: Task) => TaskJobSpec | null; dispatch?: never }
+);
 
 function priority(task: Task, registry: ProjectRegistry): [number, number] {
 	return [registry.intent.priorities[task.projectId] ?? 0, task.priority ?? 0];
@@ -29,6 +31,8 @@ export class Scheduler {
 	async tickScheduler(now: number): Promise<DispatchSummary> {
 		if (!Number.isSafeInteger(now) || now < 0)
 			throw new Error("Invalid scheduler time");
+		if (this.options.prepareJob)
+			this.options.store.revalidateTaskAdmissions(this.options.prepareJob, now);
 		const dispatched: Task[] = [];
 		for (const candidate of this.eligible()) {
 			const task = this.options.store.reserveTask(
@@ -36,10 +40,11 @@ export class Scheduler {
 				this.options.registry.intent.version,
 				now,
 				this.capacity,
+				this.options.prepareJob,
 			);
 			if (!task) continue;
 			try {
-				await this.options.dispatch(task);
+				await this.options.dispatch?.(task);
 				dispatched.push(task);
 			} catch {
 				this.options.store.setTaskState(task.id, "blocked", now, "blocker");
