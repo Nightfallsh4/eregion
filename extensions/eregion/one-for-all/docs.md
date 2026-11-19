@@ -461,6 +461,22 @@ handoff. A failure is sent back to the **same persistent Builder session**
 quality-repair turns, defaulting to three. No workflow can complete until every
 required command exits successfully.
 
+### Workflow tiers
+
+`workflows/tiers.json` defines named role-model and role-effort policies. A bundled workflow's optional `tier` field selects its default policy (`b` uses `fast`; the PBT, DPBT, PBR, and DPBR variants use `standard`). The project may provide `.pi/workflows/tiers.json`: an entry with the same name merges its `models` and `efforts` role maps over the bundled tier, and a new name adds a project-only tier.
+
+A caller selects another policy for one new run with `--tier <name>` on `/b`, `/pbt`, `/dpbt`, `/pbr`, `/dpbr`, or `/flow`, or with the `tier` field of `pbt_start`. Unknown, duplicate, or valueless selections fail before a run starts. The selected name is retained in `WorkflowState`, and a resume retains its recorded resolved role policy. Tiers affect only Pi model and effort configuration: they never change a workflow runner, its phase topology, required quality profile, Pi/Claude executor, or Claude configuration.
+
+Bundled roles resolve as follows:
+
+| Tier | Models | Efforts |
+| --- | --- | --- |
+| `fast` | Planner Terra; every other role Luna | medium throughout |
+| `standard` | Terra except Luna for `documentation` and `getDocs` | high Planner/Reviewer; medium otherwise |
+| `critical` | Sol Planner; Terra non-documentation roles; Luna `documentation` and `getDocs` | high throughout |
+
+For an effective tier, role-specific model/effort environment variables remain strongest. A legacy workflow with no `tier` retains its direct `models` and `efforts` behavior; a project workflow that supplies only one direct map inherits the other map from its bundled tier. The normal per-role model/effort resolution below then applies to the selected map.
+
 ### Per-subagent models and effort
 
 Each subagent role (planner, designer, builder, tester, documentation) can be pinned to its own
@@ -508,7 +524,7 @@ legacy `PBT_FLOW_MODEL`):
 - `PBT_FLOW_MODEL_TESTER=provider/model`
 - `PBT_FLOW_MODEL_DOCUMENTATION=provider/model`
 
-Resolution order: role env override → workflow `models[role]` → `models.default`
+Resolution order: role env override → effective tier or legacy workflow `models[role]` → effective tier or legacy workflow `models.default`
 → legacy `PBT_FLOW_MODEL` → durable new-session default → first available
 authenticated model. A value that cannot be resolved or authenticated falls
 through to the next layer. Before a workflow starts, a missing explicitly
@@ -535,9 +551,8 @@ processes use the durable new-session default (see `subagent.ts#getSubagentModel
 ### Per-subagent effort
 
 Use the parallel top-level `efforts` block to set Pi reasoning (`--thinking`)
-levels per role. Valid values are `off`, `minimal`, `low`, `medium`, `high`,
-`xhigh`, and `max`. Every workflow subagent defaults to `high`, including the
-optional Docs subagent. Manual `/doc` work uses the invoking session's active
+levels per role for legacy no-tier definitions. Valid values are `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, and `max`. Bundled tiers set the default effort deliberately; manual `/doc` work uses the invoking session's active
 model and thinking level. Pi automatically uses the nearest supported thinking
 level if the selected model does not support the requested one.
 
@@ -574,16 +589,14 @@ Environment overrides mirror the model configuration:
 - `PBT_FLOW_EFFORT_TESTER=high`
 - `PBT_FLOW_EFFORT_DOCUMENTATION=high`
 
-Resolution order is role env override → workflow `efforts[role]` →
-`efforts.default` → `PBT_FLOW_EFFORT` → `high`. Invalid effort values are
+Resolution order is role env override → effective tier or legacy workflow `efforts[role]` →
+effective tier or legacy workflow `efforts.default` → `PBT_FLOW_EFFORT` → `high`. Invalid effort values are
 ignored, preserving the high default. The effective role → effort map is shown
 at run start, included in `/pbt-status`, and persisted in `state.json` under
 `agentEfforts`.
 
 Workflow definitions merge the package's bundled presets with a project's
-`.pi/workflows/*.json`: a project override without an `efforts` block inherits
-the bundled high-effort defaults, just as it inherits bundled `models` when it
-has no `models` block.
+`.pi/workflows/*.json`. Prefer a project tier override for reusable role-policy changes; direct `efforts` maps remain supported for legacy no-tier workflow definitions.
 - `/dpbt <request>` — starts DPBT with repository-inferred design decisions. Once the local preview URL is announced,
   review it in a browser; click a proposed UI area to annotate it, save notes,
   choose **Request changes** for another designer revision, or use **Approve design** to unlock planning. `/flow dpbt <request>` is equivalent.

@@ -64,6 +64,7 @@ import {
 	formatWorkflowCatalog,
 	loadWorkflowDefinitions,
 	resolveWorkflow,
+	resolveWorkflowTier,
 	type WorkflowDefinition,
 } from "./workflows.js";
 import { buildQualitySetupTask, QUALITY_CONFIG_PATH } from "./quality.js";
@@ -90,7 +91,7 @@ const PROVIDER_FLAG_ROLES: Record<string, SubagentRole> = {
 	"get-docs": "getDocs",
 };
 const PROVIDER_USAGE =
-	"[--pc] [--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
+	"[--tier <name>] [--pc] [--provider pi|claude] [--provider-<role> pi|claude] [--claude-auto] (roles: designer, planner, builder, tester, reviewer, documentation, get-docs)";
 
 const WorkflowStartParams = Type.Object({
 	request: Type.String({
@@ -98,6 +99,11 @@ const WorkflowStartParams = Type.Object({
 	}),
 	workflow: Type.Optional(
 		Type.String({ description: "Workflow catalog ID; defaults to pbt-simple" }),
+	),
+	tier: Type.Optional(
+		Type.String({
+			description: "Named model-and-effort tier for this new run",
+		}),
 	),
 	interactive: Type.Optional(
 		Type.Boolean({
@@ -510,7 +516,13 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		ctx: ExtensionCommandContext,
 		documentationRequested = false,
 		executionOverrides: ExecutionOverrides = {},
+		requestedTier?: string,
 	): Promise<void> {
+		const tier = resolveWorkflowTier(ctx.cwd, definition, requestedTier);
+		if (tier.error) {
+			ctx.ui.notify(tier.error, "warning");
+			return;
+		}
 		// Each orchestrator delivers its final report through the replaceable UI.
 		// Do not pass diagnostics through Pi's permanent notification layer.
 		if (definition.runner === "build") {
@@ -523,10 +535,11 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				undefined,
 				false,
 				definition.id,
-				definition.models,
+				tier.models,
 				documentationRequested,
-				definition.efforts,
+				tier.efforts,
 				executionOverrides,
+				tier.tier,
 			);
 			return;
 		}
@@ -541,9 +554,10 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				undefined,
 				definition.id,
 				definition.runner === "dpbr",
-				definition.models,
-				definition.efforts,
+				tier.models,
+				tier.efforts,
 				executionOverrides,
+				tier.tier,
 			);
 			return;
 		}
@@ -558,10 +572,11 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			false,
 			definition.id,
 			definition.runner === "dpbt",
-			definition.models,
+			tier.models,
 			documentationRequested,
-			definition.efforts,
+			tier.efforts,
 			executionOverrides,
+			tier.tier,
 		);
 	}
 
@@ -600,6 +615,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		interactive: boolean;
 		documentationRequested: boolean;
 		executionOverrides: ExecutionOverrides;
+		tier?: string;
 		valid: boolean;
 	} {
 		const invalid = {
@@ -612,6 +628,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 		let interactive = false;
 		let documentationRequested = false;
 		let claudeAuto = false;
+		let tier: string | undefined;
 		const executionOverrides: ExecutionOverrides = {};
 		const requestParts: string[] = [];
 		const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -621,7 +638,11 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			// --doc remains accepted for existing scripts; advertise --docs so its
 			// plural form clearly denotes the distinct documentation phase.
 			if (part === "--docs" || part === "--doc") documentationRequested = true;
-			else if (part === "--claude-auto") {
+			else if (part === "--tier") {
+				const candidate = parts[++index];
+				if (tier || !candidate || candidate.startsWith("--")) return invalid;
+				tier = candidate;
+			} else if (part === "--claude-auto") {
 				if (claudeAuto) return invalid;
 				claudeAuto = true;
 			} else if (allowInteractive && part === "--interactive")
@@ -654,6 +675,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 			interactive,
 			documentationRequested,
 			executionOverrides,
+			...(tier ? { tier } : {}),
 			valid: true,
 		};
 	}
@@ -678,6 +700,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				ctx,
 				parsed.documentationRequested,
 				parsed.executionOverrides,
+				parsed.tier,
 			),
 		);
 	}
@@ -702,6 +725,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				ctx,
 				parsed.documentationRequested,
 				parsed.executionOverrides,
+				parsed.tier,
 			),
 		);
 	}
@@ -726,6 +750,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				ctx,
 				parsed.documentationRequested,
 				parsed.executionOverrides,
+				parsed.tier,
 			),
 		);
 	}
@@ -751,6 +776,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				ctx,
 				false,
 				parsed.executionOverrides,
+				parsed.tier,
 			),
 		);
 	}
@@ -777,6 +803,7 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				ctx,
 				parsed.documentationRequested,
 				parsed.executionOverrides,
+				parsed.tier,
 			),
 		);
 	}
@@ -1068,21 +1095,21 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 				"",
 				"PBT workflow commands:",
 				"  /pbt-lint-setup [--force] — inspect the project and configure its required quality profile",
-				"  /pbt [--interactive] [--docs] <request> — plan/build/test; --docs runs the final Docs-agent phase",
-				"  /b [--docs] <request> — focused build, required lint, and optional final Docs-agent phase",
-				"  /doc — visibly inspect, update, and clean docs/ in this current session",
-				"  /b-resume [run-id] [--reset-iteration] — resume a stopped just-build run",
+				"  /pbt [--interactive] [--docs] [--tier <name>] <request> - plan/build/test; --docs runs the final Docs-agent phase",
+				"  /b [--docs] [--tier <name>] <request> - focused build, required lint, and optional final Docs-agent phase",
+				"  /doc - visibly inspect, update, and clean docs/ in this current session",
+				"  /b-resume [run-id] [--reset-iteration] - resume a stopped just-build run",
 				"  /b-stop [run-id] — stop an active just-build run",
 				"  /b-status [run-id] / /b-inspect [run-id] [limit] — inspect just-build progress",
 				"  /b-cleanup [run-id] — close its Builder tab and remove the persistent session",
-				"  /dpbt [--docs] <request> — design/review a mockup, then plan/build/test and an optional Docs-agent phase",
-				"  /dpbt --interactive [--docs] <request> — ask design questions before mockup/review; then plan/build/test",
+				"  /dpbt [--docs] [--tier <name>] <request> - design/review a mockup, then plan/build/test and an optional Docs-agent phase",
+				"  /dpbt --interactive [--docs] <request> - ask design questions before mockup/review; then plan/build/test",
 				"  /dpbt-resume [run-id] [--reset-iteration] — resume a stopped/review-pending DPBT run",
 				"  /dpbt-stop [run-id] — stop an active DPBT run",
 				"  /dpbt-cleanup [run-id] — close DPBT tabs, preview server, and subagent sessions",
 				"  /pbt-resume [run-id] [--reset-iteration] — resume a stopped run; reset the iteration budget when needed",
 				"  /pbt-cleanup [run-id] — close tabs and remove subagent sessions",
-				"  /flow <workflow-id> [--interactive] [--docs] <request> — run a named workflow",
+				"  /flow <workflow-id> [--interactive] [--docs] [--tier <name>] <request> - run a named workflow",
 				"  Provider flags (new runs only; /pbt /dpbt /pbr /dpbr /b /flow): --provider pi|claude, --provider-<role> pi|claude (designer, planner, builder, tester, reviewer, documentation, get-docs); resumes keep their recorded providers",
 				"",
 				"Recent runs:",
@@ -1451,6 +1478,13 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 					],
 					details: {},
 				};
+			const tier = resolveWorkflowTier(ctx.cwd, definition, params.tier);
+			if (tier.error)
+				return {
+					content: [{ type: "text", text: tier.error }],
+					details: {},
+					isError: true,
+				};
 			const overrides = toolProviderOverrides(params);
 			const state =
 				definition.runner === "build"
@@ -1463,10 +1497,11 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 							undefined,
 							false,
 							definition.id,
-							definition.models,
+							tier.models,
 							params.docs ?? params.doc ?? false,
-							definition.efforts,
+							tier.efforts,
 							overrides,
+							tier.tier,
 						)
 					: definition.runner === "pbr" || definition.runner === "dpbr"
 						? await runReviewWorkflow(
@@ -1479,9 +1514,10 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 								undefined,
 								definition.id,
 								definition.runner === "dpbr",
-								definition.models,
-								definition.efforts,
+								tier.models,
+								tier.efforts,
 								overrides,
+								tier.tier,
 							)
 						: await runWorkflow(
 								pi,
@@ -1494,10 +1530,11 @@ export default function oneForAllExtension(pi: ExtensionAPI) {
 								false,
 								definition.id,
 								definition.runner === "dpbt",
-								definition.models,
+								tier.models,
 								params.docs ?? params.doc ?? false,
-								definition.efforts,
+								tier.efforts,
 								overrides,
+								tier.tier,
 							);
 			return {
 				content: [{ type: "text", text: buildFinalReport(state) }],

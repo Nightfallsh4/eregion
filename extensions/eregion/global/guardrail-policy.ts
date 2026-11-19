@@ -188,6 +188,14 @@ function isDirectWorktrunkCreate(command: string): boolean {
 	return creates && json;
 }
 
+function isWorktrunkCreate(command: string): boolean {
+	if (isDirectWorktrunkCreate(command)) return true;
+	const match = command
+		.trim()
+		.match(/^wt\s+list\s+--format=json\s*>\s*\/dev\/null\s*&&\s*(.+)$/);
+	return match !== null && isDirectWorktrunkCreate(match[1]);
+}
+
 function createdWorktreePath(output: string): string | undefined {
 	for (const line of output.split(/\r?\n/)) {
 		try {
@@ -227,7 +235,7 @@ export function grantCreatedWorktrunkPath(
 	output: string,
 	cwd: string,
 ): string | undefined {
-	if (!isDirectWorktrunkCreate(command)) return undefined;
+	if (!isWorktrunkCreate(command)) return undefined;
 	const path = createdWorktreePath(output);
 	if (!path || !isAbsolute(path)) return undefined;
 	try {

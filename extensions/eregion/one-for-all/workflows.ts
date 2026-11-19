@@ -38,6 +38,8 @@ export interface WorkflowDefinition {
 	models?: SubagentModels;
 	/** Per-subagent Pi reasoning levels declared by the workflow JSON. */
 	efforts?: SubagentEfforts;
+	/** Named model-and-effort policy selected by this workflow. */
+	tier?: string;
 	/** Role executor selection, independent of Pi provider/model pins. */
 	execution?: ExecutionConfiguration;
 	/** Claude Code options for roles selected by `execution`. */
@@ -47,6 +49,19 @@ export interface WorkflowDefinition {
 }
 
 const DEFAULT_EFFORTS: SubagentEfforts = { default: "high" };
+
+export interface WorkflowTier {
+	name: string;
+	models: SubagentModels;
+	efforts: SubagentEfforts;
+}
+
+export interface ResolvedWorkflowTier {
+	tier?: string;
+	models?: SubagentModels;
+	efforts?: SubagentEfforts;
+	error?: string;
+}
 
 const FALLBACKS: WorkflowDefinition[] = [
 	{
@@ -149,6 +164,9 @@ const FALLBACKS: WorkflowDefinition[] = [
 		efforts: DEFAULT_EFFORTS,
 	},
 ];
+
+for (const fallback of FALLBACKS)
+	fallback.tier = fallback.id === "b" ? "fast" : "standard";
 
 const PHASE_ROLE_KEYS: Record<string, SubagentRole> = {
 	plan: "planner",
@@ -266,6 +284,7 @@ function definitionFromJson(
 		: undefined;
 	const models = parseSubagentModels(value);
 	const efforts = parseSubagentEfforts(value);
+	const tier = asString(value.tier)?.trim();
 	const execution = parseExecutionConfiguration(value);
 	return {
 		id,
@@ -287,9 +306,66 @@ function definitionFromJson(
 		configPath,
 		...(models ? { models } : {}),
 		...(efforts ? { efforts } : {}),
+		...(tier ? { tier } : {}),
 		...(execution.execution ? { execution: execution.execution } : {}),
 		...(execution.claude ? { claude: execution.claude } : {}),
 		...(execution.error ? { configurationError: execution.error } : {}),
+	};
+}
+
+function collectWorkflowTiers(filePath: string): Map<string, WorkflowTier> {
+	const tiers = new Map<string, WorkflowTier>();
+	try {
+		const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+		if (!isRecord(parsed)) return tiers;
+		for (const [name, value] of Object.entries(parsed)) {
+			if (!/^[a-z0-9][a-z0-9-]*$/.test(name) || !isRecord(value)) continue;
+			tiers.set(name, {
+				name,
+				models: parseSubagentModels(value) || {},
+				efforts: parseSubagentEfforts(value) || {},
+			});
+		}
+	} catch {
+		// Tier files are optional; malformed entries do not hide valid workflows.
+	}
+	return tiers;
+}
+
+/** Load bundled tier policies merged with optional project-local role overrides. */
+export function loadWorkflowTiers(cwd: string): Map<string, WorkflowTier> {
+	const tiers = collectWorkflowTiers(packagePath("workflows", "tiers.json"));
+	for (const [name, override] of collectWorkflowTiers(
+		path.join(cwd, ".pi", "workflows", "tiers.json"),
+	)) {
+		const base = tiers.get(name);
+		tiers.set(name, {
+			name,
+			models: { ...base?.models, ...override.models },
+			efforts: { ...base?.efforts, ...override.efforts },
+		});
+	}
+	return tiers;
+}
+
+/** Resolve the named policy for a workflow, retaining legacy direct role maps when it has no tier. */
+export function resolveWorkflowTier(
+	cwd: string,
+	definition: WorkflowDefinition,
+	requestedTier?: string,
+): ResolvedWorkflowTier {
+	const tierName = requestedTier?.trim() || definition.tier;
+	if (!tierName)
+		return {
+			...(definition.models ? { models: definition.models } : {}),
+			...(definition.efforts ? { efforts: definition.efforts } : {}),
+		};
+	const tier = loadWorkflowTiers(cwd).get(tierName);
+	if (!tier) return { error: `Unknown workflow tier: ${tierName}` };
+	return {
+		tier: tier.name,
+		models: { ...tier.models },
+		efforts: { ...tier.efforts },
 	};
 }
 
@@ -335,13 +411,29 @@ export function loadWorkflowDefinitions(cwd: string): WorkflowDefinition[] {
 	const projectDir = path.join(cwd, ".pi", "workflows");
 	for (const [id, projectDefinition] of collectWorkflowDirectory(projectDir)) {
 		const base = byId.get(id);
-		// An override inherits package defaults when it does not specify its own,
-		// so editing a preset affects older project-local copies too.
-		if (!projectDefinition.models && base?.models) {
-			projectDefinition.models = base.models;
+		// A legacy local definition keeps its direct role configuration. A local
+		// definition with neither map adopts the bundled workflow's tier baseline.
+		if (
+			!projectDefinition.tier &&
+			!projectDefinition.models &&
+			!projectDefinition.efforts
+		) {
+			projectDefinition.tier = base?.tier;
 		}
-		if (!projectDefinition.efforts && base?.efforts) {
-			projectDefinition.efforts = base.efforts;
+		const baseTier = base ? resolveWorkflowTier(cwd, base) : {};
+		if (
+			!projectDefinition.tier &&
+			!projectDefinition.models &&
+			baseTier.models
+		) {
+			projectDefinition.models = baseTier.models;
+		}
+		if (
+			!projectDefinition.tier &&
+			!projectDefinition.efforts &&
+			baseTier.efforts
+		) {
+			projectDefinition.efforts = baseTier.efforts;
 		}
 		projectDefinition.execution = mergeExecutionConfiguration(
 			base?.execution,
@@ -362,6 +454,17 @@ export function loadWorkflowDefinitions(cwd: string): WorkflowDefinition[] {
 	}
 	for (const fallback of FALLBACKS)
 		if (!byId.has(fallback.id)) byId.set(fallback.id, fallback);
+	const tiers = loadWorkflowTiers(cwd);
+	for (const definition of byId.values()) {
+		if (definition.tier && !tiers.has(definition.tier)) {
+			definition.configurationError = [
+				definition.configurationError,
+				`Unknown workflow tier: ${definition.tier}`,
+			]
+				.filter(Boolean)
+				.join("; ");
+		}
+	}
 	return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 

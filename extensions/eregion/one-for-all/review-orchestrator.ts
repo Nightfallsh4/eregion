@@ -129,6 +129,7 @@ export async function runReviewWorkflow(
 	models?: SubagentModels,
 	efforts?: SubagentEfforts,
 	overrides?: ExecutionOverrides,
+	tier?: string,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const runId = resumeState?.runId || createRunId();
@@ -141,6 +142,7 @@ export async function runReviewWorkflow(
 	const state: WorkflowState = resumeState || {
 		workflowName: useDesignReview ? "dpbr" : "pbr",
 		workflowId,
+		...(tier ? { tier } : {}),
 		request,
 		runId,
 		planPath: builderPlanPath,
@@ -159,6 +161,7 @@ export async function runReviewWorkflow(
 		activityLogPath: path.join(runDir, "activity.jsonl"),
 		eventCount: 0,
 	};
+	state.tier = state.tier || tier;
 	const controller = new AbortController();
 	if (externalSignal?.aborted) controller.abort();
 	else
@@ -171,8 +174,13 @@ export async function runReviewWorkflow(
 		commands: config.commands,
 		required: config.required,
 	};
-	const agentModels = resolveSubagentModels(ctx, models);
-	const agentEfforts = resolveSubagentEfforts(efforts);
+	const agentModels = resolveSubagentModels(
+		ctx,
+		resumeState?.agentModels || models,
+	);
+	const agentEfforts = resolveSubagentEfforts(
+		(resumeState?.agentEfforts as SubagentEfforts) || efforts,
+	);
 	const herdrTui = isHerdrTuiEnabled();
 	state.agentModels = agentModels;
 	state.agentEfforts = agentEfforts;

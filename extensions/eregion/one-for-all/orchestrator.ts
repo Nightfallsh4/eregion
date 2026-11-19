@@ -127,6 +127,7 @@ export async function runWorkflow(
 	documentationRequested = false,
 	efforts?: SubagentEfforts,
 	overrides?: ExecutionOverrides,
+	tier?: string,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const resumed = Boolean(resumeState);
@@ -165,6 +166,7 @@ export async function runWorkflow(
 	const state: WorkflowState = resumeState || {
 		workflowName: useDesignReview ? "dpbt" : WORKFLOW_NAME,
 		workflowId,
+		...(tier ? { tier } : {}),
 		request,
 		runId,
 		planPath,
@@ -204,6 +206,7 @@ export async function runWorkflow(
 	state.workflowName =
 		state.workflowName || (useDesignReview ? "dpbt" : WORKFLOW_NAME);
 	state.workflowId = state.workflowId || workflowId;
+	state.tier = state.tier || tier;
 	state.builderPlanPath = planPaths.builderPlanPath;
 	state.testerPlanPath = planPaths.testerPlanPath;
 	state.planPath = planPaths.builderPlanPath;
@@ -335,8 +338,15 @@ export async function runWorkflow(
 		});
 		if (missingOpenRouterModel) await refreshOpenRouterModels(pi);
 
-		const subagentModels = resolveSubagentModels(ctx, models);
-		const subagentEfforts = resolveSubagentEfforts(efforts);
+		const subagentModels = resolveSubagentModels(
+			ctx,
+			resumed && state.agentModels ? state.agentModels : models,
+		);
+		const subagentEfforts = resolveSubagentEfforts(
+			resumed && state.agentEfforts
+				? (state.agentEfforts as SubagentEfforts)
+				: efforts,
+		);
 		const modelFor = (role: SubagentRole): string | undefined =>
 			subagentModels[role];
 		const effortFor = (role: SubagentRole) => subagentEfforts[role];
