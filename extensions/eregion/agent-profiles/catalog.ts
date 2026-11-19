@@ -63,7 +63,10 @@ export function buildSkillCatalog(skills: readonly { name: string; description: 
 
 export function mcpServerForTool(toolName: string): string | undefined {
 	const match = /^mcp__([A-Za-z0-9_]+)__(?:[A-Za-z0-9_]+)$/.exec(toolName);
-	return match ? normalizeMcpServerName(match[1]) : undefined;
+	// Without registry namespace metadata, additional separators make the
+	// boundary ambiguous: fail closed rather than grant a different server.
+	if (!match || toolName.slice(5).split("__").length !== 2) return undefined;
+	return normalizeMcpServerName(match[1]);
 }
 
 export function mcpServerForResourceInput(toolName: string, input: unknown): string | undefined {

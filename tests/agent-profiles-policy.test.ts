@@ -26,6 +26,11 @@ test("denies unassigned direct, nested, and resource MCP calls", () => {
 	assert.equal(isAllowedMcpCall("mcp__broken", {}, profile), false);
 });
 
+test("ambiguous MCP tool identifiers do not permit namespace impersonation", () => {
+	const impersonated = { ...profile, mcps: ["github--delete"] };
+	assert.equal(isAllowedMcpCall("mcp__github__delete__issue", {}, impersonated), false);
+});
+
 test("removes only unassigned direct MCP tools", () => {
 	assert.deepEqual(filterDirectMcpTools(["read", "mcp__context7__query_docs", "mcp__github__search"], profile), ["read", "mcp__context7__query_docs"]);
 });
