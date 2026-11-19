@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 const { default: registerAgentProfiles } = await import("../extensions/eregion/agent-profiles/index.ts");
 const { missingPackageExtensionNames } = await import("../extensions/eregion/resources.ts");
-const { runCreateAgentWizard } = await import("../extensions/eregion/agent-profiles/ui.ts");
+const { runCreateAgentWizard, selectMany, editProfileAssignments, editSharedAssignments } = await import("../extensions/eregion/agent-profiles/ui.ts");
 const { resolveProfiles } = await import("../extensions/eregion/agent-profiles/storage.ts");
 
 function fakePi() {
@@ -27,17 +27,47 @@ function fakePi() {
 	};
 }
 
+test("catalogue multi-select toggles items and returns only selected names", async () => {
+	const replies = ["[ ] alpha — First", "[x] beta — Second", "Done"];
+	const selected = await selectMany({ select: async (_title: string, choices: string[]) => { const reply = replies.shift()!; assert.ok(choices.includes(reply)); return reply; } }, "Skills", [{ name: "alpha", description: "First" }, { name: "beta", description: "Second" }], ["beta"]);
+	assert.deepEqual(selected, ["alpha"]);
+});
+
 test("interactive creation reviews a prompt and saves selected skills and MCPs", async (t) => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-wizard-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const answers = ["release-manager", "Coordinates releases", "writing-plans", "context7"];
-	const ctx = { cwd: root, hasUI: true, isProjectTrusted: () => true, ui: { input: async () => answers.shift(), editor: async () => "Reviewed role prompt", select: async () => "project", confirm: async () => true } };
+	const answers = ["release-manager", "Coordinates releases"];
+	const selections = ["[ ] writing-plans — Plan", "Done", "[ ] context7 — Docs", "Done", "project"];
+	const ctx = { cwd: root, hasUI: true, isProjectTrusted: () => true, ui: { input: async () => answers.shift(), editor: async () => "Reviewed role prompt", select: async () => selections.shift(), confirm: async () => true } };
 	const state = resolveProfiles(root, { globalDirectory: path.join(root, "global") });
-	assert.equal(await runCreateAgentWizard(ctx, state), "release-manager");
+	assert.equal(await runCreateAgentWizard(ctx, state, "", { skills: [{ name: "writing-plans", description: "Plan" }], mcps: [{ name: "context7", description: "Docs" }] }), "release-manager");
 	const saved = resolveProfiles(root, { globalDirectory: path.join(root, "global") }).profiles.get("release-manager")!;
 	assert.equal(saved.systemPrompt, "Reviewed role prompt");
 	assert.deepEqual(saved.skills, ["writing-plans"]);
 	assert.deepEqual(saved.mcps, ["context7"]);
+});
+
+test("edits built-in role assignments by writing a project override", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-edit-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const choices = ["project", "[ ] writing-plans — Plan", "Done", "[ ] context7 — Docs", "Done"];
+	const ctx = { cwd: root, isProjectTrusted: () => true, ui: { select: async () => choices.shift() } };
+	const state = resolveProfiles(root, { globalDirectory: path.join(root, "global") });
+	await editProfileAssignments(ctx, state, "documentation", { skills: [{ name: "writing-plans", description: "Plan" }], mcps: [{ name: "context7", description: "Docs" }] });
+	const changed = resolveProfiles(root, { globalDirectory: path.join(root, "global") }).profiles.get("documentation")!;
+	assert.equal(changed.source, "project");
+	assert.deepEqual(changed.skills, ["writing-plans"]);
+	assert.deepEqual(changed.mcps, ["context7"]);
+});
+
+test("edits shared assignments without changing role definitions", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-shared-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const choices = ["project", "[ ] writing-plans — Plan", "Done", "Done"];
+	const ctx = { cwd: root, isProjectTrusted: () => true, ui: { select: async () => choices.shift() } };
+	const options = { globalDirectory: path.join(root, "global") };
+	await editSharedAssignments(ctx, resolveProfiles(root, options), { skills: [{ name: "writing-plans", description: "Plan" }], mcps: [] });
+	assert.ok(resolveProfiles(root, options).profiles.get("general")!.skills.includes("writing-plans"));
 });
 
 test("registers agent profile commands, aliases, and profile CLI flag", () => {

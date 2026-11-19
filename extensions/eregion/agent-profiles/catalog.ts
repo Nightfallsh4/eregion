@@ -27,6 +27,7 @@ interface McpConfig {
 export interface McpCatalogOptions {
 	globalDirectory?: string;
 	configDirectory?: string;
+	projectTrusted?: boolean;
 	registeredServers?: Array<{ name: string; config?: { description?: string; enabled?: boolean } }>;
 	tools?: Array<{ name: string; description?: string }>;
 }
@@ -75,7 +76,7 @@ export function loadMcpCatalog(cwd: string, options: McpCatalogOptions = {}): Mc
 	const globalDirectory = options.globalDirectory || defaultGlobalDirectory();
 	const configDirectory = options.configDirectory || ".pi";
 	const global = readServers(path.join(globalDirectory, "mcp.json"));
-	const project = readServers(path.join(cwd, configDirectory, "mcp.json"));
+	const project = options.projectTrusted === false ? {} : readServers(path.join(cwd, configDirectory, "mcp.json"));
 	const entries = new Map<string, McpCatalogItem>();
 	for (const [name, config] of Object.entries(global)) {
 		entries.set(normalizeMcpServerName(name), { name, description: typeof config.description === "string" ? config.description : undefined, enabled: config.enabled !== false, source: "global" });

@@ -7,6 +7,20 @@ export function renderProfilesForHeadless(state: ResolvedProfiles): string {
 	).join("\n");
 }
 
+export async function selectMany(ui: { select: (title: string, choices: string[]) => Promise<string | undefined> }, title: string, items: readonly { name: string; description?: string }[], initial: readonly string[] = []): Promise<string[] | undefined> {
+	const selected = new Set(initial);
+	while (true) {
+		const labels = items.map((item) => `[${selected.has(item.name) ? "x" : " "}] ${item.name}${item.description ? ` — ${item.description}` : ""}`);
+		const choice = await ui.select(title, ["Done", ...labels]);
+		if (choice === undefined) return undefined;
+		if (choice === "Done") return items.filter((item) => selected.has(item.name)).map((item) => item.name);
+		const index = labels.indexOf(choice);
+		if (index < 0) return undefined;
+		const name = items[index].name;
+		if (selected.has(name)) selected.delete(name); else selected.add(name);
+	}
+}
+
 export function validateProfileName(name: string): string | undefined {
 	return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) ? undefined : "Profile names must use lowercase letters, numbers, and single hyphens.";
 }
@@ -24,7 +38,9 @@ export function saveCustomProfile(options: { cwd: string; scope: ProfileScope; n
 	saveProfile(options.scope, options.cwd, document, { globalDirectory: options.globalDirectory });
 }
 
-export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, args = ""): Promise<string> {
+export interface AssignmentCatalog { skills: Array<{ name: string; description?: string }>; mcps: Array<{ name: string; description?: string }> }
+
+export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, args = "", catalog: AssignmentCatalog = { skills: [], mcps: [] }): Promise<string> {
 	const [argName = "", ...descriptionParts] = args.trim().split(/\s+/);
 	let name = argName;
 	let description = descriptionParts.join(" ").trim();
@@ -41,12 +57,12 @@ export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, ar
 		if (!description) throw new Error("Agent creation cancelled.");
 		prompt = await ctx.ui.editor("Review the agent prompt", buildCustomProfilePrompt(name, description));
 		if (prompt === undefined) throw new Error("Agent creation cancelled.");
-		const skillText = await ctx.ui.input("Assigned skills (comma-separated; empty for none)", "");
-		if (skillText === undefined) throw new Error("Agent creation cancelled.");
-		const mcpText = await ctx.ui.input("Assigned MCP servers (comma-separated; empty for none)", "");
-		if (mcpText === undefined) throw new Error("Agent creation cancelled.");
-		skills = skillText.split(",").map((x: string) => x.trim()).filter(Boolean);
-		mcps = mcpText.split(",").map((x: string) => x.trim()).filter(Boolean);
+		const selectedSkills = await selectMany(ctx.ui, "Assigned skills", catalog.skills);
+		if (!selectedSkills) throw new Error("Agent creation cancelled.");
+		const selectedMcps = await selectMany(ctx.ui, "Assigned MCP servers", catalog.mcps);
+		if (!selectedMcps) throw new Error("Agent creation cancelled.");
+		skills = selectedSkills;
+		mcps = selectedMcps;
 		const selected = await ctx.ui.select("Save profile scope", ["project", "global"]);
 		if (selected !== "project" && selected !== "global") throw new Error("Agent creation cancelled.");
 		scope = selected;
@@ -63,6 +79,42 @@ export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, ar
 	return name;
 }
 
-export async function showAgentProfiles(ctx: any, state: ResolvedProfiles): Promise<void> {
-	ctx.ui?.notify?.(renderProfilesForHeadless(state), "info");
+export async function editProfileAssignments(ctx: any, state: ResolvedProfiles, name: string, catalog: AssignmentCatalog): Promise<void> {
+	const profile = state.profiles.get(name);
+	if (!profile) throw new Error(`Unknown profile: ${name}`);
+	const scope = await ctx.ui.select("Save override scope", ["project", "global"]);
+	if (scope !== "project" && scope !== "global") return;
+	if (scope === "project" && !ctx.isProjectTrusted?.()) throw new Error("Cannot save a project profile until the project is trusted.");
+	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
+	const current = existing.profiles[name] || profile;
+	const skills = await selectMany(ctx.ui, "Assigned skills", catalog.skills, current.skills);
+	if (!skills) return;
+	const mcps = await selectMany(ctx.ui, "Assigned MCP servers", catalog.mcps, current.mcps);
+	if (!mcps) return;
+	const document = structuredClone(existing);
+	document.profiles[name] = { description: current.description, ...(current.systemPrompt ? { systemPrompt: current.systemPrompt } : {}), skills, mcps };
+	saveProfile(scope, ctx.cwd, document, { globalDirectory: state.layers.global.path.replace(/[/\\]agent-profiles\.json$/, "") });
+}
+
+export async function editSharedAssignments(ctx: any, state: ResolvedProfiles, catalog: AssignmentCatalog): Promise<void> {
+	const scope = await ctx.ui.select("Save shared assignments scope", ["project", "global"]);
+	if (scope !== "project" && scope !== "global") return;
+	if (scope === "project" && !ctx.isProjectTrusted?.()) throw new Error("Cannot save a project profile until the project is trusted.");
+	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
+	const skills = await selectMany(ctx.ui, "Shared skills", catalog.skills, existing.sharedSkills);
+	if (!skills) return;
+	const mcps = await selectMany(ctx.ui, "Shared MCP servers", catalog.mcps, existing.sharedMcps);
+	if (!mcps) return;
+	saveProfile(scope, ctx.cwd, { ...existing, sharedSkills: skills, sharedMcps: mcps }, { globalDirectory: state.layers.global.path.replace(/[/\\]agent-profiles\.json$/, "") });
+}
+
+export async function showAgentProfiles(ctx: any, state: ResolvedProfiles, catalog?: AssignmentCatalog): Promise<void> {
+	if (!ctx.hasUI || !catalog) { ctx.ui?.notify?.(renderProfilesForHeadless(state), "info"); return; }
+	const names = [...state.profiles.keys()].sort();
+	const name = await ctx.ui.select("Agent profiles", ["Edit shared assignments", ...names]);
+	if (name === "Edit shared assignments") { await editSharedAssignments(ctx, state, catalog); return; }
+	if (!name || !state.profiles.has(name)) return;
+	const profile = state.profiles.get(name)!;
+	const action = await ctx.ui.select(`${name}: skills ${profile.skills.join(", ") || "none"}; MCPs ${profile.mcps.join(", ") || "none"}`, ["Edit assignments", "Close"]);
+	if (action === "Edit assignments") await editProfileAssignments(ctx, state, name, catalog);
 }

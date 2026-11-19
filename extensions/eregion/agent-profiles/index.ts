@@ -3,6 +3,8 @@ import { filterDirectMcpTools, filterSkills, isAllowedMcpCall, isAllowedSkillCom
 import { restoreSelectedProfile, resolveProfiles } from "./storage.js";
 import type { EffectiveProfile, ResolvedProfiles } from "./types.js";
 import { runCreateAgentWizard, showAgentProfiles } from "./ui.js";
+import { buildSkillCatalog, loadMcpCatalog } from "./catalog.js";
+import * as path from "node:path";
 
 export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	let resolved: ResolvedProfiles | undefined;
@@ -69,6 +71,7 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 		if (!name || !switchProfile(name, ctx)) ctx.ui?.notify?.(`Unknown agent profile: ${name || "(missing name)"}`, "warning");
 	};
 	for (const name of ["switch-agent", "swa"]) pi.registerCommand(name, { description: "Switch the active Eregion agent profile", getArgumentCompletions: completions, handler: switchHandler });
-	for (const name of ["list-agents", "la"]) pi.registerCommand(name, { description: "List available Eregion agent profiles", handler: async (_args: string, ctx: any) => { if (resolved) await showAgentProfiles(ctx, resolved); } });
-	pi.registerCommand("create-agent", { description: "Create an Eregion agent profile", handler: async (args: string, ctx: any) => { if (!resolved) refresh(ctx); try { const name = await runCreateAgentWizard(ctx, resolved!, args); refresh(ctx); switchProfile(name, ctx); ctx.ui?.notify?.(`Created project agent profile: ${name}`, "info"); } catch (error) { ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "warning"); } } });
+	const catalog = (ctx: any) => ({ skills: buildSkillCatalog(ctx.getSystemPromptOptions().skills), mcps: loadMcpCatalog(ctx.cwd, { globalDirectory: path.dirname(resolved!.layers.global.path), registeredServers: pi.getMcpServers(), tools: pi.getAllTools(), projectTrusted: ctx.isProjectTrusted?.() === true }) });
+	for (const name of ["list-agents", "la"]) pi.registerCommand(name, { description: "List and edit Eregion agent profiles", handler: async (_args: string, ctx: any) => { if (resolved) { await showAgentProfiles(ctx, resolved, ctx.hasUI ? catalog(ctx) : undefined); const current = selected; refresh(ctx); selected = current; applyTools(); } } });
+	pi.registerCommand("create-agent", { description: "Create an Eregion agent profile", handler: async (args: string, ctx: any) => { if (!resolved) refresh(ctx); try { const name = await runCreateAgentWizard(ctx, resolved!, args, catalog(ctx)); refresh(ctx); switchProfile(name, ctx); ctx.ui?.notify?.(`Created agent profile: ${name}`, "info"); } catch (error) { ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "warning"); } } });
 }
