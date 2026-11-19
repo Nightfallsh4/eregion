@@ -24,7 +24,7 @@ export interface DecisionScope {
 
 export type AuthenticatedActor = {
 	id: string;
-	role: "operator" | "coordinator";
+	role: "operator" | "coordinator" | "first-mate" | "project-manager";
 };
 export interface FactoryQuestion {
 	id: string;
@@ -36,7 +36,9 @@ export type DecisionPayload =
 	| { kind: "clarification"; payload: { questions: FactoryQuestion[] } }
 	| {
 			kind: "permission";
-			payload: { operation: "dependency-access"; scope: { registry: string } };
+			payload:
+				| { operation: "dependency-access"; scope: { registry: string } }
+				| { operation: "add_one_retry"; scope: { jobId: JobId } };
 	  };
 export type DecisionInput = DecisionPayload & {
 	requester: AuthenticatedActor;
@@ -135,6 +137,66 @@ export type JobState =
 	| "completed"
 	| "failed"
 	| "cancelled";
+
+export type TaskState =
+	| "queued"
+	| "triage"
+	| "running"
+	| "waiting"
+	| "blocked"
+	| "completed"
+	| "failed"
+	| "cancelled";
+
+export interface ProjectRepoRegistration {
+	id: RepoId;
+}
+export interface ProjectCharter {
+	id: ProjectId;
+	productContext: string;
+	goals: string[];
+	version: number;
+	repos: ProjectRepoRegistration[];
+	workflows: string[];
+	actions: string[];
+}
+export interface OperatorIntent {
+	version: number;
+	standingPreferences: string[];
+	priorities: Record<ProjectId, number>;
+}
+export interface TaskSource {
+	kind: "manual" | "cli";
+	externalId: string;
+}
+export interface TaskSubmission {
+	projectId: ProjectId;
+	title: string;
+	request: string;
+	source: TaskSource;
+	priority?: number;
+}
+export interface Task {
+	id: TaskId;
+	projectId: ProjectId;
+	title: string;
+	request: string;
+	source: TaskSource;
+	priority?: number;
+	state: TaskState;
+	createdAt: number;
+	version: number;
+	charterVersion: number;
+	intentVersion?: number;
+	waitingReason?: "triage" | "capacity" | "decision" | "blocker";
+}
+export interface DispatchSummary {
+	dispatched: Task[];
+	waiting: Array<{
+		taskId: TaskId;
+		reason: "triage" | "capacity" | "decision" | "blocker";
+	}>;
+}
 export interface ProcessIdentity {
 	pid: number;
 	bootId: string;

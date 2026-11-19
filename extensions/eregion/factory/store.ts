@@ -15,6 +15,8 @@ import {
 	type Liveness,
 	type ProcessIdentity,
 	type RepoRunKey,
+	type Task,
+	type TaskState,
 	type WorkerOutcome,
 	type WorktreeLease,
 	sameScope,
@@ -22,7 +24,7 @@ import {
 	validQuestions,
 } from "./contracts.js";
 
-export const FACTORY_SCHEMA = 2;
+export const FACTORY_SCHEMA = 3;
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -33,6 +35,11 @@ const migration = `
 const retentionMigration = `
  CREATE TABLE artifacts (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(job,root,path));
  CREATE TABLE artifact_totals (job TEXT PRIMARY KEY, removed INTEGER NOT NULL, bytes INTEGER NOT NULL);
+`;
+
+const taskMigration = `
+ CREATE TABLE tasks (id TEXT PRIMARY KEY, project TEXT NOT NULL, source_kind TEXT NOT NULL, source_external TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(project, source_kind, source_external));
+ CREATE INDEX tasks_by_state ON tasks(state, project);
 `;
 
 export const JOB_ARTIFACTS = [
@@ -147,6 +154,8 @@ export class FactoryStore {
 				if (user_version === 0) db.exec(`${migration} PRAGMA user_version=1;`);
 				if (user_version < 2)
 					db.exec(`${retentionMigration} PRAGMA user_version=2;`);
+				if (user_version < 3)
+					db.exec(`${taskMigration} PRAGMA user_version=3;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -203,6 +212,128 @@ export class FactoryStore {
 					.all(state)
 			: this.db.query<Body, []>("SELECT body FROM jobs ORDER BY rowid").all();
 		return rows.map((row) => JSON.parse(row.body));
+	}
+	getTask(id: string): Task | undefined {
+		return decode<Task>(
+			this.db
+				.query<Body, [string]>("SELECT body FROM tasks WHERE id=?")
+				.get(id),
+		);
+	}
+	tasks(state?: TaskState): Task[] {
+		const rows = state
+			? this.db
+					.query<Body, [string]>(
+						"SELECT body FROM tasks WHERE state=? ORDER BY rowid",
+					)
+					.all(state)
+			: this.db.query<Body, []>("SELECT body FROM tasks ORDER BY rowid").all();
+		return rows.map((row) => JSON.parse(row.body));
+	}
+	private saveTask(task: Task): void {
+		this.db.run(
+			"INSERT INTO tasks(id,project,source_kind,source_external,state,body) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, body=excluded.body",
+			[
+				task.id,
+				task.projectId,
+				task.source.kind,
+				task.source.externalId,
+				task.state,
+				JSON.stringify(task),
+			],
+		);
+	}
+	submitTask(task: Task, now: number): Task {
+		return this.db
+			.transaction(() => {
+				const existing = this.db
+					.query<Body, [string, string, string]>(
+						"SELECT body FROM tasks WHERE project=? AND source_kind=? AND source_external=?",
+					)
+					.get(task.projectId, task.source.kind, task.source.externalId);
+				if (existing) return JSON.parse(existing.body);
+				this.saveTask(task);
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId: task.id },
+					"task.queued",
+					"Task queued",
+				);
+				return task;
+			})
+			.immediate();
+	}
+	reserveTask(
+		id: string,
+		intentVersion: number,
+		now: number,
+		capacity: number,
+	): Task | null {
+		return this.db
+			.transaction(() => {
+				if (!Number.isSafeInteger(capacity) || capacity < 1)
+					throw new Error("Invalid scheduler capacity");
+				const task = this.getTask(id);
+				if (!task || task.state !== "queued") return null;
+				const running =
+					this.db
+						.query<{ count: number }, []>(
+							"SELECT count(*) AS count FROM tasks WHERE state='running'",
+						)
+						.get()?.count ?? 0;
+				if (running >= capacity) return null;
+				const projectRunning =
+					this.db
+						.query<{ count: number }, [string]>(
+							"SELECT count(*) AS count FROM tasks WHERE state='running' AND project=?",
+						)
+						.get(task.projectId)?.count ?? 0;
+				if (projectRunning > 0) return null;
+				const reserved: Task = {
+					...task,
+					state: "running",
+					version: task.version + 1,
+					intentVersion,
+					waitingReason: undefined,
+				};
+				this.saveTask(reserved);
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId: task.id },
+					"task.reserved",
+					"Task execution slot reserved",
+				);
+				return reserved;
+			})
+			.immediate();
+	}
+	setTaskState(
+		id: string,
+		state: TaskState,
+		now: number,
+		waitingReason?: Task["waitingReason"],
+	): Task {
+		return this.db
+			.transaction(() => {
+				const task = this.getTask(id);
+				if (!task) throw new Error("Unknown task");
+				if (state === "waiting" && !waitingReason)
+					throw new Error("Waiting task needs a reason");
+				const updated: Task = {
+					...task,
+					state,
+					waitingReason: state === "waiting" ? waitingReason : undefined,
+				};
+				this.saveTask(updated);
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId: task.id },
+					`task.${state}`,
+					"Task state updated",
+				);
+				return updated;
+			})
+			.immediate();
 	}
 	private saveJob(job: FactoryJob): void {
 		this.db.run(
@@ -632,7 +763,6 @@ export class FactoryStore {
 	}
 	private insertDecision(input: DecisionInput, now: number): DecisionRequest {
 		if (
-			input.requester.role !== "coordinator" ||
 			!input.requester.id ||
 			!input.assignee ||
 			!Number.isSafeInteger(input.expiresAt)
@@ -642,8 +772,11 @@ export class FactoryStore {
 			input.kind === "clarification"
 				? !validQuestions(input.payload.questions)
 				: input.kind !== "permission" ||
-					input.payload.operation !== "dependency-access" ||
-					!/^[a-z0-9.-]{1,253}$/.test(input.payload.scope.registry)
+					(input.payload.operation === "dependency-access"
+						? !/^[a-z0-9.-]{1,253}$/.test(input.payload.scope.registry)
+						: input.payload.operation !== "add_one_retry" ||
+							!input.scope.jobId ||
+							input.payload.scope.jobId !== input.scope.jobId)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -696,6 +829,12 @@ export class FactoryStore {
 				.query<Body, [string]>("SELECT body FROM decisions WHERE id = ?")
 				.get(id),
 		);
+	}
+	decisions(): DecisionRequest[] {
+		return this.db
+			.query<Body, []>("SELECT body FROM decisions ORDER BY rowid")
+			.all()
+			.map((row) => JSON.parse(row.body));
 	}
 	private saveDecision(request: DecisionRequest): void {
 		this.db.run("UPDATE decisions SET body=? WHERE id=?", [

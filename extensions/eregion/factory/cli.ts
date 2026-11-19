@@ -26,6 +26,9 @@ import {
 	WorkerSandbox,
 } from "./sandbox.js";
 import { assertPrivate, FactoryStore } from "./store.js";
+import { loadProjectRegistry, type ProjectRegistry } from "./projects.js";
+import { createTaskService } from "./tasks.js";
+import { startDashboard } from "./http.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
 import {
 	safeComponent,
@@ -39,6 +42,8 @@ export interface FactoryConfig {
 	repo: EnrolledRepo;
 	sandbox: LinuxSandboxProfile;
 	model?: string;
+	projectRegistry?: ProjectRegistry;
+	dashboard?: { secret: string; port: number };
 }
 function text(value: unknown, label: string, max: number): string {
 	if (
@@ -92,6 +97,28 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			input.model === undefined
 				? undefined
 				: text(input.model, "pinned provider/model", 512),
+		projectRegistry:
+			input.projects === undefined && input.intent === undefined
+				? undefined
+				: loadProjectRegistry(path),
+		dashboard:
+			input.dashboard === undefined
+				? undefined
+				: (() => {
+						const dashboard = record(input.dashboard);
+						const port = dashboard.port === undefined ? 4318 : dashboard.port;
+						if (
+							typeof port !== "number" ||
+							!Number.isSafeInteger(port) ||
+							port < 1 ||
+							port > 65535
+						)
+							throw new Error("Invalid dashboard port");
+						return {
+							secret: text(dashboard.secret, "dashboard secret", 1024),
+							port,
+						};
+					})(),
 	};
 	if (
 		repo.worktrunkPolicy !== "hooks-disabled" ||
@@ -391,7 +418,9 @@ export async function runFactoryCli(
 			!args[index].startsWith("--") ||
 			args[index + 1] === undefined ||
 			flags.has(name) ||
-			(name !== "config" && !routes[route].includes(name))
+			(name !== "config" &&
+				!routes[route].includes(name) &&
+				!(route === "submit" && name === "source"))
 		)
 			throw new Error("Invalid factory arguments");
 		flags.set(name, args[index + 1]);
@@ -409,7 +438,32 @@ export async function runFactoryCli(
 		const now = Date.now();
 		switch (route) {
 			case "submit": {
-				if (flags.get("project") !== config.repo.projectId)
+				const project = flags.get("project") ?? "";
+				const title = text(flags.get("title"), "title", 256);
+				const request = text(flags.get("request"), "request", 24_000);
+				if (config.projectRegistry) {
+					const task = createTaskService({
+						store,
+						registry: config.projectRegistry,
+					}).submitTask({
+						projectId: project,
+						title,
+						request,
+						source: {
+							kind: "cli",
+							externalId:
+								flags.get("source") ??
+								createHash("sha256")
+									.update(`${project}\0${title}\0${request}`)
+									.digest("hex"),
+						},
+					});
+					output(
+						JSON.stringify({ taskId: task.id, projectId: task.projectId }),
+					);
+					break;
+				}
+				if (project !== config.repo.projectId)
 					throw new Error("Project is not enrolled");
 				const key: RepoRunKey = {
 					projectId: config.repo.projectId,
@@ -535,7 +589,20 @@ async function serve(
 	const stop = () => controller.abort();
 	process.on("SIGINT", stop);
 	process.on("SIGTERM", stop);
+	let dashboard: ReturnType<typeof startDashboard> | undefined;
 	try {
+		dashboard = config.dashboard
+			? startDashboard(
+					{
+						secret: config.dashboard.secret,
+						snapshot: () => ({
+							tasks: store.tasks(),
+							events: store.eventsAfter(0, 1000),
+						}),
+					},
+					config.dashboard.port,
+				)
+			: undefined;
 		output("Factory coordinator started");
 		let nextSweep = 0;
 		while (!controller.signal.aborted) {
@@ -570,6 +637,7 @@ async function serve(
 			);
 		}
 	} finally {
+		dashboard?.stop(true);
 		process.off("SIGINT", stop);
 		process.off("SIGTERM", stop);
 	}
