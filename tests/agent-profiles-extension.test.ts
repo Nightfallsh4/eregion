@@ -65,6 +65,17 @@ test("edits built-in role assignments by writing a project override", async (t) 
 	assert.deepEqual(changed.mcps, ["context7"]);
 });
 
+test("editing a bundled profile prompt does not bake shared grants into its override", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-shared-edit-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const options = { globalDirectory: path.join(root, "global") };
+	const { saveProfile } = await import("../extensions/eregion/agent-profiles/storage.ts");
+	saveProfile("global", root, { version: 1, sharedSkills: ["shared-example"], sharedMcps: [], profiles: {} }, options);
+	const ctx = { cwd: root, isProjectTrusted: () => true, ui: { select: async () => "project", input: async () => "New role", editor: async () => "New prompt" } };
+	await editProfileDetails(ctx, resolveProfiles(root, options), "documentation");
+	assert.deepEqual(resolveProfiles(root, options).layers.project.document!.profiles.documentation.skills, []);
+});
+
 test("edits shared assignments without changing role definitions", async (t) => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-shared-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));

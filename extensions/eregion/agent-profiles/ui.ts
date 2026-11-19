@@ -1,4 +1,4 @@
-import { AGENT_PROFILES_VERSION, type AgentProfilesDocument, type ProfileScope, type ResolvedProfiles } from "./types.js";
+import { AGENT_PROFILES_VERSION, BUNDLED_AGENT_PROFILES, type AgentProfilesDocument, type ProfileScope, type ResolvedProfiles } from "./types.js";
 import { buildCustomProfilePrompt, saveProfile } from "./storage.js";
 
 export function renderProfilesForHeadless(state: ResolvedProfiles): string {
@@ -87,7 +87,7 @@ export async function editProfileAssignments(ctx: any, state: ResolvedProfiles, 
 	if (scope !== "project" && scope !== "global") return;
 	if (scope === "project" && !ctx.isProjectTrusted?.()) throw new Error("Cannot save a project profile until the project is trusted.");
 	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
-	const current = existing.profiles[name] || profile;
+	const current = existing.profiles[name] || (scope === "project" ? state.layers.global.document?.profiles[name] : undefined) || BUNDLED_AGENT_PROFILES[name] || profile;
 	const skills = await selectMany(ctx.ui, "Assigned skills", catalog.skills, current.skills);
 	if (!skills) return;
 	const mcps = await selectMany(ctx.ui, "Assigned MCP servers", catalog.mcps, current.mcps);
@@ -116,7 +116,7 @@ export async function editProfileDetails(ctx: any, state: ResolvedProfiles, name
 	if (scope !== "project" && scope !== "global") return;
 	if (scope === "project" && !ctx.isProjectTrusted?.()) throw new Error("Cannot save a project profile until the project is trusted.");
 	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
-	const base = existing.profiles[name] || profile;
+	const base = existing.profiles[name] || (scope === "project" ? state.layers.global.document?.profiles[name] : undefined) || BUNDLED_AGENT_PROFILES[name] || profile;
 	const description = await ctx.ui.input("Agent responsibility", base.description);
 	if (description === undefined) return;
 	if (!description.trim()) throw new Error("Agent responsibility cannot be empty.");
