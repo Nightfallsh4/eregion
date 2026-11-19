@@ -278,6 +278,67 @@ maintenance pass **in the Pi session where you invoked it**. It starts a normal,
 visible and interruptible agent turn there rather than a background subagent.
 `--doc` remains accepted as a backwards-compatible alias for `--docs`.
 
+## Software factory pilot (opt-in)
+
+The pilot runs one `pbt-interactive` job at a time for one manually enrolled repository. It does not start with Pi and does not change ordinary Pi clarification. The coordinator only reads operator commands from a private SQLite home; there is no server port, source integration, publishing, or deployment.
+
+### Register a fixture or project
+
+- Use Bun 1.4.0, Worktrunk with schema-2 JSON output, and local rootless Podman on Linux under a dedicated unprivileged owner. Prepare a **separate** factory clone with trusted local Git configuration, a separate empty workspace root, and a separate state directory. Use canonical absolute paths, with owner-only directories (`0700`) and config (`0600`). Do not enrol your operator checkout, put host credentials in the clone, or share the coordinator UID or runner socket. Worktrunk and Git hooks are disabled for provisioning; each job gets `factory/<jobId>` at its pinned base. The factory neither merges nor removes worktrees.
+- Build or load an owner-reviewed worker image locally and pin its full `sha256:` image ID. It must contain `/usr/bin/node` (Node 22.19+), the Eregion package including `agents/` and the locked Pi dependencies at `/opt/eregion`, and the project toolchain and dependencies needed offline. The approved Pi model configuration belongs at `/opt/eregion/factory-agent/models.json`. If needed, bake a trusted `/opt/eregion/factory-agent/local-model.mjs` with async `start()`/`stop()` exports to serve the model on loopback inside the worker. It is never loaded from the checkout. Do not bake host auth, release secrets, or shared credentials into the image. Use a fixture model for the first smoke.
+- The shipped profile has **no external network** and will not pull images or install dependencies on the host. It checks the rootless runner and effective mount list before starting. The worker sees the assigned worktree, the enrolled clone's Git metadata read-only (including its history), a private job attempt directory, and the approved image. Use a disk quota for the workspace and private job filesystem if enforcing a hard total storage ceiling. The factory has no host-shell fallback and no online model or dependency broker.
+- Pin the actual quality commands in owner configuration. Use commands or harnesses in the trusted image for checks that the change under test must not be able to weaken; pointing a pinned command at an editable project script does not make that script immutable.
+
+Example `config.json` (substitute the local image ID, model and verification command):
+
+```json
+{
+  "stateDir": "/home/operator/.local/state/eregion-factory",
+  "operatorId": "owner",
+  "repo": {
+    "projectId": "pilot",
+    "repoId": "fixture",
+    "clonePath": "/home/operator/factory/clone",
+    "workspaceRoot": "/home/operator/factory/workspaces",
+    "baseRef": "refs/heads/main",
+    "worktrunkPolicy": "hooks-disabled",
+    "qualityProfile": {
+      "commands": { "verify": "/opt/eregion/factory-agent/bin/verify-fixture" },
+      "required": ["verify"],
+      "timeoutMs": 60000
+    }
+  },
+  "sandbox": {
+    "runner": "/usr/bin/podman",
+    "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "model": "offline/fixture"
+}
+```
+
+### Run and recover a job
+
+```bash
+export EREGION_FACTORY_CONFIG="$HOME/.config/eregion-factory/config.json"
+bun run factory -- serve --config "$EREGION_FACTORY_CONFIG"  # foreground, separate terminal
+bun run factory -- submit --project pilot --title 'Fixture change' --request 'Implement the fixture'
+bun run factory -- status
+bun run factory -- resolve --request <request-id> --version <displayed-version> --decision answer.json
+bun run factory -- cancel --task <task-id>
+```
+
+`--config` works on every command. The default config path is `~/.config/eregion-factory/config.json`; the default state directory is `~/.local/state/eregion-factory`. CLI authority is the OS owner of both private locations, not an actor supplied in command text. For a clarification, save an owner-only decision file such as `{"action":"answer","answers":{"question-id":"Option A"}}`; answer every displayed ID, using an offered option if free-form is disabled. `status` supplies the request version, questions and expiration. A stale version, mismatched scope or absent answer does not advance the run. A completed write and an identical retry record only one authorisation. Unmodelled tool permission requests are denied; a clarification is never consent to execute a tool.
+
+A pause releases the slot after the worker exits. Restart `serve` with the same config to recover a saved clarification from the same run and worktree. Ctrl-C stops the coordinator, not the worker. `cancel` requests container stop and keeps the slot reserved until exit can be verified. If worker ownership is unknown, the slot remains fenced. If a worker is known to have exited but there is no valid result or clarification, the job becomes `blocked` instead of replaying shell actions. Check `status` and the recorded container name with rootless `podman container inspect`; do not remove the container record before finalisation. A blocked job can be inspected and cancelled, but the pilot has no generic mid-phase retry or container/worktree cleanup command.
+
+On startup and daily, the coordinator indexes known raw files from closed runs and expires them after 14 days for success or 30 days for failure/cancellation. Holds and pending decision evidence preempt pruning, even under quota pressure. Unpinned operational telemetry older than 180 days is aged separately; compact job summaries and decisions are retained. The sweep does not delete source, Git metadata, or worktrees.
+
+### Phase handoff
+
+Pilot acceptance passed with rootless Podman 6.1.4 and Worktrunk 0.80.0 using a disposable repository and an offline fixture model. The same run resumed after a coordinator crash. From inside the worker, direct reads of host-config and second-project sentinels and the coordinator database failed; effective and bounding capabilities were zero. Retention removed expired raw files without moving the branch or deleting its job summary.
+
+`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **2**: core state in migration 1 and artifact index in migration 2); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
+
 ## Guardrails whitelist
 
 During PBT and DPBT, guardrail permission selectors appear in the **parent

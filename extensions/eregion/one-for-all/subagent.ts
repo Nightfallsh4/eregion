@@ -88,6 +88,8 @@ export interface SubagentOptions {
 	claudeLifecycle?: ClaudePhaseLifecycle;
 	/** Independently scoped capability profile for this child. */
 	profile?: string;
+	/** Start a child with the factory's trusted, headless Pi SDK entry. */
+	factoryEntrypoint?: string;
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
@@ -469,10 +471,12 @@ async function runSubagentHeadless(
 			"No authenticated model is available for PBT subagents. Select an authenticated model in the parent session or set PBT_FLOW_MODEL=provider/model.",
 		);
 	}
-	const args = buildPiSubagentArgs({
-		...options,
-		profile: options.profile || profileForRole(options.agentName),
-	});
+	const args = options.factoryEntrypoint
+		? ["--factory-phase"]
+		: buildPiSubagentArgs({
+				...options,
+				profile: options.profile || profileForRole(options.agentName),
+			});
 
 	const emitProgress = (
 		event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">,
@@ -488,11 +492,16 @@ async function runSubagentHeadless(
 	const current = emptyAgentResult();
 
 	await new Promise<void>((resolve) => {
-		const invocation = getPiInvocation(args);
+		const invocation = options.factoryEntrypoint
+			? {
+					command: process.execPath,
+					args: [options.factoryEntrypoint, ...args],
+				}
+			: getPiInvocation(args);
 		const child = spawn(invocation.command, invocation.args, {
 			cwd: options.cwd,
 			shell: false,
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [options.factoryEntrypoint ? "pipe" : "ignore", "pipe", "pipe"],
 			env: {
 				...process.env,
 				[GUARDRAIL_RELAY_ENV]: relay ? JSON.stringify(relay) : undefined,
@@ -501,6 +510,21 @@ async function runSubagentHeadless(
 					: undefined,
 			},
 		});
+		if (options.factoryEntrypoint && child.stdin) {
+			child.stdin.on("error", () => {
+				/* A failed child is reported on exit. */
+			});
+			child.stdin.end(
+				JSON.stringify({
+					agentPath: options.agentPath,
+					effort: options.effort,
+					model: options.model,
+					sessionPath: options.sessionPath,
+					task: options.task,
+					tools: options.tools,
+				}),
+			);
+		}
 		let buffer = "";
 		let finished = false;
 		let timedOut = false;
@@ -564,16 +588,30 @@ async function runSubagentHeadless(
 			}
 		};
 
-		child.stdout.on("data", (chunk: Buffer) => {
+		child.stdout?.on("data", (chunk: Buffer) => {
 			buffer += chunk.toString();
+			if (options.factoryEntrypoint && buffer.length > 2 * 1024 * 1024) {
+				buffer = "";
+				child.kill("SIGKILL");
+				return;
+			}
 			const lines = buffer.split("\n");
 			buffer = lines.pop() || "";
 			for (const line of lines) processLine(line);
 		});
-		child.stderr.on("data", (chunk: Buffer) => {
+		child.stderr?.on("data", (chunk: Buffer) => {
 			const text = chunk.toString();
-			current.stderr += text;
-			emitProgress({ kind: "stderr", message: text });
+			if (options.factoryEntrypoint) {
+				const remainder = text.slice(
+					0,
+					Math.max(0, 64 * 1024 - current.stderr.length),
+				);
+				current.stderr += remainder;
+				if (remainder) emitProgress({ kind: "stderr", message: remainder });
+			} else {
+				current.stderr += text;
+				emitProgress({ kind: "stderr", message: text });
+			}
 		});
 		child.on("error", (error) => {
 			current.errorMessage = error.message;

@@ -383,14 +383,18 @@ function inspectPath(path: string, cwd: string): PathInfo {
  * Like inspectPath but exempts always-safe paths, skill files, and
  * session-approved paths from the "outside" check.
  */
-function inspectPathExemptApproved(path: string, cwd: string): PathInfo | null {
+function inspectPathExemptApproved(
+	path: string,
+	cwd: string,
+	allowApprovals: boolean,
+): PathInfo | null {
 	const absolute = resolve(cwd, path);
 	// Always-safe paths (e.g. /dev/null)
 	if (isAlwaysSafe(absolute)) return null;
 	// Skill files and skill directories
 	if (isSkillPath(absolute)) return null;
 	// Paths the user already approved this session
-	if (isApproved(absolute, cwd)) return null;
+	if (allowApprovals && isApproved(absolute, cwd)) return null;
 	const outside = !isInsideCwd(absolute, cwd);
 	const sensitive = isSensitiveFile(absolute);
 	return { absolute, outside, sensitive };
@@ -457,7 +461,12 @@ interface BashIssue {
  * Check a bash command for references to files outside cwd or sensitive files.
  * Returns the first issue detected, or null if the command is fine.
  */
-function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
+function analyzeBashCommand(
+	command: string,
+	cwd: string,
+	allowApprovals: boolean,
+): BashIssue | null {
+	const approved = (path: string) => allowApprovals && isApproved(path, cwd);
 	// Strip heredocs (content between <<EOF and EOF)
 	const noHeredoc = command.replace(/<<-?\s*\w+[\s\S]*?(?=\n\s*\w+\n|$)/g, "");
 
@@ -481,7 +490,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		// Skill files and skill directories
 		if (isSkillPath(resolved)) return null;
 		// Paths the user already approved this session
-		if (isApproved(resolved, cwd)) return null;
+		if (approved(resolved)) return null;
 		const { absolute, outside, sensitive } = inspectPath(arg, cwd);
 		if (outside)
 			return {
@@ -518,7 +527,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 				const resolved = resolve(cwd, target);
 				if (isSkillPath(resolved)) continue;
 				if (isPiInstallPath(resolved)) continue;
-				if (isApproved(resolved, cwd)) continue;
+				if (approved(resolved)) continue;
 				const { absolute, outside } = inspectPath(target, cwd);
 				if (outside) {
 					return {
@@ -547,7 +556,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 			// Relative path — check for sensitive files within cwd
 			const resolved = resolve(cwd, arg);
 			const sensitive = isSensitiveFile(resolved);
-			if (sensitive && !isApproved(resolved, cwd)) {
+			if (sensitive && !approved(resolved)) {
 				return {
 					type: "sensitive",
 					path: resolved,
@@ -568,7 +577,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		if (isAlwaysSafe(resolved)) continue;
 		if (isSkillPath(resolved)) continue;
 		if (isPiInstallPath(resolved)) continue;
-		if (isApproved(resolved, cwd)) continue;
+		if (approved(resolved)) continue;
 
 		const { absolute, outside } = inspectPath(arg, cwd);
 		if (outside) {
@@ -606,10 +615,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		// Interpreter followed by a /tmp script: `bash /tmp/x.sh`, `python3 /tmp/x.py`
 		if (INTERPRETERS.has(token)) {
 			const script = firstRealArgAfter(i);
-			if (
-				script?.startsWith("/tmp/") &&
-				!isApproved(resolve(cwd, script), cwd)
-			) {
+			if (script?.startsWith("/tmp/") && !approved(resolve(cwd, script))) {
 				return {
 					type: "tmp-exec",
 					path: resolve(cwd, script),
@@ -620,7 +626,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		// Direct execution in command position: `/tmp/x.sh`, `cmd && /tmp/x.sh`
 		if (
 			token.startsWith("/tmp/") &&
-			!isApproved(resolve(cwd, token), cwd) &&
+			!approved(resolve(cwd, token)) &&
 			(i === 0 || SHELL_OPERATORS.has(tokens[i - 1]))
 		) {
 			return {
@@ -641,7 +647,7 @@ function analyzeBashCommand(command: string, cwd: string): BashIssue | null {
 		} else {
 			const resolved = resolve(cwd, target);
 			const sensitive = isSensitiveFile(resolved);
-			if (sensitive && !isApproved(resolved, cwd)) {
+			if (sensitive && !approved(resolved)) {
 				return {
 					type: "sensitive",
 					path: resolved,
@@ -665,12 +671,16 @@ export interface AccessCheck {
 	description: string;
 }
 
-function checkPath(path: string, cwd: string): AccessCheck | null {
+function checkPath(
+	path: string,
+	cwd: string,
+	allowApprovals: boolean,
+): AccessCheck | null {
 	if (!path) return null;
 	// Any detected pi installation, including the explicit system install path
 	// above, is always safe for both reads and writes.
 	if (isPiInstallPath(resolve(cwd, path))) return null;
-	const info = inspectPathExemptApproved(path, cwd);
+	const info = inspectPathExemptApproved(path, cwd, allowApprovals);
 	if (!info) return null;
 	const { absolute, outside, sensitive } = info;
 	if (outside) {
@@ -728,11 +738,12 @@ const OPERATIONS: Record<GuardrailTool, string> = {
 export function classifyGuardrailRequest(
 	request: { tool: GuardrailTool; path?: string; command?: string },
 	cwd: string,
+	allowApprovals = true,
 ): GuardrailRequest | null {
 	const operation = OPERATIONS[request.tool];
 	if (request.tool === "bash") {
 		const issue = request.command
-			? analyzeBashCommand(request.command, cwd)
+			? analyzeBashCommand(request.command, cwd, allowApprovals)
 			: null;
 		return issue
 			? {
@@ -746,7 +757,9 @@ export function classifyGuardrailRequest(
 				}
 			: null;
 	}
-	const check = request.path ? checkPath(request.path, cwd) : null;
+	const check = request.path
+		? checkPath(request.path, cwd, allowApprovals)
+		: null;
 	return check ? { operation, check } : null;
 }
 

@@ -10,6 +10,7 @@ import type {
 	ExtensionContext,
 	ExtensionCommandContext,
 } from "@mariozechner/pi-coding-agent";
+import type { FactoryCheckpoint, RepoRunKey } from "../factory/contracts.js";
 import type {
 	AgentSessionRecord,
 	ClaudeExecutionOptions,
@@ -275,6 +276,12 @@ export interface WorkflowState {
 	tier?: string;
 	request: string;
 	runId: string;
+	/** Present only for an explicitly launched factory worker. */
+	factory?: {
+		key: RepoRunKey;
+		version: number;
+		checkpoint?: FactoryCheckpoint;
+	};
 	/** Legacy single-plan path retained so older persisted runs can be migrated. */
 	planPath: string;
 	builderPlanPath?: string;

@@ -8,6 +8,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "factory": "bun extensions/eregion/factory/cli.ts",
     "format": "biome format --write extensions tests package.json biome.json .pi/quality.json tsconfig.json",
     "format:check": "biome format extensions tests package.json biome.json .pi/quality.json tsconfig.json",
     "lint": "biome lint extensions tests",

@@ -1,0 +1,345 @@
+import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	type ExtensionAPI,
+	type ExtensionContext,
+	SessionManager,
+	SettingsManager,
+} from "@mariozechner/pi-coding-agent";
+import { MAX_ITERATIONS, RUNS_DIR } from "../one-for-all/constants.js";
+import { runWorkflow } from "../one-for-all/orchestrator.js";
+import type { QualityConfig } from "../one-for-all/quality.js";
+import type { WorkflowState } from "../one-for-all/types.js";
+import {
+	sameScope,
+	type WorkerInvocation,
+	type WorkerOutcome,
+	validQuestions,
+} from "./contracts.js";
+import { readBoundedJson, record } from "./files.js";
+
+const stateLimit = 16 * 1024 * 1024;
+const token = /^[a-zA-Z0-9_-]{1,100}$/;
+const phaseEntry = fileURLToPath(
+	new URL("./worker-entry.mjs", import.meta.url),
+);
+export const WORKER_CONFIG_DIR = "/opt/eregion/factory-agent";
+
+type RunIdentity = Pick<WorkerInvocation, "key" | "runId" | "workspace">;
+interface WorkerRuntime {
+	pi: ExtensionAPI;
+	ctx: ExtensionContext;
+	version: number;
+	phaseEntrypoint?: string;
+}
+
+export function parsePinnedQuality(value: unknown): QualityConfig {
+	const input = record(value);
+	const commands = record(input.commands);
+	if (
+		!Array.isArray(input.required) ||
+		input.required.length < 1 ||
+		input.required.length > 32 ||
+		new Set(input.required).size !== input.required.length ||
+		!input.required.every(
+			(name) =>
+				typeof name === "string" &&
+				/^[a-zA-Z0-9_-]{1,64}$/.test(name) &&
+				Object.hasOwn(commands, name),
+		) ||
+		Object.keys(commands).length > 32 ||
+		Object.values(commands).some(
+			(command) =>
+				typeof command !== "string" ||
+				!command.trim() ||
+				command.length > 4096 ||
+				command.includes("\0"),
+		) ||
+		typeof input.timeoutMs !== "number" ||
+		!Number.isSafeInteger(input.timeoutMs) ||
+		input.timeoutMs < 1 ||
+		input.timeoutMs > 3_600_000
+	)
+		throw new Error("Invalid owner-pinned quality profile");
+	return {
+		commands: commands as Record<string, string>,
+		required: input.required,
+		timeoutMs: input.timeoutMs,
+	};
+}
+
+function statePath(input: RunIdentity): string {
+	if (!token.test(input.runId)) throw new Error("Invalid factory run ID");
+	return join(input.workspace.path, RUNS_DIR, input.runId, "state.json");
+}
+
+function matchingState(value: unknown, input: RunIdentity): WorkflowState {
+	const state = record(value) as unknown as WorkflowState;
+	if (
+		state.runId !== input.runId ||
+		state.workflowId !== "pbt-interactive" ||
+		!state.factory ||
+		!sameScope(state.factory.key, input.key) ||
+		!Number.isSafeInteger(state.factory.version) ||
+		state.factory.version < 1
+	)
+		throw new Error("Factory checkpoint identity mismatch");
+	return state;
+}
+
+/** The only checkpoint the coordinator may recover without a worker result. */
+export function readWorkerCheckpoint(
+	input: RunIdentity,
+	version: number,
+): WorkerOutcome | null {
+	try {
+		const state = matchingState(
+			readBoundedJson(statePath(input), stateLimit),
+			input,
+		);
+		if (
+			state.factory?.version !== version ||
+			state.status !== "awaiting-clarification" ||
+			state.phase !== "plan"
+		)
+			return null;
+		return pauseOutcome(state);
+	} catch {
+		return null;
+	}
+}
+
+function pauseOutcome(state: WorkflowState): WorkerOutcome {
+	const checkpoint = state.factory?.checkpoint;
+	if (
+		!checkpoint ||
+		typeof checkpoint.id !== "string" ||
+		!token.test(checkpoint.id) ||
+		!validQuestions(checkpoint.questions)
+	)
+		throw new Error("Invalid clarification checkpoint");
+	return {
+		status: "paused",
+		checkpointId: checkpoint.id,
+		request: {
+			kind: "clarification",
+			payload: { questions: checkpoint.questions },
+		},
+	};
+}
+
+function preparePaths(input: WorkerInvocation): void {
+	const cwd = input.workspace.path;
+	const run = dirname(statePath(input));
+	for (const dir of [
+		cwd,
+		join(cwd, "acache"),
+		join(cwd, RUNS_DIR),
+		join(cwd, "acache", "plans"),
+		run,
+	]) {
+		if (dir !== cwd) {
+			try {
+				mkdirSync(dir, { mode: 0o700 });
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+		}
+		if (realpathSync(dir) !== dir || !lstatSync(dir).isDirectory())
+			throw new Error("Unsafe workflow directory");
+	}
+}
+
+function resumeState(input: WorkerInvocation): WorkflowState | undefined {
+	let raw: unknown;
+	try {
+		raw = readBoundedJson(statePath(input), stateLimit);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw err;
+	}
+	const state = matchingState(raw, input);
+	const priorResponses = input.priorResponses ?? [];
+	if (
+		priorResponses.some(
+			(response) =>
+				!sameScope(response.key, input.key) || response.runId !== input.runId,
+		)
+	)
+		throw new Error("Invalid factory response history");
+	if (
+		state.request !== input.options.request ||
+		state.status !== "awaiting-clarification" ||
+		state.phase !== "plan" ||
+		!state.interactive ||
+		state.design ||
+		state.documentationRequested ||
+		state.activityLogPath !==
+			join(dirname(statePath(input)), "activity.jsonl") ||
+		state.iteration !== 0 ||
+		state.builderPlanPath === state.testerPlanPath ||
+		state.questionRounds !== priorResponses.length + 1
+	)
+		throw new Error("Not a resumable factory clarification");
+	for (const path of [state.builderPlanPath, state.testerPlanPath]) {
+		if (!path || !/^acache\/plans\/[a-zA-Z0-9_-]+\.md$/.test(path))
+			throw new Error("Unsafe saved plan path");
+		const absolute = resolve(input.workspace.path, path);
+		try {
+			const info = lstatSync(absolute);
+			if (
+				!info.isFile() ||
+				info.nlink !== 1 ||
+				realpathSync(absolute) !== absolute
+			)
+				throw new Error("Unsafe saved plan artifact");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	pauseOutcome(state);
+	// Carry forward only the planner's filesystem/session anchors. Topology,
+	// previous answers and verification barriers cannot come from repo files.
+	return {
+		workflowName: "pbt",
+		workflowId: "pbt-interactive",
+		runId: input.runId,
+		factory: state.factory,
+		request: input.options.request,
+		interactive: true,
+		planPath: state.builderPlanPath ?? "",
+		builderPlanPath: state.builderPlanPath,
+		testerPlanPath: state.testerPlanPath,
+		answers: priorResponses.flatMap(({ answers }, index) =>
+			Object.entries(answers).map(([questionId, answer]) => ({
+				questionId,
+				answer,
+				wasCustom: true,
+				round: index + 1,
+			})),
+		),
+		questionRounds: priorResponses.length + 1,
+		handoffs: [],
+		iteration: 0,
+		maxIterations: MAX_ITERATIONS,
+		status: "awaiting-clarification",
+		phase: "plan",
+		startedAt: Number.isSafeInteger(state.startedAt)
+			? state.startedAt
+			: Date.now(),
+		completedAt: null,
+		activityLogPath: state.activityLogPath,
+	};
+}
+
+async function dispatch(
+	input: WorkerInvocation,
+	runtime: WorkerRuntime,
+): Promise<WorkerOutcome> {
+	if (
+		runtime.ctx.cwd !== input.workspace.path ||
+		runtime.ctx.hasUI ||
+		!Number.isSafeInteger(runtime.version) ||
+		runtime.version < 1
+	)
+		throw new Error("Invalid factory worker context");
+	preparePaths(input);
+	const saved = resumeState(input);
+	const configured = input.options.model;
+	const slash = configured?.indexOf("/") ?? -1;
+	const model =
+		configured && slash > 0
+			? runtime.ctx.modelRegistry.find(
+					configured.slice(0, slash),
+					configured.slice(slash + 1),
+				)
+			: runtime.ctx.modelRegistry.getAvailable()[0];
+	if (!model || !runtime.ctx.modelRegistry.hasConfiguredAuth(model))
+		throw new Error("Pinned factory model is not configured");
+	const state = await runWorkflow(
+		runtime.pi,
+		runtime.ctx,
+		input.options.request,
+		true,
+		MAX_ITERATIONS,
+		runtime.ctx.signal,
+		saved,
+		false,
+		"pbt-interactive",
+		false,
+		undefined,
+		false,
+		undefined,
+		undefined,
+		undefined,
+		{
+			key: input.key,
+			runId: input.runId,
+			version: runtime.version,
+			qualityProfile: parsePinnedQuality(input.options.qualityProfile),
+			model: `${model.provider}/${model.id}`,
+			response: input.response,
+			phaseEntrypoint: runtime.phaseEntrypoint ?? phaseEntry,
+		},
+	);
+	if (state.status === "awaiting-clarification") return pauseOutcome(state);
+	if (state.status === "completed") return { status: "completed" };
+	return { status: state.status === "aborted" ? "cancelled" : "failed" };
+}
+
+/** Worker-side API. The CLI supplies a bound headless extension context at session startup. */
+export async function runRepoJob(
+	input: WorkerInvocation,
+	runtime?: WorkerRuntime,
+): Promise<WorkerOutcome> {
+	try {
+		if (runtime) return await dispatch(input, runtime);
+		if (process.cwd() !== input.workspace.path)
+			throw new Error("Worker must be started in its assigned workspace");
+		// Standalone callers are already responsible for the isolation boundary.
+		const settingsManager = SettingsManager.inMemory({ packages: [] });
+		const cwd = input.workspace.path;
+		let outcome: WorkerOutcome | undefined;
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir: WORKER_CONFIG_DIR,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noContextFiles: true,
+			noThemes: true,
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_start", async (_event, ctx) => {
+						outcome = await dispatch(input, {
+							pi,
+							ctx,
+							version: (resumeState(input)?.factory?.version ?? 0) + 1,
+						});
+					});
+				},
+			],
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: WORKER_CONFIG_DIR,
+			resourceLoader: loader,
+			settingsManager,
+			sessionManager: SessionManager.inMemory(cwd),
+			noTools: "all",
+		});
+		try {
+			await session.bindExtensions({});
+		} finally {
+			session.dispose();
+		}
+		return outcome ?? { status: "failed" };
+	} catch {
+		return { status: "failed" };
+	}
+}
