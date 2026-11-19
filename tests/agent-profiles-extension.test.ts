@@ -128,6 +128,20 @@ test("package entrypoint reserves agent-profiles under the collision policy", (t
 	assert.ok(!missingPackageExtensionNames(root).includes("agent-profiles"));
 });
 
+test("session tree restores profile selection and enforces allowed MCP for nested calls", async () => {
+	const pi = fakePi();
+	registerAgentProfiles(pi as never);
+	let entries: unknown[] = [];
+	const ctx = { cwd: process.cwd(), ui: { setStatus() {} }, sessionManager: { getBranch: () => entries } };
+	await pi.handlers.get("session_start")![0]({}, ctx);
+	entries = [{ type: "custom", customType: "agent-profile", data: { name: "get-docs" } }];
+	await pi.handlers.get("session_tree")![0]({}, ctx);
+	const hook = pi.handlers.get("tool_call")![0];
+	assert.equal(await hook({ toolName: "mcp__context7__query_docs", input: {}, parentToolCallId: "code-1" }, ctx), undefined);
+	assert.equal((await hook({ toolName: "mcp__github__search", input: {}, parentToolCallId: "code-1" }, ctx)).block, true);
+	assert.equal((await hook({ toolName: "read_mcp_resource", input: { server: "github", uri: "x" } }, ctx)).block, true);
+});
+
 test("profile completions narrow results to the requested prefix", async () => {
 	const pi = fakePi();
 	registerAgentProfiles(pi as never);
