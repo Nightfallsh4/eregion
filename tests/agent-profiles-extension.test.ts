@@ -86,6 +86,17 @@ test("edits shared assignments without changing role definitions", async (t) => 
 	assert.ok(resolveProfiles(root, options).profiles.get("general")!.skills.includes("writing-plans"));
 });
 
+test("creating an override requires confirmation even for a bundled profile", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-override-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	let confirmed = false;
+	const ctx = { cwd: root, hasUI: true, isProjectTrusted: () => true, ui: { input: async () => "New role", editor: async () => "Prompt", select: async (title: string) => title === "Save profile scope" ? "project" : "Done", confirm: async () => { confirmed = true; return false; } } };
+	const state = resolveProfiles(root, { globalDirectory: path.join(root, "global") });
+	await assert.rejects(runCreateAgentWizard(ctx, state, "builder New role", { skills: [], mcps: [] }), /not overwritten/);
+	assert.equal(confirmed, true);
+	assert.equal(fs.existsSync(path.join(root, ".pi", "agent-profiles.json")), false);
+});
+
 test("edits role description and prompt and deletes only a confirmed override", async (t) => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-detail-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));

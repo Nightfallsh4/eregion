@@ -71,7 +71,7 @@ export async function runCreateAgentWizard(ctx: any, state: ResolvedProfiles, ar
 	if (!name || !description) throw new Error("Usage: /create-agent <lowercase-name> <responsibility>");
 	if (scope === "project" && !ctx.isProjectTrusted?.()) throw new Error("Cannot save a project profile until the project is trusted.");
 	const existing = state.layers[scope].document || { version: AGENT_PROFILES_VERSION, sharedSkills: [], sharedMcps: [], profiles: {} };
-	if (Object.hasOwn(existing.profiles, name) && (!ctx.hasUI || !await ctx.ui.confirm("Replace profile?", `Replace ${name} in ${scope} scope?`))) throw new Error(`Profile '${name}' was not overwritten.`);
+	if ((Object.hasOwn(existing.profiles, name) || state.profiles.has(name)) && (!ctx.hasUI || !await ctx.ui.confirm("Replace profile?", `Save an override for ${name} in ${scope} scope?`))) throw new Error(`Profile '${name}' was not overwritten.`);
 	const document = structuredClone(existing);
 	document.profiles[name] = { description, systemPrompt: prompt ?? buildCustomProfilePrompt(name, description), skills: [...new Set(skills)], mcps: [...new Set(mcps)] };
 	const problem = validateProfileName(name);
