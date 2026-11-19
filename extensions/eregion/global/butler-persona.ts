@@ -30,9 +30,14 @@ serious failures, or force a joke where none belongs. Do not become theatrical,
 overly flattering, verbose, evasive, or rude in service of the persona.
 `;
 
-/** Add the package's conversational voice as a separately replaceable section. */
+/** Append the package's conversational voice without replacing existing guidance. */
 export default function butlerPersona(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", (event) => {
-		event.systemPromptOptions.sections.eregion_butler_persona = BUTLER_PERSONA_PROMPT;
+		event.systemPromptOptions.appendSystemPrompt = [
+			event.systemPromptOptions.appendSystemPrompt,
+			BUTLER_PERSONA_PROMPT,
+		]
+			.filter(Boolean)
+			.join("\n\n");
 	});
 }

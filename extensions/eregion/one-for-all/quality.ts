@@ -54,58 +54,96 @@ PBT, DPBT, and just-build execute every required command directly and cannot com
 }
 
 function setupRequiredError(reason: string): Error {
-	return new Error(`${reason} Run /pbt-lint-setup first so it can inspect the project and create ${QUALITY_CONFIG_PATH}.`);
+	return new Error(
+		`${reason} Run /pbt-lint-setup first so it can inspect the project and create ${QUALITY_CONFIG_PATH}.`,
+	);
 }
 
 export function readQualityConfig(cwd: string): QualityConfig {
 	const configPath = path.join(cwd, QUALITY_CONFIG_PATH);
 	if (!fs.existsSync(configPath)) {
-		throw setupRequiredError(`Project quality configuration is not available at ${QUALITY_CONFIG_PATH}.`);
+		throw setupRequiredError(
+			`Project quality configuration is not available at ${QUALITY_CONFIG_PATH}.`,
+		);
 	}
 
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
 	} catch (error) {
-		throw setupRequiredError(`Could not read ${QUALITY_CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}.`);
+		throw setupRequiredError(
+			`Could not read ${QUALITY_CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}.`,
+		);
 	}
 	if (!isRecord(parsed) || !isRecord(parsed.commands)) {
-		throw setupRequiredError(`${QUALITY_CONFIG_PATH} must contain a commands object.`);
+		throw setupRequiredError(
+			`${QUALITY_CONFIG_PATH} must contain a commands object.`,
+		);
 	}
 	const commands: Record<string, string> = {};
 	for (const [name, command] of Object.entries(parsed.commands)) {
-		if (!name.trim() || typeof command !== "string" || !command.trim() || command.includes("\0")) {
-			throw setupRequiredError(`${QUALITY_CONFIG_PATH} commands must use non-empty names and non-empty shell commands.`);
+		if (
+			!name.trim() ||
+			typeof command !== "string" ||
+			!command.trim() ||
+			command.includes("\0")
+		) {
+			throw setupRequiredError(
+				`${QUALITY_CONFIG_PATH} commands must use non-empty names and non-empty shell commands.`,
+			);
 		}
 		commands[name] = command.trim();
 	}
 	if (Object.keys(commands).length === 0) {
-		throw setupRequiredError(`${QUALITY_CONFIG_PATH} commands must not be empty.`);
+		throw setupRequiredError(
+			`${QUALITY_CONFIG_PATH} commands must not be empty.`,
+		);
 	}
-	if (!Array.isArray(parsed.required) || parsed.required.length === 0 || parsed.required.some((name) => typeof name !== "string" || !name.trim())) {
-		throw setupRequiredError(`${QUALITY_CONFIG_PATH} must contain a non-empty required command list.`);
+	if (
+		!Array.isArray(parsed.required) ||
+		parsed.required.length === 0 ||
+		parsed.required.some((name) => typeof name !== "string" || !name.trim())
+	) {
+		throw setupRequiredError(
+			`${QUALITY_CONFIG_PATH} must contain a non-empty required command list.`,
+		);
 	}
 	const required = parsed.required.map((name) => name.trim());
 	if (new Set(required).size !== required.length) {
-		throw setupRequiredError(`${QUALITY_CONFIG_PATH} required command names must not contain duplicates.`);
+		throw setupRequiredError(
+			`${QUALITY_CONFIG_PATH} required command names must not contain duplicates.`,
+		);
 	}
 	for (const name of required) {
 		if (!Object.hasOwn(commands, name)) {
-			throw setupRequiredError(`${QUALITY_CONFIG_PATH} required command ${JSON.stringify(name)} is not defined in commands.`);
+			throw setupRequiredError(
+				`${QUALITY_CONFIG_PATH} required command ${JSON.stringify(name)} is not defined in commands.`,
+			);
 		}
 	}
-	if (parsed.timeoutMs !== undefined && (typeof parsed.timeoutMs !== "number" || !Number.isFinite(parsed.timeoutMs))) {
-		throw setupRequiredError(`${QUALITY_CONFIG_PATH} timeoutMs must be a finite number when provided.`);
+	if (
+		parsed.timeoutMs !== undefined &&
+		(typeof parsed.timeoutMs !== "number" || !Number.isFinite(parsed.timeoutMs))
+	) {
+		throw setupRequiredError(
+			`${QUALITY_CONFIG_PATH} timeoutMs must be a finite number when provided.`,
+		);
 	}
-	const timeoutMs = typeof parsed.timeoutMs === "number"
-		? Math.max(1_000, Math.min(MAX_QUALITY_TIMEOUT_MS, Math.floor(parsed.timeoutMs)))
-		: DEFAULT_QUALITY_TIMEOUT_MS;
+	const timeoutMs =
+		typeof parsed.timeoutMs === "number"
+			? Math.max(
+					1_000,
+					Math.min(MAX_QUALITY_TIMEOUT_MS, Math.floor(parsed.timeoutMs)),
+				)
+			: DEFAULT_QUALITY_TIMEOUT_MS;
 	return { commands, required, timeoutMs };
 }
 
 function appendCaptured(current: string, chunk: Buffer | string): string {
 	const next = current + chunk.toString();
-	return next.length > MAX_CAPTURED_OUTPUT ? next.slice(-MAX_CAPTURED_OUTPUT) : next;
+	return next.length > MAX_CAPTURED_OUTPUT
+		? next.slice(-MAX_CAPTURED_OUTPUT)
+		: next;
 }
 
 /** Run one named profile command and capture diagnostics for persistent repair turns. */
@@ -115,7 +153,9 @@ export async function runQualityCommand(
 	command: string,
 	timeoutMs: number,
 	signal: AbortSignal,
-): Promise<Pick<QualityRun, "name" | "command" | "exitCode" | "stdout" | "stderr">> {
+): Promise<
+	Pick<QualityRun, "name" | "command" | "exitCode" | "stdout" | "stderr">
+> {
 	if (signal.aborted) throw new Error("Workflow aborted");
 
 	return new Promise((resolve, reject) => {
@@ -138,13 +178,20 @@ export async function runQualityCommand(
 			cleanup();
 			if (error) reject(error);
 			else {
-				const outputSuffix = "\n[quality output truncated to the most recent 50 KB]";
+				const outputSuffix =
+					"\n[quality output truncated to the most recent 50 KB]";
 				resolve({
 					name,
 					command,
 					exitCode,
-					stdout: stdout.length >= MAX_CAPTURED_OUTPUT ? `${outputSuffix}\n${stdout}` : stdout,
-					stderr: stderr.length >= MAX_CAPTURED_OUTPUT ? `${outputSuffix}\n${stderr}` : stderr,
+					stdout:
+						stdout.length >= MAX_CAPTURED_OUTPUT
+							? `${outputSuffix}\n${stdout}`
+							: stdout,
+					stderr:
+						stderr.length >= MAX_CAPTURED_OUTPUT
+							? `${outputSuffix}\n${stderr}`
+							: stderr,
 				});
 			}
 		};
@@ -157,7 +204,11 @@ export async function runQualityCommand(
 					// Fall back to the shell process if the process group is already gone.
 				}
 			}
-			try { child.kill(signalName); } catch { /* Process may already have exited. */ }
+			try {
+				child.kill(signalName);
+			} catch {
+				/* Process may already have exited. */
+			}
 		};
 		const kill = () => {
 			sendSignal("SIGTERM");
@@ -175,15 +226,25 @@ export async function runQualityCommand(
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 		} catch (error) {
-			stderr = appendCaptured(stderr, `Could not start quality command: ${error instanceof Error ? error.message : String(error)}`);
+			stderr = appendCaptured(
+				stderr,
+				`Could not start quality command: ${error instanceof Error ? error.message : String(error)}`,
+			);
 			finish(127);
 			return;
 		}
 
-		child.stdout?.on("data", (chunk: Buffer | string) => { stdout = appendCaptured(stdout, chunk); });
-		child.stderr?.on("data", (chunk: Buffer | string) => { stderr = appendCaptured(stderr, chunk); });
+		child.stdout?.on("data", (chunk: Buffer | string) => {
+			stdout = appendCaptured(stdout, chunk);
+		});
+		child.stderr?.on("data", (chunk: Buffer | string) => {
+			stderr = appendCaptured(stderr, chunk);
+		});
 		child.once("error", (error) => {
-			stderr = appendCaptured(stderr, `\nCould not start quality command: ${error.message}`);
+			stderr = appendCaptured(
+				stderr,
+				`\nCould not start quality command: ${error.message}`,
+			);
 			finish(127);
 		});
 		child.once("close", (code) => {
@@ -191,8 +252,12 @@ export async function runQualityCommand(
 				finish(130, new Error("Workflow aborted"));
 				return;
 			}
-			if (timedOut) stderr = appendCaptured(stderr, `\nQuality command timed out after ${timeoutMs} ms.`);
-			finish(timedOut ? 124 : code ?? 1);
+			if (timedOut)
+				stderr = appendCaptured(
+					stderr,
+					`\nQuality command timed out after ${timeoutMs} ms.`,
+				);
+			finish(timedOut ? 124 : (code ?? 1));
 		});
 
 		if (signal.aborted) {
@@ -207,12 +272,18 @@ export async function runQualityCommand(
 	});
 }
 
-export function renderQualityFailure(run: Pick<QualityRun, "name" | "command" | "exitCode" | "stdout" | "stderr">): string {
-	return JSON.stringify({
-		name: run.name,
-		command: run.command,
-		exitCode: run.exitCode,
-		stdout: run.stdout,
-		stderr: run.stderr,
-	}, null, 2);
+export function renderQualityFailure(
+	run: Pick<QualityRun, "name" | "command" | "exitCode" | "stdout" | "stderr">,
+): string {
+	return JSON.stringify(
+		{
+			name: run.name,
+			command: run.command,
+			exitCode: run.exitCode,
+			stdout: run.stdout,
+			stderr: run.stderr,
+		},
+		null,
+		2,
+	);
 }

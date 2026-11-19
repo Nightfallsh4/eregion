@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { packagePath } from "./package-paths.js";
 
 const GLOBAL_EXTENSION_FILES: Record<string, string[]> = {
-	"guardrails": ["extensions/guardrails/index.ts", "extensions/guardrails.ts"],
+	guardrails: ["extensions/guardrails/index.ts", "extensions/guardrails.ts"],
 	"pi-ascii": ["extensions/pi-ascii.ts"],
 	"plan-only": ["extensions/plan-only.ts"],
 	"session-default-model": ["extensions/session-default-model.ts"],
@@ -18,7 +18,10 @@ function exists(filePath: string): boolean {
 }
 
 function globalAgentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR || path.join(process.env.HOME || process.cwd(), ".pi", "agent");
+	return (
+		process.env.PI_CODING_AGENT_DIR ||
+		path.join(process.env.HOME || process.cwd(), ".pi", "agent")
+	);
 }
 
 function globalSkillsDir(): string {
@@ -27,46 +30,62 @@ function globalSkillsDir(): string {
 
 function globalExtensionExists(name: string): boolean {
 	const globalRoot = globalAgentDir();
-	return (GLOBAL_EXTENSION_FILES[name] || []).some((relative) => exists(path.join(globalRoot, relative)));
+	return (GLOBAL_EXTENSION_FILES[name] || []).some((relative) =>
+		exists(path.join(globalRoot, relative)),
+	);
 }
 
 function projectExtensionExists(cwd: string, name: string): boolean {
 	const projectRoot = path.join(cwd, ".pi", "extensions");
-	return (GLOBAL_EXTENSION_FILES[name] || []).some((relative) => exists(path.join(projectRoot, relative)));
+	return (GLOBAL_EXTENSION_FILES[name] || []).some((relative) =>
+		exists(path.join(projectRoot, relative)),
+	);
 }
 
 const PACKAGE_EXTENSION_FILES: Record<string, string[]> = {
 	"one-for-all": ["one-for-all/index.ts"],
-	"clarify": ["clarify/index.ts"],
+	clarify: ["clarify/index.ts"],
 	"openrouter-dynamic-models": ["openrouter-dynamic-models/index.ts"],
 	"agent-profiles": ["agent-profiles/index.ts"],
 };
 
 /** Return bundled global-style extensions that are not already installed. */
 export function missingGlobalExtensionNames(cwd: string): string[] {
-	return Object.keys(GLOBAL_EXTENSION_FILES)
-		.filter((name) => !globalExtensionExists(name) && !projectExtensionExists(cwd, name));
+	return Object.keys(GLOBAL_EXTENSION_FILES).filter(
+		(name) =>
+			!globalExtensionExists(name) && !projectExtensionExists(cwd, name),
+	);
 }
 
 /** Return package extensions that are not left over as project-local copies. */
 export function missingPackageExtensionNames(cwd: string): string[] {
 	const projectRoot = path.join(cwd, ".pi", "extensions");
-	return Object.keys(PACKAGE_EXTENSION_FILES)
-		.filter((name) => !(PACKAGE_EXTENSION_FILES[name] || []).some((relative) => exists(path.join(projectRoot, relative))));
+	return Object.keys(PACKAGE_EXTENSION_FILES).filter(
+		(name) =>
+			!(PACKAGE_EXTENSION_FILES[name] || []).some((relative) =>
+				exists(path.join(projectRoot, relative)),
+			),
+	);
 }
 
 function skillExistsInTree(cwd: string, skillName: string): boolean {
 	let directory = path.resolve(cwd);
 	while (true) {
-		if (exists(path.join(directory, ".agents", "skills", skillName, "SKILL.md"))) return true;
-		if (exists(path.join(directory, ".pi", "skills", skillName, "SKILL.md"))) return true;
+		if (
+			exists(path.join(directory, ".agents", "skills", skillName, "SKILL.md"))
+		)
+			return true;
+		if (exists(path.join(directory, ".pi", "skills", skillName, "SKILL.md")))
+			return true;
 		const parent = path.dirname(directory);
 		if (parent === directory) break;
 		directory = parent;
 	}
 	const agentDir = globalAgentDir();
-	return exists(path.join(agentDir, "skills", skillName, "SKILL.md"))
-		|| exists(path.join(globalSkillsDir(), skillName, "SKILL.md"));
+	return (
+		exists(path.join(agentDir, "skills", skillName, "SKILL.md")) ||
+		exists(path.join(globalSkillsDir(), skillName, "SKILL.md"))
+	);
 }
 
 function skillPathsForProfile(cwd: string, profile: string): string[] {
@@ -78,14 +97,20 @@ function skillPathsForProfile(cwd: string, profile: string): string[] {
 		return [];
 	}
 	return entries
-		.filter((entry) => entry.isDirectory() && exists(path.join(root, entry.name, "SKILL.md")) && !skillExistsInTree(cwd, entry.name))
+		.filter(
+			(entry) =>
+				entry.isDirectory() &&
+				exists(path.join(root, entry.name, "SKILL.md")) &&
+				!skillExistsInTree(cwd, entry.name),
+		)
 		.map((entry) => path.join(root, entry.name));
 }
 
 function profileNames(): string[] {
 	const root = packagePath("skills", "profiles");
 	try {
-		return fs.readdirSync(root, { withFileTypes: true })
+		return fs
+			.readdirSync(root, { withFileTypes: true })
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => entry.name)
 			.sort();
@@ -96,7 +121,9 @@ function profileNames(): string[] {
 
 /** Return every bundled Eregion skill as an individual collision-safe path. */
 export function missingSkillPaths(cwd: string): string[] {
-	return profileNames().flatMap((profile) => skillPathsForProfile(cwd, profile));
+	return profileNames().flatMap((profile) =>
+		skillPathsForProfile(cwd, profile),
+	);
 }
 
 /** Return a bundled theme directory only when the selected names are absent. */
@@ -105,6 +132,10 @@ export function missingThemePaths(cwd: string): string[] {
 	const globalThemes = path.join(globalAgentDir(), "themes");
 	const names = ["lotr.json", "retro-gaming-blue.json"];
 	return names
-		.filter((name) => !exists(path.join(projectThemes, name)) && !exists(path.join(globalThemes, name)))
+		.filter(
+			(name) =>
+				!exists(path.join(projectThemes, name)) &&
+				!exists(path.join(globalThemes, name)),
+		)
 		.map((name) => packagePath("themes", name));
 }

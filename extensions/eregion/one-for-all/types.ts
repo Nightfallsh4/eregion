@@ -6,8 +6,15 @@
  * between subagent sessions.
  */
 
-import type { ExtensionContext, ExtensionCommandContext } from "@mariozechner/pi-coding-agent";
-import type { AgentSessionRecord, ClaudeExecutionOptions, SubagentExecutor } from "./execution.js";
+import type {
+	ExtensionContext,
+	ExtensionCommandContext,
+} from "@mariozechner/pi-coding-agent";
+import type {
+	AgentSessionRecord,
+	ClaudeExecutionOptions,
+	SubagentExecutor,
+} from "./execution.js";
 
 export interface ArtifactEntry {
 	path: string;
@@ -65,7 +72,12 @@ export interface QualityProfile {
 export interface QualityRun extends TestRun {
 	/** Name of the command in `.pi/quality.json`, for example `lint` or `unit`. */
 	name: string;
-	stage: "build" | "test-authoring" | "test-verification" | "review" | "final-review";
+	stage:
+		| "build"
+		| "test-authoring"
+		| "test-verification"
+		| "review"
+		| "final-review";
 	iteration: number;
 	attempt: number;
 	completedAt: number;
@@ -125,7 +137,15 @@ export interface GetDocsRequestRecord {
 }
 
 export interface PhaseHandoff {
-	phase: "design" | "plan" | "build" | "test" | "review" | "review-finalize" | "documentation" | "get-docs";
+	phase:
+		| "design"
+		| "plan"
+		| "build"
+		| "test"
+		| "review"
+		| "review-finalize"
+		| "documentation"
+		| "get-docs";
 	iteration: number;
 	summary: string;
 	artifacts: ArtifactEntry[];
@@ -340,7 +360,14 @@ export interface ProgressEvent {
 	timestamp: number;
 	agent: string;
 	phase: string;
-	kind: "started" | "tool-start" | "tool-end" | "assistant" | "stderr" | "completed" | "failed";
+	kind:
+		| "started"
+		| "tool-start"
+		| "tool-end"
+		| "assistant"
+		| "stderr"
+		| "completed"
+		| "failed";
 	message: string;
 	toolName?: string;
 	details?: string;

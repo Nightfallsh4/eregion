@@ -1,5 +1,11 @@
 {
   "commands": {
+    "format": "bun run format:check",
+    "lint": "bun run lint",
+    "typecheck": "bun run typecheck",
+    "package-smoke": "bun run verify:package-smoke",
+    "unit": "bun run verify:unit",
+    "integration": "bun run verify:integration",
     "verify": "bun run verify:all"
   },
   "required": ["verify"]

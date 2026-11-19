@@ -58,11 +58,15 @@ The public verification interface is:
 
 | Command | Purpose |
 | --- | --- |
+| `bun run format` | Applies the project’s Biome formatting policy to maintained TypeScript and JSON files. |
+| `bun run format:check` | Verifies that those files are already formatted. |
+| `bun run lint` | Runs Biome’s recommended lint rules over package JavaScript and TypeScript. |
+| `bun run typecheck` | Runs strict, no-emit TypeScript checking for extensions and tests. |
 | `bun run verify:unit` | Runs the complete Eregion TypeScript suite. Focus a regression with `bun run verify:unit -- tests/claude-subagent.test.ts`. |
 | `bun run verify:workflow-regression` | Runs the deterministic Pi/Claude workflow release gate: permissions, handoffs, Herdr recovery, and executor contracts, without a real Claude CLI, credentials, network provider, or Herdr installation. |
 | `bun run verify:integration` | Compatibility alias for `bun run verify:workflow-regression`. |
 | `bun run verify:package-smoke` | Runs `bun install --frozen-lockfile` and an isolated `PI_CODING_AGENT_DIR="$(mktemp -d)" PI_OFFLINE=1 pi -e . --list-models` load check. |
-| `bun run verify:all` | Runs the smoke, complete suite, and integration commands; it is the CI and completion gate. |
+| `bun run verify:all` | Runs smoke, format, lint, type-check, complete-suite, and integration commands; it is the CI and completion gate. |
 
 Eregion commits `.pi/quality.json` with `bun run verify:all` as its required
 command. Thus `/pbt`, `/pbr`, and `/b` run the same canonical gate while

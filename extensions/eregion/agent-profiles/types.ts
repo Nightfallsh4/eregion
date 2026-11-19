@@ -2,7 +2,14 @@ export const AGENT_PROFILES_VERSION = 1 as const;
 
 export type ProfileScope = "global" | "project";
 export type ProfileSource = "bundled" | ProfileScope;
-export type SubagentProfileName = "designer" | "planner" | "builder" | "tester" | "reviewer" | "documentation" | "get-docs";
+export type SubagentProfileName =
+	| "designer"
+	| "planner"
+	| "builder"
+	| "tester"
+	| "reviewer"
+	| "documentation"
+	| "get-docs";
 
 export interface AgentProfile {
 	description: string;
@@ -40,7 +47,10 @@ export interface ResolvedProfiles {
 	layers: { global: ProfileLayer; project: ProfileLayer };
 }
 
-export const ROLE_PROFILE_NAMES: Record<SubagentProfileName, SubagentProfileName> = {
+export const ROLE_PROFILE_NAMES: Record<
+	SubagentProfileName,
+	SubagentProfileName
+> = {
 	designer: "designer",
 	planner: "planner",
 	builder: "builder",
@@ -52,7 +62,8 @@ export const ROLE_PROFILE_NAMES: Record<SubagentProfileName, SubagentProfileName
 
 export const BUNDLED_AGENT_PROFILES: Record<string, AgentProfile> = {
 	general: {
-		description: "General-purpose Eregion assistant with shared capabilities only.",
+		description:
+			"General-purpose Eregion assistant with shared capabilities only.",
 		skills: [],
 		mcps: [],
 	},
@@ -62,7 +73,8 @@ export const BUNDLED_AGENT_PROFILES: Record<string, AgentProfile> = {
 		mcps: [],
 	},
 	brainstormer: {
-		description: "Clarifies intent and produces an approved design before implementation.",
+		description:
+			"Clarifies intent and produces an approved design before implementation.",
 		skills: ["brainstorming"],
 		mcps: [],
 	},
@@ -73,17 +85,30 @@ export const BUNDLED_AGENT_PROFILES: Record<string, AgentProfile> = {
 	},
 	builder: {
 		description: "Implements focused changes with test-first verification.",
-		skills: ["test-driven-development", "systematic-debugging", "verification-before-completion"],
+		skills: [
+			"test-driven-development",
+			"systematic-debugging",
+			"verification-before-completion",
+		],
 		mcps: [],
 	},
 	tester: {
 		description: "Authors and verifies independent tests.",
-		skills: ["test-driven-development", "systematic-debugging", "verification-before-completion"],
+		skills: [
+			"test-driven-development",
+			"systematic-debugging",
+			"verification-before-completion",
+		],
 		mcps: [],
 	},
 	reviewer: {
-		description: "Reviews completed development work and its verification evidence.",
-		skills: ["receiving-code-review", "requesting-code-review", "finishing-a-development-branch"],
+		description:
+			"Reviews completed development work and its verification evidence.",
+		skills: [
+			"receiving-code-review",
+			"requesting-code-review",
+			"finishing-a-development-branch",
+		],
 		mcps: [],
 	},
 	documentation: {

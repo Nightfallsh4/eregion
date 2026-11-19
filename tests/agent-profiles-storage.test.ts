@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 const {
 	BUNDLED_AGENT_PROFILES,
 	buildCustomProfilePrompt,
@@ -13,8 +13,10 @@ const {
 	saveProfile,
 } = await import("../extensions/eregion/agent-profiles/storage.ts");
 
-function makeWorkspace(t: Parameters<typeof test>[1] extends (t: infer T) => unknown ? T : never) {
-	const root = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-agent-profiles-"));
+function makeWorkspace(t: TestContext) {
+	const root = fs.mkdtempSync(
+		path.join(os.tmpdir(), "eregion-agent-profiles-"),
+	);
 	const cwd = path.join(root, "project");
 	const globalDirectory = path.join(root, "global");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -35,28 +37,57 @@ test("project profiles replace global profiles while both shared assignments rem
 		version: 1,
 		sharedSkills: ["using-superpowers"],
 		sharedMcps: ["global-docs"],
-		profiles: { builder: { description: "global", skills: ["test-driven-development"], mcps: [] } },
+		profiles: {
+			builder: {
+				description: "global",
+				skills: ["test-driven-development"],
+				mcps: [],
+			},
+		},
 	});
 	writeJson(paths.project, {
 		version: 1,
 		sharedSkills: ["using-worktrunk"],
 		sharedMcps: ["project-docs"],
-		profiles: { builder: { description: "project", skills: ["systematic-debugging"], mcps: [] } },
+		profiles: {
+			builder: {
+				description: "project",
+				skills: ["systematic-debugging"],
+				mcps: [],
+			},
+		},
 	});
 
-	const builder = resolveProfiles(cwd, { globalDirectory }).profiles.get("builder")!;
+	const builder = resolveProfiles(cwd, { globalDirectory }).profiles.get(
+		"builder",
+	)!;
 	assert.equal(builder.source, "project");
 	assert.equal(builder.description, "project");
-	assert.deepEqual(builder.skills, ["using-superpowers", "using-worktrunk", "systematic-debugging"]);
+	assert.deepEqual(builder.skills, [
+		"using-superpowers",
+		"using-worktrunk",
+		"systematic-debugging",
+	]);
 	assert.deepEqual(builder.mcps, ["global-docs", "project-docs"]);
 });
 
 test("untrusted project profile definitions are ignored", (t) => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "profiles-untrusted-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-	const document = { version: 1, sharedSkills: [], sharedMcps: [], profiles: { builder: { description: "untrusted", skills: ["bad"], mcps: [] } } };
+	const document = {
+		version: 1 as const,
+		sharedSkills: [],
+		sharedMcps: [],
+		profiles: {
+			builder: { description: "untrusted", skills: ["bad"], mcps: [] },
+		},
+	};
 	saveProfile("project", root, document);
-	assert.notEqual(resolveProfiles(root, { projectTrusted: false }).profiles.get("builder")!.description, "untrusted");
+	assert.notEqual(
+		resolveProfiles(root, { projectTrusted: false }).profiles.get("builder")!
+			.description,
+		"untrusted",
+	);
 });
 
 test("bundled profiles provide conservative role defaults", () => {
@@ -81,8 +112,17 @@ test("malformed higher-precedence profiles do not hide valid bundled definitions
 });
 
 test("custom profile prompts are deterministic and state the responsibility", () => {
-	const prompt = buildCustomProfilePrompt("release-manager", "Coordinates release readiness");
-	assert.equal(prompt, buildCustomProfilePrompt("release-manager", "Coordinates release readiness"));
+	const prompt = buildCustomProfilePrompt(
+		"release-manager",
+		"Coordinates release readiness",
+	);
+	assert.equal(
+		prompt,
+		buildCustomProfilePrompt(
+			"release-manager",
+			"Coordinates release readiness",
+		),
+	);
 	assert.match(prompt, /release-manager/i);
 	assert.match(prompt, /Coordinates release readiness/);
 	assert.match(prompt, /only assigned skills and MCP servers/i);
@@ -90,12 +130,24 @@ test("custom profile prompts are deterministic and state the responsibility", ()
 
 test("saveProfile atomically persists a scope document and reloads it", (t) => {
 	const { cwd, globalDirectory } = makeWorkspace(t);
-	saveProfile("project", cwd, {
-		version: 1,
-		sharedSkills: [],
-		sharedMcps: [],
-		profiles: { release: { description: "Coordinates releases", systemPrompt: "Prompt", skills: ["writing-plans"], mcps: ["context7"] } },
-	}, { globalDirectory });
+	saveProfile(
+		"project",
+		cwd,
+		{
+			version: 1,
+			sharedSkills: [],
+			sharedMcps: [],
+			profiles: {
+				release: {
+					description: "Coordinates releases",
+					systemPrompt: "Prompt",
+					skills: ["writing-plans"],
+					mcps: ["context7"],
+				},
+			},
+		},
+		{ globalDirectory },
+	);
 
 	const loaded = loadProfileLayers(cwd, { globalDirectory }).project.document!;
 	assert.deepEqual(loaded.profiles.release, {
@@ -104,7 +156,14 @@ test("saveProfile atomically persists a scope document and reloads it", (t) => {
 		skills: ["writing-plans"],
 		mcps: ["context7"],
 	});
-	assert.equal(fs.readdirSync(path.dirname(resolveProfilePaths(cwd, globalDirectory).project)).some((name) => name.includes(".tmp-")), false);
+	assert.equal(
+		fs
+			.readdirSync(
+				path.dirname(resolveProfilePaths(cwd, globalDirectory).project),
+			)
+			.some((name) => name.includes(".tmp-")),
+		false,
+	);
 });
 
 test("explicit selection wins over latest saved session state and unknown selections fall back to general", () => {
@@ -118,5 +177,17 @@ test("explicit selection wins over latest saved session state and unknown select
 	];
 	assert.equal(restoreSelectedProfile(entries, profiles, "general"), "general");
 	assert.equal(restoreSelectedProfile(entries, profiles), "builder");
-	assert.equal(restoreSelectedProfile([{ type: "custom", customType: "agent-profile", data: { name: "missing" } }], profiles), "general");
+	assert.equal(
+		restoreSelectedProfile(
+			[
+				{
+					type: "custom",
+					customType: "agent-profile",
+					data: { name: "missing" },
+				},
+			],
+			profiles,
+		),
+		"general",
+	);
 });

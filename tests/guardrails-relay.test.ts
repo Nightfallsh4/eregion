@@ -1,13 +1,28 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createConnection } from "node:net";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+} from "@mariozechner/pi-coding-agent";
 import guardrails from "../extensions/eregion/global/guardrails.js";
 import {
-	GUARDRAIL_CHOICES, GUARDRAIL_RELAY_ENV, guardrailRelayFile,
-	readGuardrailRelay, requestGuardrailPermission, startGuardrailRelay,
+	GUARDRAIL_CHOICES,
+	GUARDRAIL_RELAY_ENV,
+	guardrailRelayFile,
+	readGuardrailRelay,
+	requestGuardrailPermission,
+	startGuardrailRelay,
 } from "../extensions/eregion/global/guardrails-relay.js";
 import { cleanupRunResources } from "../extensions/eregion/one-for-all/cleanup.js";
 import { RUNS_DIR } from "../extensions/eregion/one-for-all/constants.js";
@@ -30,31 +45,61 @@ function fixture(t: TestContext) {
 	return cwd;
 }
 
-function parent(select: ExtensionContext["ui"]["select"], hasUI = true): ExtensionContext {
+function parent(
+	select: ExtensionContext["ui"]["select"],
+	hasUI = true,
+): ExtensionContext {
 	return { hasUI, ui: { select }, signal: undefined } as ExtensionContext;
 }
 
 function child(cwd: string, sessionPath?: string, hasUI = true) {
-	let handler: (event: unknown, ctx: unknown) => Promise<{ block: boolean; reason: string } | undefined>;
+	let handler: (
+		event: unknown,
+		ctx: unknown,
+	) => Promise<{ block: boolean; reason: string } | undefined>;
 	let aborts = 0;
 	guardrails({
-		on: (name: string, callback: typeof handler) => { if (name === "tool_call") handler = callback; },
+		on: (name: string, callback: typeof handler) => {
+			if (name === "tool_call") handler = callback;
+		},
 		registerCommand() {},
 	} as unknown as ExtensionAPI);
 	const ctx = {
-		cwd, hasUI, sessionManager: { getSessionFile: () => sessionPath },
-		abort() { aborts++; },
-		ui: { select() { throw new Error("Child selector must not open"); }, notify() {} },
+		cwd,
+		hasUI,
+		sessionManager: { getSessionFile: () => sessionPath },
+		abort() {
+			aborts++;
+		},
+		ui: {
+			select() {
+				throw new Error("Child selector must not open");
+			},
+			notify() {},
+		},
 	};
 	return {
-		get aborts() { return aborts; },
-		call: (path = ".env") => handler({ toolName: "read", input: { path } }, ctx),
+		get aborts() {
+			return aborts;
+		},
+		call: (path = ".env") =>
+			handler({ toolName: "read", input: { path } }, ctx),
 	};
 }
 
-async function relay(t: TestContext, ctx: ExtensionContext, label: string, sessionPath?: string) {
+async function relay(
+	t: TestContext,
+	ctx: ExtensionContext,
+	label: string,
+	sessionPath?: string,
+) {
 	const controller = new AbortController();
-	const server = await startGuardrailRelay({ ctx, label, sessionPath, signal: controller.signal });
+	const server = await startGuardrailRelay({
+		ctx,
+		label,
+		sessionPath,
+		signal: controller.signal,
+	});
 	t.after(() => server.close());
 	return { ...server, controller };
 }
@@ -69,50 +114,82 @@ async function until(predicate: () => boolean) {
 
 function requestInteractiveClaudePermission(
 	endpoint: { socketPath: string; token: string },
-	interactiveClaude: { toolName: string; toolInput: Record<string, unknown>; cwd: string; workflow: string; role: string; phase: string },
+	interactiveClaude: {
+		toolName: string;
+		toolInput: Record<string, unknown>;
+		cwd: string;
+		workflow: string;
+		role: string;
+		phase: string;
+	},
 ): Promise<{ behavior: string }> {
 	return new Promise((resolve, reject) => {
 		const socket = createConnection(endpoint.socketPath);
 		let buffer = "";
 		socket.setEncoding("utf8");
-		socket.on("connect", () => socket.write(JSON.stringify({ token: endpoint.token, interactiveClaude }) + "\n"));
+		socket.on("connect", () =>
+			socket.write(
+				`${JSON.stringify({ token: endpoint.token, interactiveClaude })}\n`,
+			),
+		);
 		socket.on("data", (chunk) => {
 			buffer += chunk;
 			if (!buffer.includes("\n")) return;
-			try { resolve(JSON.parse(buffer).decision); } catch (error) { reject(error); }
+			try {
+				resolve(JSON.parse(buffer).decision);
+			} catch (error) {
+				reject(error);
+			}
 			socket.end();
 		});
 		socket.on("error", reject);
 	});
 }
 
-
 test("interactive Claude automatically receives project-local access and scopes external approvals through guardrails", async (t) => {
 	const cwd = fixture(t);
 	let prompts = 0;
-	const server = await relay(t, parent(async (title, choices) => {
-		prompts++;
-		assert.match(title, /Bash command — outside working directory/);
-		assert.match(title, /Command:.*cat \/etc\/hosts/);
-		assert.deepEqual(choices, GUARDRAIL_CHOICES);
-		return "Allow this once";
-	}), "PBT · Phase: build · Agent: builder");
+	const server = await relay(
+		t,
+		parent(async (title, choices) => {
+			prompts++;
+			assert.match(title, /Bash command — outside working directory/);
+			assert.match(title, /Command:.*cat \/etc\/hosts/);
+			assert.deepEqual(choices, GUARDRAIL_CHOICES);
+			return "Allow this once";
+		}),
+		"PBT · Phase: build · Agent: builder",
+	);
 	const local = await requestInteractiveClaudePermission(server.endpoint, {
-		toolName: "Read", toolInput: { file_path: ".env" }, cwd,
-		workflow: "PBT", role: "builder", phase: "build",
+		toolName: "Read",
+		toolInput: { file_path: ".env" },
+		cwd,
+		workflow: "PBT",
+		role: "builder",
+		phase: "build",
 	});
 	assert.equal(local.behavior, "allow");
 	assert.equal(prompts, 0);
 	const external = await requestInteractiveClaudePermission(server.endpoint, {
-		toolName: "Bash", toolInput: { command: "cat /etc/hosts" }, cwd,
-		workflow: "PBT", role: "builder", phase: "build",
+		toolName: "Bash",
+		toolInput: { command: "cat /etc/hosts" },
+		cwd,
+		workflow: "PBT",
+		role: "builder",
+		phase: "build",
 	});
 	assert.equal(external.behavior, "allow");
 	assert.equal(prompts, 1);
 });
 
 for (const workflow of ["PBT", "DPBT"]) {
-	for (const [phase, agent] of [["design", "designer"], ["plan", "planner"], ["build", "builder"], ["test authoring", "tester"], ["test verification", "tester"]]) {
+	for (const [phase, agent] of [
+		["design", "designer"],
+		["plan", "planner"],
+		["build", "builder"],
+		["test authoring", "tester"],
+		["test verification", "tester"],
+	]) {
 		if (workflow === "PBT" && phase === "design") continue;
 		test(`${workflow} ${phase} permissions appear in parent, never the child TUI`, async (t) => {
 			const cwd = fixture(t);
@@ -120,15 +197,29 @@ for (const workflow of ["PBT", "DPBT"]) {
 			let prompts = 0;
 			const ctx = parent(async (title, choices) => {
 				prompts++;
-				assert.match(title, new RegExp(`${workflow} · Phase: ${phase} · Agent: ${agent}`));
+				assert.match(
+					title,
+					new RegExp(`${workflow} · Phase: ${phase} · Agent: ${agent}`),
+				);
 				assert.ok(title.includes(`Working dir:  ${cwd}`));
 				assert.ok(title.includes(join(cwd, ".env")));
 				assert.deepEqual(choices, GUARDRAIL_CHOICES);
 				return "Allow this once";
 			});
-			const server = await relay(t, ctx, `${workflow} · Phase: ${phase} · Agent: ${agent}`, sessionPath);
-			assert.equal(statSync(dirname(server.endpoint.socketPath)).mode & 0o777, 0o700);
-			assert.equal(statSync(guardrailRelayFile(sessionPath)).mode & 0o777, 0o600);
+			const server = await relay(
+				t,
+				ctx,
+				`${workflow} · Phase: ${phase} · Agent: ${agent}`,
+				sessionPath,
+			);
+			assert.equal(
+				statSync(dirname(server.endpoint.socketPath)).mode & 0o777,
+				0o700,
+			);
+			assert.equal(
+				statSync(guardrailRelayFile(sessionPath)).mode & 0o777,
+				0o600,
+			);
 			const agentSession = child(cwd, sessionPath);
 			assert.equal(await agentSession.call(), undefined);
 			assert.equal(await agentSession.call(), undefined);
@@ -139,9 +230,15 @@ for (const workflow of ["PBT", "DPBT"]) {
 
 test("headless/ephemeral children forward through their environment even without a local UI", async (t) => {
 	const cwd = fixture(t);
-	const server = await relay(t, parent(async () => "Reject"), "PBT · Phase: plan · Agent: planner");
+	const server = await relay(
+		t,
+		parent(async () => "Reject"),
+		"PBT · Phase: plan · Agent: planner",
+	);
 	process.env[GUARDRAIL_RELAY_ENV] = JSON.stringify(server.endpoint);
-	assert.match((await child(cwd, undefined, false).call())!.reason, /rejected by user/);
+	const rejection = await child(cwd, undefined, false).call();
+	assert.ok(rejection?.reason);
+	assert.match(rejection.reason, /rejected by user/);
 });
 
 test("all grants and reject/stop keep their child-side scope and effects", async (t) => {
@@ -155,18 +252,38 @@ test("all grants and reject/stop keep their child-side scope and effects", async
 		"Reject and stop execution",
 	];
 	let prompts = 0;
-	await relay(t, parent(async () => { prompts++; return choices.shift(); }), "DPBT · Phase: build · Agent: builder", sessionPath);
+	await relay(
+		t,
+		parent(async () => {
+			prompts++;
+			return choices.shift();
+		}),
+		"DPBT · Phase: build · Agent: builder",
+		sessionPath,
+	);
 	const agent = child(cwd, sessionPath);
 	assert.equal(await agent.call(".env.session"), undefined);
 	assert.equal(await agent.call(".env.session"), undefined);
 	assert.equal(prompts, 1);
 	assert.equal(await agent.call(".env.project"), undefined);
-	assert.deepEqual(JSON.parse(readFileSync(join(cwd, ".pi/guardrails.json"), "utf8")).whitelist, [join(cwd, ".env.project")]);
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(cwd, ".pi/guardrails.json"), "utf8"))
+			.whitelist,
+		[join(cwd, ".env.project")],
+	);
 	assert.equal(await agent.call(".env.global"), undefined);
-	assert.deepEqual(JSON.parse(readFileSync(join(cwd, "agent/guardrails.json"), "utf8")).whitelist, [join(cwd, ".env.global")]);
-	assert.match((await agent.call(".env.reject"))!.reason, /rejected by user/);
+	assert.deepEqual(
+		JSON.parse(readFileSync(join(cwd, "agent/guardrails.json"), "utf8"))
+			.whitelist,
+		[join(cwd, ".env.global")],
+	);
+	const rejected = await agent.call(".env.reject");
+	assert.ok(rejected?.reason);
+	assert.match(rejected.reason, /rejected by user/);
 	assert.equal(agent.aborts, 0);
-	assert.match((await agent.call(".env.stop"))!.reason, /stopping execution/);
+	const stopped = await agent.call(".env.stop");
+	assert.ok(stopped?.reason);
+	assert.match(stopped.reason, /stopping execution/);
 	assert.equal(agent.aborts, 1);
 	assert.equal(prompts, 5);
 });
@@ -180,7 +297,11 @@ test("parallel build/test requests are queued, labeled, and answered independent
 		return new Promise((resolve) => answers.push(resolve));
 	});
 	const build = await relay(t, ctx, "PBT · Phase: build · Agent: builder");
-	const testAgent = await relay(t, ctx, "PBT · Phase: test authoring · Agent: tester");
+	const testAgent = await relay(
+		t,
+		ctx,
+		"PBT · Phase: test authoring · Agent: tester",
+	);
 	const building = requestGuardrailPermission(build.endpoint, "build target");
 	await until(() => titles.length === 1);
 	const testing = requestGuardrailPermission(testAgent.endpoint, "test target");
@@ -201,7 +322,16 @@ test("workflow abort cancels the active parent dialog and skips queued requests"
 	let dismissed = 0;
 	const ctx = parent((_title, _choices, options) => {
 		prompts++;
-		return new Promise((resolve) => options!.signal!.addEventListener("abort", () => { dismissed++; resolve(undefined); }, { once: true }));
+		return new Promise((resolve) =>
+			options?.signal?.addEventListener(
+				"abort",
+				() => {
+					dismissed++;
+					resolve(undefined);
+				},
+				{ once: true },
+			),
+		);
 	});
 	const server = await relay(t, ctx, "DPBT · Phase: build · Agent: builder");
 	const active = requestGuardrailPermission(server.endpoint, "first");
@@ -219,12 +349,29 @@ test("child cancellation dismisses only its parent dialog", async (t) => {
 	fixture(t);
 	let opened = false;
 	let dismissed = false;
-	const server = await relay(t, parent((_title, _choices, options) => {
-		opened = true;
-		return new Promise((resolve) => options!.signal!.addEventListener("abort", () => { dismissed = true; resolve(undefined); }, { once: true }));
-	}), "PBT · Phase: test · Agent: tester");
+	const server = await relay(
+		t,
+		parent((_title, _choices, options) => {
+			opened = true;
+			return new Promise((resolve) =>
+				options?.signal?.addEventListener(
+					"abort",
+					() => {
+						dismissed = true;
+						resolve(undefined);
+					},
+					{ once: true },
+				),
+			);
+		}),
+		"PBT · Phase: test · Agent: tester",
+	);
 	const childTurn = new AbortController();
-	const pending = requestGuardrailPermission(server.endpoint, "target", childTurn.signal);
+	const pending = requestGuardrailPermission(
+		server.endpoint,
+		"target",
+		childTurn.signal,
+	);
 	await until(() => opened);
 	childTurn.abort();
 	assert.equal(await pending, undefined);
@@ -235,22 +382,49 @@ test("child cancellation dismisses only its parent dialog", async (t) => {
 test("persistent sessions rebind to the new parent's relay; stale endpoints fail closed", async (t) => {
 	const cwd = fixture(t);
 	const sessionPath = join(cwd, "build.jsonl");
-	const first = await relay(t, parent(async () => "Allow this once"), "PBT · Phase: build", sessionPath);
+	const first = await relay(
+		t,
+		parent(async () => "Allow this once"),
+		"PBT · Phase: build",
+		sessionPath,
+	);
 	const agent = child(cwd, sessionPath);
 	assert.equal(await agent.call(), undefined);
 	first.close();
-	assert.ok(await agent.call(), "a missing parent must not open a selector in the child");
-	const second = await relay(t, parent(async () => "Reject"), "PBT · Phase: build fixes", sessionPath);
+	assert.ok(
+		await agent.call(),
+		"a missing parent must not open a selector in the child",
+	);
+	const second = await relay(
+		t,
+		parent(async () => "Reject"),
+		"PBT · Phase: build fixes",
+		sessionPath,
+	);
 	assert.deepEqual(readGuardrailRelay(sessionPath), second.endpoint);
 	assert.notEqual(second.endpoint.token, first.endpoint.token);
-	assert.match((await agent.call())!.reason, /rejected by user/);
-	assert.equal(await requestGuardrailPermission({ ...second.endpoint, token: first.endpoint.token }, "forged"), undefined);
+	const rejection = await agent.call();
+	assert.ok(rejection?.reason);
+	assert.match(rejection.reason, /rejected by user/);
+	assert.equal(
+		await requestGuardrailPermission(
+			{ ...second.endpoint, token: first.endpoint.token },
+			"forged",
+		),
+		undefined,
+	);
 });
 
 test("headless parent, dismissed/broken dialogs, and corrupt discovery never grant access", async (t) => {
 	const cwd = fixture(t);
 	const sessionPath = join(cwd, "test.jsonl");
-	for (const ctx of [parent(async () => "Allow this once", false), parent(async () => undefined), parent(async () => { throw new Error("UI gone"); })]) {
+	for (const ctx of [
+		parent(async () => "Allow this once", false),
+		parent(async () => undefined),
+		parent(async () => {
+			throw new Error("UI gone");
+		}),
+	]) {
 		const server = await relay(t, ctx, "PBT · Phase: test", sessionPath);
 		assert.ok(await child(cwd, sessionPath).call());
 		server.close();
@@ -264,7 +438,12 @@ test("cleanup removes relay discovery files along with phase sessions", async (t
 	const runId = "relay-cleanup";
 	const sessionPath = join(cwd, RUNS_DIR, runId, "design.jsonl");
 	mkdirSync(dirname(sessionPath), { recursive: true });
-	const server = await relay(t, parent(async () => "Reject"), "DPBT · Phase: design", sessionPath);
+	const server = await relay(
+		t,
+		parent(async () => "Reject"),
+		"DPBT · Phase: design",
+		sessionPath,
+	);
 	writeFileSync(sessionPath, "");
 	server.close();
 	await cleanupRunResources(cwd, { runId } as WorkflowState);
@@ -276,7 +455,9 @@ for (const persistent of [false, true]) {
 	test(`subagent runner forwards real child-process requests (${persistent ? "persistent" : "ephemeral"})`, async (t) => {
 		const cwd = fixture(t);
 		const script = join(cwd, "fake-pi.mjs");
-		writeFileSync(script, `
+		writeFileSync(
+			script,
+			`
 			import { createConnection } from 'node:net';
 			const endpoint = JSON.parse(process.env.${GUARDRAIL_RELAY_ENV});
 			const socket = createConnection(endpoint.socketPath);
@@ -289,10 +470,13 @@ for (const persistent of [false, true]) {
 				console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: choice }], stopReason: 'stop' } }));
 				socket.end();
 			});
-		`);
+		`,
+		);
 		const oldEntry = process.argv[1];
 		process.argv[1] = script;
-		t.after(() => { process.argv[1] = oldEntry; });
+		t.after(() => {
+			process.argv[1] = oldEntry;
+		});
 		let prompts = 0;
 		const ctx = parent(async (title) => {
 			prompts++;
@@ -301,13 +485,26 @@ for (const persistent of [false, true]) {
 		});
 		const sessionPath = persistent ? join(cwd, "build.jsonl") : undefined;
 		const result = await runSubagent({
-			cwd, agentPath: script, model: "fake/model", task: "relay integration test", tools: ["read"],
-			sessionPath, signal: new AbortController().signal, agentName: "builder", phase: "build-2-lint-repair",
-			activityLogPath: join(cwd, "activity.jsonl"), permissionContext: ctx, permissionWorkflow: "DPBT",
+			cwd,
+			agentPath: script,
+			model: "fake/model",
+			task: "relay integration test",
+			tools: ["read"],
+			sessionPath,
+			signal: new AbortController().signal,
+			agentName: "builder",
+			phase: "build-2-lint-repair",
+			activityLogPath: join(cwd, "activity.jsonl"),
+			permissionContext: ctx,
+			permissionWorkflow: "DPBT",
 		});
 		assert.equal(result.exitCode, 0, result.stderr);
 		assert.equal(result.output, "Allow this once");
 		assert.equal(prompts, 1);
-		if (sessionPath) assert.equal(existsSync(readGuardrailRelay(sessionPath)!.socketPath), false);
+		if (sessionPath) {
+			const endpoint = readGuardrailRelay(sessionPath);
+			assert.ok(endpoint?.socketPath);
+			assert.equal(existsSync(endpoint.socketPath), false);
+		}
 	});
 }

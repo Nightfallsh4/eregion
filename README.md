@@ -424,6 +424,12 @@ bun run verify:all
 
 The canonical commands are:
 
+- `bun run format` — applies the project’s Biome formatting policy to maintained
+  TypeScript and JSON files.
+- `bun run format:check` — verifies that those files are already formatted.
+- `bun run lint` — runs Biome’s recommended lint rules over package JavaScript and TypeScript.
+- `bun run typecheck` — runs strict, no-emit TypeScript checking for extensions
+  and tests.
 - `bun run verify:unit` — complete Eregion TypeScript test suite. Pass a
   specific test after `--` for a focused regression, for example
   `bun run verify:unit -- tests/claude-subagent.test.ts`.
@@ -434,8 +440,8 @@ The canonical commands are:
   release gate.
 - `bun run verify:package-smoke` — frozen Bun installation plus an isolated,
   offline `pi -e . --list-models` package-load check.
-- `bun run verify:all` — package smoke, complete suite, and integration gate;
-  use this for CI and completion evidence.
+- `bun run verify:all` — package smoke, format, lint, type-check, complete suite,
+  and integration gate; use this for CI and completion evidence.
 
 `.pi/quality.json` makes `bun run verify:all` the required Eregion quality
 command. Consequently `/pbt`, `/pbr`, and `/b` dogfood the same gate instead

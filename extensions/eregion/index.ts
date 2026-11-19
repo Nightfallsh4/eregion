@@ -17,7 +17,11 @@ import planOnly from "./global/plan-only.js";
 import sessionDefaultModel from "./global/session-default-model.js";
 import { registerContext7Mcp } from "./global/context7-mcp.js";
 import registerCoreProcessSkills from "./core-process-skills.js";
-import { missingGlobalExtensionNames, missingPackageExtensionNames, missingSkillPaths } from "./resources.js";
+import {
+	missingGlobalExtensionNames,
+	missingPackageExtensionNames,
+	missingSkillPaths,
+} from "./resources.js";
 
 export default function eregion(pi: ExtensionAPI): void {
 	// A package feature rather than a fallback: every eregion session receives
@@ -28,10 +32,13 @@ export default function eregion(pi: ExtensionAPI): void {
 
 	// Global installs may still leave an older project-local copy behind. In that
 	// case the package entrypoint must not register its equivalent again.
-	const projectExtensions = new Set(missingPackageExtensionNames(process.cwd()));
+	const projectExtensions = new Set(
+		missingPackageExtensionNames(process.cwd()),
+	);
 	if (projectExtensions.has("one-for-all")) oneForAll(pi);
 	if (projectExtensions.has("clarify")) clarify(pi);
-	if (projectExtensions.has("openrouter-dynamic-models")) openRouterDynamicModels(pi);
+	if (projectExtensions.has("openrouter-dynamic-models"))
+		openRouterDynamicModels(pi);
 	if (projectExtensions.has("agent-profiles")) agentProfiles(pi);
 
 	const missing = new Set(missingGlobalExtensionNames(process.cwd()));

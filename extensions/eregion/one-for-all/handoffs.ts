@@ -16,7 +16,6 @@ import type {
 	ClarificationRequest,
 	DecisionEntry,
 	IssueResolution,
-	IssueLedgerEntry,
 	PhaseHandoff,
 	PlanPaths,
 	TestIssue,
@@ -34,7 +33,8 @@ export function normalizeArtifact(value: unknown): ArtifactEntry | null {
 	// file was changed rather than newly created.
 	const rawAction = value.action;
 	const action = rawAction === "updated" ? "modified" : rawAction;
-	if (action !== "created" && action !== "modified" && action !== "deleted") return null;
+	if (action !== "created" && action !== "modified" && action !== "deleted")
+		return null;
 	return {
 		path: value.path,
 		description: asString(value.description, "Workflow artifact"),
@@ -50,43 +50,73 @@ export function normalizeDecision(value: unknown): DecisionEntry | null {
 	};
 }
 
-export function normalizeIssue(value: unknown, index: number): TestIssue | null {
+export function normalizeIssue(
+	value: unknown,
+	index: number,
+): TestIssue | null {
 	if (!isRecord(value)) return null;
 	// `description` is the canonical field. Accept `summary` as a tolerant
 	// fallback because testers commonly use that equivalent field in handoffs;
 	// otherwise actionable issues can disappear during normalization.
-	const description = typeof value.description === "string" ? value.description : typeof value.summary === "string" ? value.summary : undefined;
+	const description =
+		typeof value.description === "string"
+			? value.description
+			: typeof value.summary === "string"
+				? value.summary
+				: undefined;
 	if (!description) return null;
-	const recommendedAction = typeof value.recommendedAction === "string" ? `Recommended action: ${value.recommendedAction}` : undefined;
-	const details = typeof value.details === "string" ? value.details : recommendedAction;
+	const recommendedAction =
+		typeof value.recommendedAction === "string"
+			? `Recommended action: ${value.recommendedAction}`
+			: undefined;
+	const details =
+		typeof value.details === "string" ? value.details : recommendedAction;
 	const severity = value.severity === "warning" ? "warning" : "error";
-	const stableFallbackId = `test-issue-${(asString(value.test, "relevant-test") + "-" + description).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 96) || index + 1}`;
+	const stableFallbackId = `test-issue-${
+		`${asString(value.test, "relevant-test")}-${description}`
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.replace(/^-|-$/g, "")
+			.slice(0, 96) || index + 1
+	}`;
 	return {
 		id: asString(value.id, stableFallbackId),
 		description,
-		test: asString(value.test, typeof value.path === "string" ? value.path : "Relevant test suite"),
+		test: asString(
+			value.test,
+			typeof value.path === "string" ? value.path : "Relevant test suite",
+		),
 		severity,
 		details,
 		location: asString(value.location),
 		expectedBehavior: asString(value.expectedBehavior),
 		actualBehavior: asString(value.actualBehavior),
 		relevantOutput: asString(value.relevantOutput),
-		owner: value.owner === "builder" || value.owner === "tester" || value.owner === "environment" ? value.owner : undefined,
+		owner:
+			value.owner === "builder" ||
+			value.owner === "tester" ||
+			value.owner === "environment"
+				? value.owner
+				: undefined,
 	};
 }
 
-export function normalizeIssueResolution(value: unknown): IssueResolution | null {
+export function normalizeIssueResolution(
+	value: unknown,
+): IssueResolution | null {
 	if (!isRecord(value)) return null;
 	// Models occasionally use `id` in issueUpdates because the issue itself
 	// uses that field. Normalize the equivalent spelling so a useful repair
 	// handoff is not discarded during resume; prompts still require canonical
 	// `issueId` output.
-	const issueId = typeof value.issueId === "string"
-		? value.issueId
-		: typeof value.id === "string"
-			? value.id
-			: undefined;
-	if (!issueId || (value.status !== "fixed" && value.status !== "unresolved")) return null;
+	const issueId =
+		typeof value.issueId === "string"
+			? value.issueId
+			: typeof value.id === "string"
+				? value.id
+				: undefined;
+	if (!issueId || (value.status !== "fixed" && value.status !== "unresolved"))
+		return null;
 	return {
 		issueId,
 		status: value.status,
@@ -104,31 +134,56 @@ export function normalizeTestRun(value: unknown): TestRun | null {
 	};
 }
 
-export function normalizeHandoff(value: unknown, phase: PhaseHandoff["phase"], iteration: number): PhaseHandoff | null {
+export function normalizeHandoff(
+	value: unknown,
+	phase: PhaseHandoff["phase"],
+	iteration: number,
+): PhaseHandoff | null {
 	if (!isRecord(value) || typeof value.summary !== "string") return null;
 	const artifacts = Array.isArray(value.artifacts)
-		? value.artifacts.map(normalizeArtifact).filter((entry): entry is ArtifactEntry => entry !== null)
+		? value.artifacts
+				.map(normalizeArtifact)
+				.filter((entry): entry is ArtifactEntry => entry !== null)
 		: [];
 	const decisions = Array.isArray(value.decisions)
-		? value.decisions.map(normalizeDecision).filter((entry): entry is DecisionEntry => entry !== null)
+		? value.decisions
+				.map(normalizeDecision)
+				.filter((entry): entry is DecisionEntry => entry !== null)
 		: [];
 	const metrics = isRecord(value.metrics)
-		? Object.entries(value.metrics).reduce<Record<string, number>>((result, [key, metric]) => {
-				if (typeof metric === "number") result[key] = metric;
-				return result;
-			}, {})
+		? Object.entries(value.metrics).reduce<Record<string, number>>(
+				(result, [key, metric]) => {
+					if (typeof metric === "number") result[key] = metric;
+					return result;
+				},
+				{},
+			)
 		: undefined;
 	const issues = Array.isArray(value.issues)
-		? value.issues.map((issue, index) => normalizeIssue(issue, index)).filter((entry): entry is TestIssue => entry !== null)
+		? value.issues
+				.map((issue, index) => normalizeIssue(issue, index))
+				.filter((entry): entry is TestIssue => entry !== null)
 		: undefined;
 	const testRuns = Array.isArray(value.testRuns)
-		? value.testRuns.map(normalizeTestRun).filter((entry): entry is TestRun => entry !== null)
+		? value.testRuns
+				.map(normalizeTestRun)
+				.filter((entry): entry is TestRun => entry !== null)
 		: undefined;
 	const issueUpdates = Array.isArray(value.issueUpdates)
-		? value.issueUpdates.map(normalizeIssueResolution).filter((entry): entry is IssueResolution => entry !== null)
+		? value.issueUpdates
+				.map(normalizeIssueResolution)
+				.filter((entry): entry is IssueResolution => entry !== null)
 		: undefined;
 	const testerPlanClearance = Array.isArray(value.testerPlanClearance)
-		? value.testerPlanClearance.filter((entry): entry is TesterPlanCondition => isRecord(entry) && typeof entry.id === "string" && typeof entry.evidence === "string" && (entry.status === "passed" || entry.status === "failed" || entry.status === "blocked"))
+		? value.testerPlanClearance.filter(
+				(entry): entry is TesterPlanCondition =>
+					isRecord(entry) &&
+					typeof entry.id === "string" &&
+					typeof entry.evidence === "string" &&
+					(entry.status === "passed" ||
+						entry.status === "failed" ||
+						entry.status === "blocked"),
+			)
 		: undefined;
 
 	return {
@@ -139,29 +194,64 @@ export function normalizeHandoff(value: unknown, phase: PhaseHandoff["phase"], i
 		decisions,
 		metrics,
 		planPath: typeof value.planPath === "string" ? value.planPath : undefined,
-		builderPlanPath: typeof value.builderPlanPath === "string" ? value.builderPlanPath : undefined,
-		testerPlanPath: typeof value.testerPlanPath === "string" ? value.testerPlanPath : undefined,
+		builderPlanPath:
+			typeof value.builderPlanPath === "string"
+				? value.builderPlanPath
+				: undefined,
+		testerPlanPath:
+			typeof value.testerPlanPath === "string"
+				? value.testerPlanPath
+				: undefined,
 		assumptions: Array.isArray(value.assumptions)
-			? value.assumptions.filter((item): item is string => typeof item === "string")
+			? value.assumptions.filter(
+					(item): item is string => typeof item === "string",
+				)
 			: undefined,
-		testStage: value.testStage === "authoring" || value.testStage === "verification" || value.testStage === "repair" ? value.testStage : undefined,
-		buildStage: value.buildStage === "issue-fix" || value.buildStage === "completed" ? value.buildStage : undefined,
+		testStage:
+			value.testStage === "authoring" ||
+			value.testStage === "verification" ||
+			value.testStage === "repair"
+				? value.testStage
+				: undefined,
+		buildStage:
+			value.buildStage === "issue-fix" || value.buildStage === "completed"
+				? value.buildStage
+				: undefined,
 		testRuns,
 		issueUpdates,
-		testStrategy: typeof value.testStrategy === "string" ? value.testStrategy : undefined,
+		testStrategy:
+			typeof value.testStrategy === "string" ? value.testStrategy : undefined,
 		testerPlanClearance,
-		status: value.status === "pass" || value.status === "fail" ? value.status : undefined,
+		status:
+			value.status === "pass" || value.status === "fail"
+				? value.status
+				: undefined,
 		issues,
-		requestId: typeof value.requestId === "string" ? value.requestId : undefined,
-		requesterPhase: value.requesterPhase === "plan" || value.requesterPhase === "build" ? value.requesterPhase : undefined,
+		requestId:
+			typeof value.requestId === "string" ? value.requestId : undefined,
+		requesterPhase:
+			value.requesterPhase === "plan" || value.requesterPhase === "build"
+				? value.requesterPhase
+				: undefined,
 		library: typeof value.library === "string" ? value.library : undefined,
 		topic: typeof value.topic === "string" ? value.topic : undefined,
-		sources: Array.isArray(value.sources) ? value.sources.filter((source): source is string => typeof source === "string") : undefined,
-		reviewedAcceptanceCriteria: Array.isArray(value.reviewedAcceptanceCriteria)
-			? value.reviewedAcceptanceCriteria.filter((criterion): criterion is string => typeof criterion === "string" && criterion.trim().length > 0)
+		sources: Array.isArray(value.sources)
+			? value.sources.filter(
+					(source): source is string => typeof source === "string",
+				)
 			: undefined,
-		gitDiffSummary: typeof value.gitDiffSummary === "string" ? value.gitDiffSummary : undefined,
-		commitSha: typeof value.commitSha === "string" ? value.commitSha : undefined,
+		reviewedAcceptanceCriteria: Array.isArray(value.reviewedAcceptanceCriteria)
+			? value.reviewedAcceptanceCriteria.filter(
+					(criterion): criterion is string =>
+						typeof criterion === "string" && criterion.trim().length > 0,
+				)
+			: undefined,
+		gitDiffSummary:
+			typeof value.gitDiffSummary === "string"
+				? value.gitDiffSummary
+				: undefined,
+		commitSha:
+			typeof value.commitSha === "string" ? value.commitSha : undefined,
 		completedAt: Date.now(),
 	};
 }
@@ -184,31 +274,58 @@ export function parseJsonCandidates(output: string): unknown[] {
 	return candidates;
 }
 
-export function parseClarificationRequest(output: string, phase: ClarificationRequest["phase"] = "plan"): ClarificationRequest | null {
+export function parseClarificationRequest(
+	output: string,
+	phase: ClarificationRequest["phase"] = "plan",
+): ClarificationRequest | null {
 	for (const candidate of parseJsonCandidates(output)) {
-		if (!isRecord(candidate) || candidate.type !== "clarification_request" || candidate.phase !== phase) continue;
-		if (!Array.isArray(candidate.questions) || candidate.questions.length === 0) continue;
+		if (
+			!isRecord(candidate) ||
+			candidate.type !== "clarification_request" ||
+			candidate.phase !== phase
+		)
+			continue;
+		if (!Array.isArray(candidate.questions) || candidate.questions.length === 0)
+			continue;
 		const questions: ClarificationQuestion[] = [];
 		for (const rawQuestion of candidate.questions) {
-			if (!isRecord(rawQuestion) || typeof rawQuestion.id !== "string" || typeof rawQuestion.question !== "string") continue;
+			if (
+				!isRecord(rawQuestion) ||
+				typeof rawQuestion.id !== "string" ||
+				typeof rawQuestion.question !== "string"
+			)
+				continue;
 			questions.push({
 				id: rawQuestion.id,
 				question: rawQuestion.question,
-				whyItMatters: asString(rawQuestion.whyItMatters, phase === "design" ? "This affects the proposed product experience." : "This affects the implementation plan."),
+				whyItMatters: asString(
+					rawQuestion.whyItMatters,
+					phase === "design"
+						? "This affects the proposed product experience."
+						: "This affects the implementation plan.",
+				),
 				options: Array.isArray(rawQuestion.options)
-					? rawQuestion.options.filter((option): option is string => typeof option === "string")
+					? rawQuestion.options.filter(
+							(option): option is string => typeof option === "string",
+						)
 					: undefined,
 				allowFreeform: rawQuestion.allowFreeform !== false,
 			});
 		}
-		if (questions.length > 0) return { phase, type: "clarification_request", questions };
+		if (questions.length > 0)
+			return { phase, type: "clarification_request", questions };
 	}
 	return null;
 }
 
-export function parseHandoff(output: string, phase: PhaseHandoff["phase"], iteration: number): PhaseHandoff | null {
+export function parseHandoff(
+	output: string,
+	phase: PhaseHandoff["phase"],
+	iteration: number,
+): PhaseHandoff | null {
 	for (const candidate of parseJsonCandidates(output)) {
-		if (isRecord(candidate) && candidate.type === "clarification_request") continue;
+		if (isRecord(candidate) && candidate.type === "clarification_request")
+			continue;
 		const handoff = normalizeHandoff(candidate, phase, iteration);
 		if (handoff) return handoff;
 	}
@@ -221,10 +338,16 @@ export function parseHandoff(output: string, phase: PhaseHandoff["phase"], itera
  * not a second copy of the run history.
  */
 function compactPromptValue(value: unknown): unknown {
-	if (typeof value === "string") return truncate(value.replace(/\s+/g, " "), 2_000);
+	if (typeof value === "string")
+		return truncate(value.replace(/\s+/g, " "), 2_000);
 	if (Array.isArray(value)) return value.slice(0, 40).map(compactPromptValue);
 	if (isRecord(value)) {
-		return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, compactPromptValue(entry)]));
+		return Object.fromEntries(
+			Object.entries(value).map(([key, entry]) => [
+				key,
+				compactPromptValue(entry),
+			]),
+		);
 	}
 	return value;
 }
@@ -273,7 +396,9 @@ export function renderPlanContext(handoff: PhaseHandoff | undefined): string {
 	});
 }
 
-export function renderAuthoringContext(handoff: PhaseHandoff | undefined): string {
+export function renderAuthoringContext(
+	handoff: PhaseHandoff | undefined,
+): string {
 	if (!handoff) return "(none)";
 	return renderPromptObject({
 		testStrategy: handoff.testStrategy,
@@ -281,14 +406,19 @@ export function renderAuthoringContext(handoff: PhaseHandoff | undefined): strin
 	});
 }
 
-export function renderBuilderBarrier(handoff: PhaseHandoff | undefined): string {
+export function renderBuilderBarrier(
+	handoff: PhaseHandoff | undefined,
+): string {
 	if (!handoff) return "(none)";
 	return renderPromptObject({
 		iteration: handoff.iteration,
 		buildStage: handoff.buildStage,
 		summary: handoff.summary,
 		artifacts: handoff.artifacts.map(({ path, action }) => ({ path, action })),
-		issueUpdates: handoff.issueUpdates?.map(({ issueId, status }) => ({ issueId, status })),
+		issueUpdates: handoff.issueUpdates?.map(({ issueId, status }) => ({
+			issueId,
+			status,
+		})),
 	});
 }
 
@@ -313,11 +443,17 @@ export function renderIssues(issues: TestIssue[]): string {
 	return issues.map((issue) => renderIssue(issue)).join("\n");
 }
 
-export function fallbackHandoff(output: string, phase: PhaseHandoff["phase"], iteration: number, planPath?: string): PhaseHandoff {
+export function fallbackHandoff(
+	output: string,
+	phase: PhaseHandoff["phase"],
+	iteration: number,
+	planPath?: string,
+): PhaseHandoff {
 	return {
 		phase,
 		iteration,
-		summary: output.trim() || `${phase} agent completed without a structured handoff.`,
+		summary:
+			output.trim() || `${phase} agent completed without a structured handoff.`,
 		artifacts: [],
 		decisions: [],
 		planPath,
@@ -325,12 +461,23 @@ export function fallbackHandoff(output: string, phase: PhaseHandoff["phase"], it
 	};
 }
 
-export function requireHandoff(result: AgentResult, phase: PhaseHandoff["phase"], iteration: number, planPath?: string): PhaseHandoff {
-	if (result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted" || result.stopReason === "timeout") {
-		const preview = result.errorMessage?.trim()
-			|| result.stderr?.trim()
-			|| result.output?.trim()?.slice(0, 800)
-			|| `exit code ${result.exitCode}`;
+export function requireHandoff(
+	result: AgentResult,
+	phase: PhaseHandoff["phase"],
+	iteration: number,
+	planPath?: string,
+): PhaseHandoff {
+	if (
+		result.exitCode !== 0 ||
+		result.stopReason === "error" ||
+		result.stopReason === "aborted" ||
+		result.stopReason === "timeout"
+	) {
+		const preview =
+			result.errorMessage?.trim() ||
+			result.stderr?.trim() ||
+			result.output?.trim()?.slice(0, 800) ||
+			`exit code ${result.exitCode}`;
 		const details = [
 			`phase=${phase}`,
 			`iteration=${iteration}`,
@@ -345,7 +492,9 @@ export function requireHandoff(result: AgentResult, phase: PhaseHandoff["phase"]
 		result.onHandoffFailed?.(reason);
 		throw new Error(reason);
 	}
-	const handoff = parseHandoff(result.output, phase, iteration) || fallbackHandoff(result.output, phase, iteration, planPath);
+	const handoff =
+		parseHandoff(result.output, phase, iteration) ||
+		fallbackHandoff(result.output, phase, iteration, planPath);
 	result.onHandoffValidated?.();
 	return handoff;
 }
@@ -356,7 +505,10 @@ export function requireHandoff(result: AgentResult, phase: PhaseHandoff["phase"]
  * independent of the live tailer/`AgentResult.output` capture, which can drop a
  * trailing handoff record if it was still being written when the agent settled.
  */
-export async function readLatestAssistantText(sessionPath: string, maxWaitMs = 2_000): Promise<string> {
+export async function readLatestAssistantText(
+	sessionPath: string,
+	maxWaitMs = 2_000,
+): Promise<string> {
 	let lastText = "";
 	let stableReads = 0;
 	const deadline = Date.now() + maxWaitMs;
@@ -378,10 +530,17 @@ export async function readLatestAssistantText(sessionPath: string, maxWaitMs = 2
 					} catch {
 						continue;
 					}
-					if (!isRecord(entry) || entry.type !== "message" || !isRecord(entry.message)) continue;
+					if (
+						!isRecord(entry) ||
+						entry.type !== "message" ||
+						!isRecord(entry.message)
+					)
+						continue;
 					const role = entry.message.role;
 					if (role !== "assistant") continue;
-					const assistant = getAssistantMessageFrom(entry.message as { role: string; content?: unknown });
+					const assistant = getAssistantMessageFrom(
+						entry.message as { role: string; content?: unknown },
+					);
 					if (assistant) {
 						text = assistant;
 						break;
@@ -406,11 +565,17 @@ export async function readLatestAssistantText(sessionPath: string, maxWaitMs = 2
 }
 
 /** Normalize a string built from an assistant Message content part. */
-function getAssistantMessageFrom(message: { role: string; content?: unknown }): string {
+function getAssistantMessageFrom(message: {
+	role: string;
+	content?: unknown;
+}): string {
 	const content = message.content;
 	if (message.role !== "assistant" || !Array.isArray(content)) return "";
 	return content
-		.filter((part): part is { type: "text"; text: string } => isRecord(part) && part.type === "text" && typeof part.text === "string")
+		.filter(
+			(part): part is { type: "text"; text: string } =>
+				isRecord(part) && part.type === "text" && typeof part.text === "string",
+		)
 		.map((part) => part.text)
 		.join("\n");
 }
@@ -428,7 +593,12 @@ export async function verifyWithSessionFallback(
 	sessionPath: string,
 	planPath?: string,
 ): Promise<PhaseHandoff> {
-	if (result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted" || result.stopReason === "timeout") {
+	if (
+		result.exitCode !== 0 ||
+		result.stopReason === "error" ||
+		result.stopReason === "aborted" ||
+		result.stopReason === "timeout"
+	) {
 		return requireHandoff(result, phase, iteration, planPath);
 	}
 	// Prefer the last complete assistant record from the session file, which is
@@ -441,51 +611,107 @@ export async function verifyWithSessionFallback(
 	return requireHandoff(result, phase, iteration, planPath);
 }
 
-export function validatePlanHandoff(handoff: PhaseHandoff, paths: PlanPaths): void {
-	if (handoff.phase !== "plan") throw new Error("Plan handoff must declare phase=plan");
-	if (!handoff.builderPlanPath) throw new Error("Plan handoff must include builderPlanPath");
-	if (!handoff.testerPlanPath) throw new Error("Plan handoff must include testerPlanPath");
-	if (handoff.builderPlanPath !== paths.builderPlanPath || handoff.testerPlanPath !== paths.testerPlanPath) {
-		throw new Error("Plan handoff must report the exact reserved builder and tester paths");
+export function validatePlanHandoff(
+	handoff: PhaseHandoff,
+	paths: PlanPaths,
+): void {
+	if (handoff.phase !== "plan")
+		throw new Error("Plan handoff must declare phase=plan");
+	if (!handoff.builderPlanPath)
+		throw new Error("Plan handoff must include builderPlanPath");
+	if (!handoff.testerPlanPath)
+		throw new Error("Plan handoff must include testerPlanPath");
+	if (
+		handoff.builderPlanPath !== paths.builderPlanPath ||
+		handoff.testerPlanPath !== paths.testerPlanPath
+	) {
+		throw new Error(
+			"Plan handoff must report the exact reserved builder and tester paths",
+		);
 	}
 	for (const planPath of [paths.builderPlanPath, paths.testerPlanPath]) {
-		if (!handoff.artifacts.some((artifact) => artifact.path === planPath && artifact.action === "created")) {
+		if (
+			!handoff.artifacts.some(
+				(artifact) =>
+					artifact.path === planPath && artifact.action === "created",
+			)
+		) {
 			throw new Error(`Plan handoff must list created artifact ${planPath}`);
 		}
 	}
 }
 
 /** Validate the single Builder plan used by PBR and DPBR. */
-export function validateReviewPlanHandoff(handoff: PhaseHandoff, planPath: string): void {
-	if (handoff.phase !== "plan") throw new Error("Plan handoff must declare phase=plan");
-	if (!handoff.builderPlanPath) throw new Error("Review plan handoff must include builderPlanPath");
-	if (handoff.builderPlanPath !== planPath) throw new Error("Review plan handoff must report the exact reserved builder path");
-	if (!handoff.artifacts.some((artifact) => artifact.path === planPath && artifact.action === "created")) {
-		throw new Error(`Review plan handoff must list created artifact ${planPath}`);
+export function validateReviewPlanHandoff(
+	handoff: PhaseHandoff,
+	planPath: string,
+): void {
+	if (handoff.phase !== "plan")
+		throw new Error("Plan handoff must declare phase=plan");
+	if (!handoff.builderPlanPath)
+		throw new Error("Review plan handoff must include builderPlanPath");
+	if (handoff.builderPlanPath !== planPath)
+		throw new Error(
+			"Review plan handoff must report the exact reserved builder path",
+		);
+	if (
+		!handoff.artifacts.some(
+			(artifact) => artifact.path === planPath && artifact.action === "created",
+		)
+	) {
+		throw new Error(
+			`Review plan handoff must list created artifact ${planPath}`,
+		);
 	}
 }
 
 export function validateAuthoringHandoff(handoff: PhaseHandoff): void {
-	if (handoff.testStage !== "authoring") throw new Error("Tester authoring handoff must declare testStage=authoring");
-	if (!handoff.testStrategy) throw new Error("Tester authoring handoff must include a testStrategy");
+	if (handoff.testStage !== "authoring")
+		throw new Error(
+			"Tester authoring handoff must declare testStage=authoring",
+		);
+	if (!handoff.testStrategy)
+		throw new Error("Tester authoring handoff must include a testStrategy");
 	if (!handoff.artifacts.some((artifact) => /test|spec/i.test(artifact.path))) {
-		throw new Error("Tester authoring handoff must list at least one authored test artifact");
+		throw new Error(
+			"Tester authoring handoff must list at least one authored test artifact",
+		);
 	}
 }
 
 export function validateVerificationHandoff(handoff: PhaseHandoff): void {
-	if (handoff.testStage !== "verification") throw new Error("Tester verification handoff must declare testStage=verification");
+	if (handoff.testStage !== "verification")
+		throw new Error(
+			"Tester verification handoff must declare testStage=verification",
+		);
 	if (handoff.status !== "pass" && handoff.status !== "fail") {
-		throw new Error("Tester verification handoff must include status=pass or status=fail");
+		throw new Error(
+			"Tester verification handoff must include status=pass or status=fail",
+		);
 	}
 	if (!handoff.testRuns || handoff.testRuns.length === 0) {
-		throw new Error("Tester verification handoff must include captured testRuns");
+		throw new Error(
+			"Tester verification handoff must include captured testRuns",
+		);
 	}
-	if (handoff.status === "pass" && handoff.testRuns.some((run) => run.exitCode !== 0)) {
-		throw new Error("Passing tester verification must contain only successful test runs (exit code 0)");
+	if (
+		handoff.status === "pass" &&
+		handoff.testRuns.some((run) => run.exitCode !== 0)
+	) {
+		throw new Error(
+			"Passing tester verification must contain only successful test runs (exit code 0)",
+		);
 	}
-	if (handoff.status === "pass" && (!handoff.testerPlanClearance?.length || handoff.testerPlanClearance.some((condition) => condition.status !== "passed"))) {
-		throw new Error("Passing tester verification must include all-passed tester plan clearance");
+	if (
+		handoff.status === "pass" &&
+		(!handoff.testerPlanClearance?.length ||
+			handoff.testerPlanClearance.some(
+				(condition) => condition.status !== "passed",
+			))
+	) {
+		throw new Error(
+			"Passing tester verification must include all-passed tester plan clearance",
+		);
 	}
 	const ids = (handoff.issues || []).map((issue) => issue.id);
 	if (new Set(ids).size !== ids.length) {
@@ -493,43 +719,77 @@ export function validateVerificationHandoff(handoff: PhaseHandoff): void {
 	}
 }
 
-export function validateReviewHandoff(handoff: PhaseHandoff, options: { requireCommit?: boolean } = {}): void {
+export function validateReviewHandoff(
+	handoff: PhaseHandoff,
+	options: { requireCommit?: boolean } = {},
+): void {
 	const requireCommit = options.requireCommit ?? true;
-	if (handoff.phase !== "review") throw new Error("Reviewer handoff must declare phase=review");
-	if (handoff.status !== "pass" && handoff.status !== "fail") throw new Error("Reviewer handoff must include status=pass or status=fail");
-	if (!handoff.reviewedAcceptanceCriteria?.length) throw new Error("Reviewer handoff must include acceptance-criteria evidence");
-	if (!handoff.gitDiffSummary?.trim()) throw new Error("Reviewer handoff must include Git diff evidence");
-	if (!handoff.testRuns?.length) throw new Error("Reviewer handoff must include required quality command evidence");
+	if (handoff.phase !== "review")
+		throw new Error("Reviewer handoff must declare phase=review");
+	if (handoff.status !== "pass" && handoff.status !== "fail")
+		throw new Error("Reviewer handoff must include status=pass or status=fail");
+	if (!handoff.reviewedAcceptanceCriteria?.length)
+		throw new Error(
+			"Reviewer handoff must include acceptance-criteria evidence",
+		);
+	if (!handoff.gitDiffSummary?.trim())
+		throw new Error("Reviewer handoff must include Git diff evidence");
+	if (!handoff.testRuns?.length)
+		throw new Error(
+			"Reviewer handoff must include required quality command evidence",
+		);
 	const ids = (handoff.issues || []).map((issue) => issue.id);
-	if (new Set(ids).size !== ids.length) throw new Error("Reviewer issues must have unique stable ids");
+	if (new Set(ids).size !== ids.length)
+		throw new Error("Reviewer issues must have unique stable ids");
 	if (handoff.status === "pass") {
-		if (handoff.testRuns.some((run) => run.exitCode !== 0)) throw new Error("Passing Reviewer handoff must contain only successful quality runs");
-		if (requireCommit && !handoff.commitSha?.trim()) throw new Error("Passing Reviewer handoff must include the final commit SHA");
+		if (handoff.testRuns.some((run) => run.exitCode !== 0))
+			throw new Error(
+				"Passing Reviewer handoff must contain only successful quality runs",
+			);
+		if (requireCommit && !handoff.commitSha?.trim())
+			throw new Error(
+				"Passing Reviewer handoff must include the final commit SHA",
+			);
 		// A read-only review has not been through Pi's final quality gate, so it cannot have committed.
-		if (!requireCommit && handoff.commitSha?.trim()) throw new Error("Read-only Reviewer handoff must not report a commit SHA before finalization");
+		if (!requireCommit && handoff.commitSha?.trim())
+			throw new Error(
+				"Read-only Reviewer handoff must not report a commit SHA before finalization",
+			);
 	} else if (!handoff.issues?.length) {
-		throw new Error("Failed Reviewer handoff must include at least one actionable issue");
+		throw new Error(
+			"Failed Reviewer handoff must include at least one actionable issue",
+		);
 	}
 }
 
 /** The Claude Reviewer's separate commit-finalization turn: it only reports the commit it created. */
 export function validateReviewFinalizeHandoff(handoff: PhaseHandoff): void {
-	if (handoff.phase !== "review-finalize") throw new Error("Reviewer finalization handoff must declare phase=review-finalize");
-	if (!handoff.commitSha?.trim()) throw new Error("Reviewer finalization handoff must include the final commit SHA");
+	if (handoff.phase !== "review-finalize")
+		throw new Error(
+			"Reviewer finalization handoff must declare phase=review-finalize",
+		);
+	if (!handoff.commitSha?.trim())
+		throw new Error(
+			"Reviewer finalization handoff must include the final commit SHA",
+		);
 }
 
 export function isVerificationHandoff(handoff: PhaseHandoff): boolean {
 	return handoff.phase === "test" && handoff.testStage === "verification";
 }
 
-export function latestVerification(state: WorkflowState): PhaseHandoff | undefined {
+export function latestVerification(
+	state: WorkflowState,
+): PhaseHandoff | undefined {
 	return [...state.handoffs].reverse().find(isVerificationHandoff);
 }
 
 export function detectPlateau(state: WorkflowState): boolean {
 	const currentCycle = state.iterationCycle || 0;
 	const testHandoffs = state.handoffs.filter(
-		(handoff) => isVerificationHandoff(handoff) && (handoff.iterationCycle || 0) === currentCycle,
+		(handoff) =>
+			isVerificationHandoff(handoff) &&
+			(handoff.iterationCycle || 0) === currentCycle,
 	);
 	if (testHandoffs.length < 2) return false;
 

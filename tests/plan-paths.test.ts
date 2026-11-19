@@ -3,8 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { releasePlanReservations, reservePlanPath, reservePlanPaths } from "../extensions/eregion/one-for-all/plan-paths.js";
-import { assertAcceptanceCriteria, assertPlanOutputsExist } from "../extensions/eregion/one-for-all/state.js";
+import {
+	releasePlanReservations,
+	reservePlanPath,
+	reservePlanPaths,
+} from "../extensions/eregion/one-for-all/plan-paths.js";
+import {
+	assertAcceptanceCriteria,
+	assertPlanOutputsExist,
+} from "../extensions/eregion/one-for-all/state.js";
 import type { PlanPaths } from "../extensions/eregion/one-for-all/types.js";
 
 function temporaryProject(t: { after(fn: () => void): void }): string {
@@ -60,11 +67,23 @@ test("requires a non-empty Acceptance Criteria section in a review plan", (t) =>
 	const planPath = reservePlanPath(cwd, "Build profiles");
 	const absolute = path.join(cwd, planPath);
 	fs.writeFileSync(absolute, "# Plan\n\n## Acceptance Criteria\n\n");
-	assert.throws(() => assertAcceptanceCriteria(cwd, planPath), /non-empty.*Acceptance Criteria/i);
-	fs.writeFileSync(absolute, "# Plan\n\n## Acceptance Criteria\n\n- Profiles save successfully.\n");
+	assert.throws(
+		() => assertAcceptanceCriteria(cwd, planPath),
+		/non-empty.*Acceptance Criteria/i,
+	);
+	fs.writeFileSync(
+		absolute,
+		"# Plan\n\n## Acceptance Criteria\n\n- Profiles save successfully.\n",
+	);
 	assert.doesNotThrow(() => assertAcceptanceCriteria(cwd, planPath));
-	fs.writeFileSync(absolute, "# Plan\n\n## Constraints\n\n- Keep API stable.\n");
-	assert.throws(() => assertAcceptanceCriteria(cwd, planPath), /Acceptance Criteria/i);
+	fs.writeFileSync(
+		absolute,
+		"# Plan\n\n## Constraints\n\n- Keep API stable.\n",
+	);
+	assert.throws(
+		() => assertAcceptanceCriteria(cwd, planPath),
+		/Acceptance Criteria/i,
+	);
 });
 
 test("accepts only distinct non-empty plan files in acache/plans", (t) => {
@@ -87,11 +106,19 @@ test("accepts only distinct non-empty plan files in acache/plans", (t) => {
 	fs.writeFileSync(path.join(cwd, paths.builderPlanPath), "# Builder plan\n");
 
 	assert.throws(
-		() => assertPlanOutputsExist(cwd, { ...paths, testerPlanPath: "outside-plan.md" }),
+		() =>
+			assertPlanOutputsExist(cwd, {
+				...paths,
+				testerPlanPath: "outside-plan.md",
+			}),
 		/acache[\\/]plans/i,
 	);
 	assert.throws(
-		() => assertPlanOutputsExist(cwd, { ...paths, testerPlanPath: paths.builderPlanPath }),
+		() =>
+			assertPlanOutputsExist(cwd, {
+				...paths,
+				testerPlanPath: paths.builderPlanPath,
+			}),
 		/distinct/i,
 	);
 });

@@ -3,7 +3,9 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 
 /** Absolute root of the installed eregion package, regardless of install scope. */
-export const PACKAGE_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
+export const PACKAGE_ROOT = path.resolve(
+	fileURLToPath(new URL("../..", import.meta.url)),
+);
 export const PACKAGE_MANIFEST_ROOT = path.resolve(PACKAGE_ROOT, "..");
 
 export function packagePath(...parts: string[]): string {
@@ -12,10 +14,16 @@ export function packagePath(...parts: string[]): string {
 
 export function projectAgentPath(cwd: string, agentName: string): string {
 	const projectPath = path.join(cwd, ".pi", "agents", agentName);
-	return requireFileOrPackageFallback(projectPath, packagePath("agents", agentName));
+	return requireFileOrPackageFallback(
+		projectPath,
+		packagePath("agents", agentName),
+	);
 }
 
-function requireFileOrPackageFallback(projectPath: string, packageFile: string): string {
+function requireFileOrPackageFallback(
+	projectPath: string,
+	packageFile: string,
+): string {
 	try {
 		if (fs.statSync(projectPath).isFile()) return projectPath;
 	} catch {

@@ -8,11 +8,15 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "format": "biome format --write extensions tests package.json biome.json .pi/quality.json tsconfig.json",
+    "format:check": "biome format extensions tests package.json biome.json .pi/quality.json tsconfig.json",
+    "lint": "biome lint extensions tests",
+    "typecheck": "tsc --noEmit",
     "verify:unit": "bun test",
     "verify:workflow-regression": "bun test tests/claude-permission-bridge.test.ts tests/guardrails-relay.test.ts tests/claude-subagent.test.ts tests/claude-phase-lifecycle.test.ts tests/claude-interactive-hook.test.ts tests/claude-interactive-reuse.test.ts tests/workflow-execution.test.ts tests/claude-review-workflow.test.ts",
     "verify:integration": "bun run verify:workflow-regression",
     "verify:package-smoke": "bash scripts/verify-package-smoke.sh",
-    "verify:all": "bun run verify:package-smoke && bun run verify:unit && bun run verify:integration"
+    "verify:all": "bun run verify:package-smoke && bun run format:check && bun run lint && bun run typecheck && bun run verify:unit && bun run verify:integration"
   },
   "pi": {
     "extensions": [
@@ -37,5 +41,10 @@
   },
   "bundleDependencies": [
     "pi-web-search"
-  ]
+  ],
+  "devDependencies": {
+    "@biomejs/biome": "2.2.4",
+    "@types/bun": "^1.4.4",
+    "typescript": "5.9.3"
+  }
 }
