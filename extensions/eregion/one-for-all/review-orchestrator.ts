@@ -18,6 +18,7 @@ import { probeClaudeCli } from "./claude-subagent.js";
 import { executionForRole, resolveExecution, type ExecutionOverrides, type ResolvedRoleExecution } from "./execution.js";
 import { resolveWorkflow } from "./workflows.js";
 import { projectAgentPath } from "../package-paths.js";
+import { profileForRole } from "../agent-profiles/storage.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
 function gitHead(cwd: string): string {
@@ -83,7 +84,7 @@ export async function runReviewWorkflow(
 	const subagentExecution = (role: SubagentRole) => executionForRole(state, role);
 	const claudeLifecycle = workflowClaudeLifecycle(cwd, state, pi);
 	const recordSession: NonNullable<Parameters<typeof runSubagent>[0]["onSession"]> = (record) => recordAgentSession(cwd, state, pi, record);
-	const progress = (agentName: "planner" | "builder" | "reviewer" | "getDocs", phase: string) => ({ agentName, phase, effort: agentEfforts[agentName], execution: subagentExecution(agentName), onSession: recordSession, claudeLifecycle, permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
+	const progress = (agentName: "planner" | "builder" | "reviewer" | "getDocs", phase: string) => ({ profile: profileForRole(agentName), agentName, phase, effort: agentEfforts[agentName], execution: subagentExecution(agentName), onSession: recordSession, claudeLifecycle, permissionContext: ctx, permissionWorkflow: useDesignReview ? "DPBR" : "PBR", activityLogPath: state.activityLogPath!, onProgress: (event: ProgressEvent) => { appendProgress(cwd, state, event); saveState(cwd, state, pi, false); updateUI(ctx, state); } });
 	const workflowPrefix = useDesignReview ? "dpbr" : "pbr";
 	const runGetDocs = (task: string, options: GetDocsRunOptions) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, "get-docs.md"), model: agentModels.getDocs, effort: agentEfforts.getDocs, task, tools: ["edit", "write", "read", "grep", "find", "ls"], sessionPath: options.sessionPath, signal: controller.signal, tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined, onOutput: (output) => updateUI(ctx, state, output), ...progress("getDocs", "get-docs") });
 	const runPlannerWithGetDocs = (task: string) => runRequesterWithGetDocs({ requesterPhase: "plan", requesterRole: "planner", initialTask: task, state, runRequester: (requesterTask) => runSubagent({ cwd, agentPath: projectAgentPath(cwd, interactive ? "planner-interactive.md" : "planner-simple.md"), model: agentModels.planner, effort: agentEfforts.planner, task: requesterTask, tools: ["read", "grep", "find", "ls", "bash", "write"], sessionPath: path.join(runDir, "planner.jsonl"), signal: controller.signal, ...progress("planner", "plan") }), runGetDocs, runDir, workflowPrefix: useDesignReview ? "dpbr" : "pbr", persist: () => saveState(cwd, state, pi), update: (output) => updateUI(ctx, state, output) });

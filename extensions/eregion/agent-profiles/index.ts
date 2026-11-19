@@ -23,7 +23,8 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	function applyTools(): void {
 		if (!resolved) return;
 		const active = pi.getActiveTools();
-		const candidates = [...new Set([...active, ...profileHiddenTools])];
+		const directMcpTools = pi.getAllTools().filter((tool) => tool.exposure === "direct" && tool.name.startsWith("mcp__")).map((tool) => tool.name);
+		const candidates = [...new Set([...active, ...profileHiddenTools, ...directMcpTools])];
 		const allowed = filterDirectMcpTools(candidates, profile());
 		profileHiddenTools.clear();
 		for (const name of candidates) if (!allowed.includes(name)) profileHiddenTools.add(name);

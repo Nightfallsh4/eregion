@@ -25,6 +25,7 @@ import type { ProgressEvent, QualityRun, RunControl, WorkflowState } from "./typ
 import { ensureDirectory } from "./util.js";
 import { updateUI } from "./ui.js";
 import { projectAgentPath } from "../package-paths.js";
+import { profileForRole } from "../agent-profiles/storage.js";
 import { refreshOpenRouterModels } from "../openrouter-dynamic-models/index.js";
 import { readQualityConfig, renderQualityFailure, runQualityCommand, type QualityConfig } from "./quality.js";
 import { runDocumentationPhase } from "./documentation.js";
@@ -170,6 +171,7 @@ export async function runBuildWorkflow(
 
 	const cycle = state.iterationCycle || 0;
 	const progress = (phase: string, agentName: SubagentRole = "builder", effort = builderEffort) => ({
+		profile: profileForRole(agentName),
 		agentName,
 		phase,
 		effort,

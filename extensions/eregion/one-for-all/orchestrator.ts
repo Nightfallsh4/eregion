@@ -57,6 +57,7 @@ import { ensureDirectory } from "./util.js";
 import { askClarifications, updateUI } from "./ui.js";
 import { attachDesignReviewAssets, ensureDesignPreviewServer, initializeDesignReview, openDesignPreview, readApproval, readDesignFeedback, readReviewAction, resetReviewRequest } from "./design-review.js";
 import { projectAgentPath } from "../package-paths.js";
+import { profileForRole } from "../agent-profiles/storage.js";
 import { refreshOpenRouterModels } from "../openrouter-dynamic-models/index.js";
 import { readQualityConfig, renderQualityFailure, runQualityCommand, type QualityConfig } from "./quality.js";
 import { runDocumentationPhase } from "./documentation.js";
@@ -311,6 +312,7 @@ export async function runWorkflow(
 	}
 
 	const progress = (agentName: SubagentRole, phase: string) => ({
+		profile: profileForRole(agentName),
 		agentName,
 		phase,
 		effort: effortFor(agentName),

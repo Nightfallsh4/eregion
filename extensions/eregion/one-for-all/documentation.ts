@@ -12,6 +12,7 @@ import { executionForRole } from "./execution.js";
 import type { PhaseHandoff, ProgressEvent, WorkflowState } from "./types.js";
 import { updateUI } from "./ui.js";
 import { projectAgentPath } from "../package-paths.js";
+import { profileForRole } from "../agent-profiles/storage.js";
 
 function workflowPrefix(state: WorkflowState): string {
 	return state.workflowName === "b" || state.workflowId === "b"
@@ -60,6 +61,7 @@ export async function runDocumentationPhase(
 		signal: signal || new AbortController().signal,
 		tui: isHerdrTuiEnabled() ? { runId: state.runId, agentKey: "documentation", tabLabel: `${prefix} docs`, workflowPrefix: prefix } : undefined,
 		onOutput: (output) => updateUI(ctx, state, output),
+		profile: profileForRole("documentation"),
 		agentName: "documentation",
 		phase: "documentation",
 		activityLogPath: state.activityLogPath!,

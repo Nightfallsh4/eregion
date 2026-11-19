@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 const { default: registerAgentProfiles } = await import("../extensions/eregion/agent-profiles/index.ts");
 const { missingPackageExtensionNames } = await import("../extensions/eregion/resources.ts");
-const { runCreateAgentWizard, selectMany, editProfileAssignments, editSharedAssignments } = await import("../extensions/eregion/agent-profiles/ui.ts");
+const { runCreateAgentWizard, selectMany, editProfileAssignments, editSharedAssignments, editProfileDetails, deleteProfileOverride } = await import("../extensions/eregion/agent-profiles/ui.ts");
 const { resolveProfiles } = await import("../extensions/eregion/agent-profiles/storage.ts");
 
 function fakePi() {
@@ -31,6 +31,11 @@ test("catalogue multi-select toggles items and returns only selected names", asy
 	const replies = ["[ ] alpha — First", "[x] beta — Second", "Done"];
 	const selected = await selectMany({ select: async (_title: string, choices: string[]) => { const reply = replies.shift()!; assert.ok(choices.includes(reply)); return reply; } }, "Skills", [{ name: "alpha", description: "First" }, { name: "beta", description: "Second" }], ["beta"]);
 	assert.deepEqual(selected, ["alpha"]);
+});
+
+test("editing keeps unavailable prior assignments unless explicitly removed", async () => {
+	const selected = await selectMany({ select: async () => "Done" }, "Skills", [{ name: "available" }], ["temporarily-missing"]);
+	assert.deepEqual(selected, ["temporarily-missing"]);
 });
 
 test("interactive creation reviews a prompt and saves selected skills and MCPs", async (t) => {
@@ -70,6 +75,21 @@ test("edits shared assignments without changing role definitions", async (t) => 
 	assert.ok(resolveProfiles(root, options).profiles.get("general")!.skills.includes("writing-plans"));
 });
 
+test("edits role description and prompt and deletes only a confirmed override", async (t) => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-detail-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const options = { globalDirectory: path.join(root, "global") };
+	const ui = { select: async () => "project", input: async () => "New responsibility", editor: async () => "Updated prompt", confirm: async () => true };
+	const ctx = { cwd: root, isProjectTrusted: () => true, ui };
+	await editProfileDetails(ctx, resolveProfiles(root, options), "builder");
+	let state = resolveProfiles(root, options);
+	assert.equal(state.profiles.get("builder")!.description, "New responsibility");
+	assert.equal(state.profiles.get("builder")!.systemPrompt, "Updated prompt");
+	await deleteProfileOverride(ctx, state, "builder");
+	state = resolveProfiles(root, options);
+	assert.equal(state.profiles.get("builder")!.source, "bundled");
+});
+
 test("registers agent profile commands, aliases, and profile CLI flag", () => {
 	const pi = fakePi();
 	registerAgentProfiles(pi as never);
@@ -84,6 +104,19 @@ test("package entrypoint reserves agent-profiles under the collision policy", (t
 	fs.mkdirSync(path.join(root, ".pi", "extensions", "agent-profiles"), { recursive: true });
 	fs.writeFileSync(path.join(root, ".pi", "extensions", "agent-profiles", "index.ts"), "");
 	assert.ok(!missingPackageExtensionNames(root).includes("agent-profiles"));
+});
+
+test("a get-docs child activates its assigned direct MCP tools even with an explicit generic tools list", async () => {
+	const pi = fakePi();
+	let active = ["read"];
+	pi.getActiveTools = () => [...active];
+	pi.setActiveTools = (tools: string[]) => { active = tools; };
+	pi.getAllTools = () => [{ name: "mcp__context7__query_docs", exposure: "direct" }] as never[];
+	pi.getFlag = () => "get-docs" as never;
+	registerAgentProfiles(pi as never);
+	const ctx = { cwd: process.cwd(), isProjectTrusted: () => true, ui: { setStatus() {}, notify() {} }, sessionManager: { getBranch: () => [] } };
+	await pi.handlers.get("session_start")![0]({}, ctx);
+	assert.ok(active.includes("mcp__context7__query_docs"));
 });
 
 test("switching profiles restores a previously hidden allowed MCP tool", async () => {
@@ -110,4 +143,8 @@ test("before_agent_start filters profile skills and blocks unassigned MCP calls"
 	assert.match(options.sections.agent_profile, /general/i);
 	const denied = await pi.handlers.get("tool_call")![0]({ toolName: "mcp__github__search", input: {} }, ctx);
 	assert.equal(denied.block, true);
+	const nested = await pi.handlers.get("tool_call")![0]({ toolName: "mcp__github__search", input: {}, parentToolCallId: "codemode-1" }, ctx);
+	assert.equal(nested.block, true);
+	const skillInput = await pi.handlers.get("input")![0]({ text: "/skill:writing-plans create a plan" }, ctx);
+	assert.deepEqual(skillInput, { action: "handled" });
 });
