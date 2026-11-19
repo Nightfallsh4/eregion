@@ -124,6 +124,17 @@ test("profile completions narrow results to the requested prefix", async () => {
 	assert.deepEqual(pi.commands.get("swa").getArgumentCompletions("b").map((item: { value: string }) => item.value), ["brainstormer", "builder"]);
 });
 
+test("built-in builder profile includes the bundled workflow role prompt", async () => {
+	const pi = fakePi();
+	pi.getFlag = () => "builder" as never;
+	registerAgentProfiles(pi as never);
+	const ctx = { cwd: process.cwd(), ui: { setStatus() {} }, sessionManager: { getBranch: () => [] } };
+	await pi.handlers.get("session_start")![0]({}, ctx);
+	const options = { skills: [], sections: {} as Record<string, string> };
+	await pi.handlers.get("before_agent_start")![0]({ systemPromptOptions: options }, ctx);
+	assert.match(options.sections.agent_profile, /You are the builder in a local plan-build-test workflow/);
+});
+
 test("a get-docs child activates its assigned direct MCP tools even with an explicit generic tools list", async () => {
 	const pi = fakePi();
 	let active = ["read"];

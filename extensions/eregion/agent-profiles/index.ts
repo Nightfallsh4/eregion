@@ -5,6 +5,17 @@ import type { EffectiveProfile, ResolvedProfiles } from "./types.js";
 import { runCreateAgentWizard, showAgentProfiles } from "./ui.js";
 import { buildSkillCatalog, loadMcpCatalog } from "./catalog.js";
 import * as path from "node:path";
+import * as fs from "node:fs";
+import { packagePath } from "../package-paths.js";
+
+const ROLE_PROMPT_FILES: Record<string, string> = { designer: "designer.md", planner: "planner-simple.md", builder: "builder.md", tester: "tester.md", reviewer: "reviewer.md", documentation: "docs.md", "get-docs": "get-docs.md" };
+
+function bundledRolePrompt(name: string): string | undefined {
+	const file = ROLE_PROMPT_FILES[name];
+	if (!file) return undefined;
+	try { return fs.readFileSync(packagePath("agents", file), "utf8").replace(/^---\s*\n[\s\S]*?\n---\s*\n/, "").trim(); }
+	catch { return undefined; }
+}
 
 export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	let resolved: ResolvedProfiles | undefined;
@@ -49,7 +60,7 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 		event.systemPromptOptions.sections.agent_profile = [
 			`Active agent profile: ${active.name}`,
 			active.description,
-			active.systemPrompt || "Use the role boundaries and capabilities assigned to this profile.",
+			active.systemPrompt || bundledRolePrompt(active.name) || "Use the role boundaries and capabilities assigned to this profile.",
 			`Assigned skills: ${active.skills.join(", ") || "none"}.`,
 			`Assigned MCP servers: ${active.mcps.join(", ") || "none"}.`,
 		].join("\n");
