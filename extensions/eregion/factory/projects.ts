@@ -110,6 +110,12 @@ export class ProjectRegistry {
 		return this.projects.get(id);
 	}
 
+	allowsRepo(projectId: ProjectId, repoId: string): boolean {
+		return Boolean(
+			this.project(projectId)?.repos.some((repo) => repo.id === repoId),
+		);
+	}
+
 	updateIntent(next: OperatorIntent): void {
 		if (next.version <= this.intent.version)
 			throw new Error("Operator intent version must advance");

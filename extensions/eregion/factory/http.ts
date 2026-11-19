@@ -10,6 +10,8 @@ export function startDashboard(
 		hostname: "127.0.0.1",
 		port,
 		maxRequestBodySize: 64 * 1024,
+		// The optional release broker may perform several bounded provider reads.
+		idleTimeout: services.applyRelease ? 120 : undefined,
 		fetch: createDashboardHandler(services, () => origin),
 	});
 	origin = server.url.origin;

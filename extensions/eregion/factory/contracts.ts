@@ -5,6 +5,7 @@ export type RepoId = string;
 export type TaskId = string;
 export type JobId = string;
 export type RequestId = string;
+export type PacketId = string;
 export type RunId = string;
 export type CheckpointId = string;
 
@@ -39,6 +40,16 @@ export type DecisionPayload =
 			payload:
 				| { operation: "dependency-access"; scope: { registry: string } }
 				| { operation: "add_one_retry"; scope: { jobId: JobId } };
+	  }
+	| {
+			kind: "release";
+			payload: {
+				packetId: PacketId;
+				packetVersion: number;
+				actions: ReleaseAction[];
+				policyFingerprint: string;
+				previousRun: RequestId | null;
+			};
 	  };
 export type DecisionInput = DecisionPayload & {
 	requester: AuthenticatedActor;
@@ -144,6 +155,10 @@ export type TaskState =
 	| "running"
 	| "waiting"
 	| "blocked"
+	| "review-ready"
+	| "releasing"
+	| "release-partial"
+	| "released"
 	| "completed"
 	| "failed"
 	| "cancelled";
@@ -176,6 +191,19 @@ export interface TaskSubmission {
 	source: TaskSource;
 	priority?: number;
 }
+export interface AcceptanceScenario {
+	scenario: string;
+	repoIds: RepoId[];
+}
+export interface RepoJobPlan {
+	repoId: RepoId;
+	request: string;
+	dependsOn: RepoId[];
+}
+export interface RepoPlan {
+	jobs: RepoJobPlan[];
+	acceptance: AcceptanceScenario;
+}
 export interface Task {
 	id: TaskId;
 	projectId: ProjectId;
@@ -188,7 +216,55 @@ export interface Task {
 	version: number;
 	charterVersion: number;
 	intentVersion?: number;
+	/** Attached once by the scoped Project Manager before linked work begins. */
+	repoPlan?: RepoPlan;
 	waitingReason?: "triage" | "capacity" | "decision" | "blocker";
+}
+export type ParentTask = Task & { repoPlan: RepoPlan };
+export interface CandidateRevision {
+	repoId: RepoId;
+	headSha: string;
+	baseSha: string;
+}
+export interface ReleaseAction {
+	operation: "merge" | "deploy";
+	candidate: CandidateRevision;
+	/** Full base ref for a merge, or exact environment name for a deployment. */
+	target: string;
+	order: number;
+}
+export interface DraftPr {
+	repoId: RepoId;
+	number: number;
+	url: string;
+}
+export interface VerificationEvidence {
+	type: "integration-test" | "observed-run";
+	result: "passed" | "failed";
+	commands: string[];
+	startedAt: number;
+	completedAt: number;
+	scenario: string;
+	revisions: CandidateRevision[];
+	provenance: {
+		sandboxId: string;
+		realComponents: boolean;
+		visualArtifactId?: number;
+	};
+	artifactIds: number[];
+}
+export interface ReviewPacket {
+	packetId: PacketId;
+	version: number;
+	taskId: TaskId;
+	candidateSet: CandidateRevision[];
+	childQualityResults: Array<{ repoId: RepoId; state: JobState }>;
+	acceptance: AcceptanceScenario;
+	evidence: VerificationEvidence;
+	linkedPrs: DraftPr[];
+	rolloutNotes: string[];
+	recoveryNotes: string[];
+	createdAt: number;
 }
 export interface DispatchSummary {
 	dispatched: Task[];

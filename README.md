@@ -285,7 +285,7 @@ visible and interruptible agent turn there rather than a background subagent.
 
 ## Software factory pilot (opt-in)
 
-The pilot runs isolated `pbt-interactive` jobs from a private SQLite queue. A legacy `repo` enrollment uses one slot; a chartered portfolio uses two slots and at most one active task per project. It does not start with Pi or change ordinary Pi clarification. The authenticated dashboard is optional and loopback-only. There is no external source integration, publishing, or deployment.
+The pilot runs isolated `pbt-interactive` jobs from a private SQLite queue. A legacy `repo` enrollment uses one slot; a chartered portfolio uses two slots and at most one active task per project. It does not start with Pi or change ordinary Pi clarification. The authenticated dashboard is optional and loopback-only. There is no external task intake. GitHub publishing and release are disabled unless the owner explicitly enrolls them.
 
 ### Register a fixture or project
 
@@ -362,11 +362,49 @@ A pause releases the slot after the worker exits. Restart `serve` with the same 
 
 On startup and daily, the coordinator indexes known raw files from closed runs and expires them after 14 days for success or 30 days for failure/cancellation. Holds and pending decision evidence preempt pruning, even under quota pressure. Unpinned operational telemetry older than 180 days is aged separately; compact job summaries and decisions are retained. The sweep does not delete source, Git metadata, or worktrees.
 
+### GitHub review and release (separate opt-in)
+
+The broker consumes a current review packet from the trusted verification service. Each packet binds the acceptance scenario and evidence to the exact head and base SHA for every participating repository. Per-repository green checks alone do not qualify. The broker also checks that any referenced evidence artifacts are indexed under the task and held for review.
+
+To enable the broker in `serve`, configure the loopback dashboard, add `publish-draft`, `merge`, or `deploy` to the project charter for each capability you intend to use, and add a `release` section to the private factory config. For example:
+
+```json
+{
+  "release": {
+    "credentialsFile": "/home/operator/.config/eregion-factory/github.json",
+    "targets": [{
+      "projectId": "pilot",
+      "repoId": "fixture",
+      "owner": "example-org",
+      "repository": "disposable-fixture",
+      "baseRef": "refs/heads/main",
+      "publishDrafts": true,
+      "merge": true,
+      "deployments": [{
+        "environment": "staging",
+        "workflow": "deploy.yml",
+        "ref": "owner-release",
+        "workflowRefSha": "0000000000000000000000000000000000000000"
+      }]
+    }]
+  }
+}
+```
+
+Substitute the actual owner-reviewed workflow SHA. The credentials file must be owner-only (`0600`) and outside the state, clones and workspace roots. Its shape is `{"projects":{"pilot":{"read":"…","draft":"…","merge":"…","deploy":"…"}}}`; omit credentials for disabled operations. Use narrowly scoped, project-specific credentials. Never put broker credentials in workflow secrets, verification workers, worker images or enrolled clones. The draft credential is used only to create a candidate ref and draft PR; neither that credential nor the merge credential should have branch-protection bypass rights. GitHub cannot create a ref for an unavailable commit: the owner’s trusted snapshot uploader must make the verified candidate objects available to the enrolled repository first. The broker does not commit or push a worker’s checkout.
+
+- Publish with authenticated `POST /api/packets/<packet-id>/drafts`. This does not approve or merge anything. A human marks the drafts ready and completes GitHub review/checks independently. The pilot requires classic branch protection with required checks, an up-to-date base, admin enforcement, and no force pushes or deletions.
+- Create a release decision with authenticated `POST /api/packets/<packet-id>/release` and JSON `{"actions":[...]}`. Each item names `operation` (`merge` or `deploy`), `candidate` (`repoId`, `headSha`, `baseSha`), `target` (full base ref for a merge, exact environment for deployment), and a contiguous `order` starting at 1. Approve the displayed version in the dashboard inbox, then select **Apply approved release or reconcile**. Approval alone does not execute anything. A moved head or base invalidates the packet and requires fresh verification and approval.
+- Enroll each deployment environment and workflow explicitly. Use a protected, owner-managed workflow branch separate from the release base and pin its commit. The trusted workflow must validate `environment`, check out **`merged_sha`**, and use `factory:<factory_key>` as its run name. For reconciliation it must record a GitHub deployment for that SHA and environment with `payload.factory_key`, and report a successful deployment status only after completion. Avoid running candidate-controlled code with broker credentials or workflow write privileges.
+- The dashboard shows confirmed actions and an uncertain action, if any. An accepted dispatch is not a completed deployment. Use the same apply control to reconcile read-only after a restart or uncertain response. The broker does not replay mutations or continue the remaining actions after interruption; request fresh approval for recovery. GitHub merge takes an expected head, not an atomic expected-base condition. The broker checks the base before merge and checks the resulting parent and tree afterward; a mismatch stops the release. There is no cross-repository atomicity or automatic rollback.
+
+The coordinator APIs are `RepoPlanService`, `VerificationService`, `ReviewPacketService`, and `ReleaseService`. `Forge` is the broker boundary; `GitHubForge` is the GitHub adapter. Installing the broker does not configure the trusted candidate snapshot or isolated verification recipe. Validate those integrations and the GitHub guards against a disposable, non-production enrollment before enabling any real release.
+
 ### Phase handoff
 
 Pilot acceptance passed with rootless Podman 6.1.4 and Worktrunk 0.80.0 using a disposable repository and an offline fixture model. The same run resumed after a coordinator crash. From inside the worker, direct reads of host-config and second-project sentinels and the coordinator database failed; effective and bounding capabilities were zero. Retention removed expired raw files without moving the branch or deleting its job summary.
 
-`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **4**: core state in migration 1, artifact index in migration 2, tasks in migration 3 and task/job links in migration 4); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
+`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **7**: core state, artifacts, tasks, portfolio links, multi-repo jobs, review packets, and the release journal); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
 
 ## Guardrails whitelist
 

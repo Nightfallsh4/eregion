@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { RUNS_DIR } from "../one-for-all/constants.js";
 import {
 	type AuthenticatedActor,
+	type DraftPr,
 	type DecisionInput,
 	type DecisionRequest,
 	type DecisionResolution,
@@ -14,9 +15,13 @@ import {
 	type JobLease,
 	type Liveness,
 	type ProcessIdentity,
+	type RepoPlan,
 	type RepoRunKey,
+	type ParentTask,
+	type ReviewPacket,
 	type Task,
 	type TaskState,
+	type VerificationEvidence,
 	type WorkerOutcome,
 	type WorktreeLease,
 	sameScope,
@@ -24,7 +29,14 @@ import {
 	validQuestions,
 } from "./contracts.js";
 
-export const FACTORY_SCHEMA = 4;
+import {
+	isCommitSha,
+	type ReleaseRun,
+	sameCandidate,
+	sameCandidateSet,
+} from "./forge.js";
+
+export const FACTORY_SCHEMA = 7;
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -46,6 +58,29 @@ const portfolioMigration = `
  DROP INDEX one_running_job;
  CREATE INDEX jobs_by_state ON jobs(state);
  CREATE TABLE task_jobs (task TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL);
+`;
+
+const multiRepoMigration = `
+ CREATE TABLE task_jobs_v5 (task TEXT NOT NULL, job TEXT UNIQUE NOT NULL, PRIMARY KEY(task, job));
+ INSERT INTO task_jobs_v5(task,job) SELECT task,job FROM task_jobs;
+ DROP TABLE task_jobs;
+ ALTER TABLE task_jobs_v5 RENAME TO task_jobs;
+ CREATE INDEX task_jobs_by_task ON task_jobs(task);
+`;
+
+const reviewMigration = `
+ CREATE TABLE verification (task TEXT PRIMARY KEY, body TEXT NOT NULL);
+ CREATE TABLE review_packets (id TEXT PRIMARY KEY, task TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, UNIQUE(task, version));
+`;
+
+const releaseMigration = `
+ ALTER TABLE verification ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+ ALTER TABLE review_packets ADD COLUMN verification_revision INTEGER NOT NULL DEFAULT 1;
+ CREATE TABLE stale_review_packets (id TEXT PRIMARY KEY);
+ CREATE TABLE draft_publications (key TEXT PRIMARY KEY, packet TEXT NOT NULL, body TEXT);
+ CREATE TABLE release_runs (request TEXT PRIMARY KEY, task TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL);
+ CREATE INDEX release_runs_by_task ON release_runs(task);
+ CREATE TABLE release_effects (key TEXT PRIMARY KEY, request TEXT NOT NULL);
 `;
 
 export interface TaskJobSpec {
@@ -183,6 +218,12 @@ export class FactoryStore {
 					db.exec(`${taskMigration} PRAGMA user_version=3;`);
 				if (user_version < 4)
 					db.exec(`${portfolioMigration} PRAGMA user_version=4;`);
+				if (user_version < 5)
+					db.exec(`${multiRepoMigration} PRAGMA user_version=5;`);
+				if (user_version < 6)
+					db.exec(`${reviewMigration} PRAGMA user_version=6;`);
+				if (user_version < 7)
+					db.exec(`${releaseMigration} PRAGMA user_version=7;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -246,7 +287,22 @@ export class FactoryStore {
 		 LEFT JOIN task_jobs ON task_jobs.job=jobs.id LEFT JOIN tasks ON tasks.id=task_jobs.task
 		 WHERE jobs.state='queued' AND (task_jobs.task IS NULL OR tasks.state='running') ORDER BY jobs.rowid`)
 			.all()
-			.map((row) => JSON.parse(row.body));
+			.map((row) => JSON.parse(row.body) as FactoryJob)
+			.filter((job) => {
+				const task = this.linkedTask(job.key);
+				if (!task?.repoPlan) return true;
+				const planned = task.repoPlan.jobs.find(
+					(entry) => entry.repoId === job.key.repoId,
+				);
+				if (!planned) return false;
+				const children = this.jobsForTask(task.id);
+				return planned.dependsOn.every((dependency) =>
+					children.some(
+						(child) =>
+							child.key.repoId === dependency && child.state === "completed",
+					),
+				);
+			});
 	}
 	getTask(id: string): Task | undefined {
 		return decode<Task>(
@@ -264,6 +320,33 @@ export class FactoryStore {
 					.all(state)
 			: this.db.query<Body, []>("SELECT body FROM tasks ORDER BY rowid").all();
 		return rows.map((row) => JSON.parse(row.body));
+	}
+	jobsForTask(taskId: string): FactoryJob[] {
+		return this.db
+			.query<Body, [string]>(
+				"SELECT jobs.body FROM task_jobs JOIN jobs ON jobs.id=task_jobs.job WHERE task_jobs.task=? ORDER BY jobs.rowid",
+			)
+			.all(taskId)
+			.map((row) => JSON.parse(row.body));
+	}
+	readyRepoJobs(taskId: string): FactoryJob[] {
+		const task = this.getTask(taskId);
+		if (!task?.repoPlan || task.state === "blocked") return [];
+		const children = this.jobsForTask(taskId);
+		return children.filter((job) => {
+			if (job.state !== "queued") return false;
+			const planned = task.repoPlan?.jobs.find(
+				(entry) => entry.repoId === job.key.repoId,
+			);
+			return Boolean(
+				planned?.dependsOn.every((dependency) =>
+					children.some(
+						(child) =>
+							child.key.repoId === dependency && child.state === "completed",
+					),
+				),
+			);
+		});
 	}
 	private saveTask(task: Task): void {
 		this.db.run(
@@ -313,6 +396,7 @@ export class FactoryStore {
 					.all();
 				for (const row of rows) {
 					const task: Task = JSON.parse(row.task);
+					if (task.repoPlan) continue;
 					const job: FactoryJob = JSON.parse(row.job);
 					const spec = prepareJob(task);
 					if (spec && matchesEnrollment(job, task, spec)) continue;
@@ -356,7 +440,22 @@ export class FactoryStore {
 						)
 						.get(task.projectId)?.count ?? 0;
 				if (projectRunning > 0) return null;
-				if (prepareJob) {
+				if (task.repoPlan) {
+					if (!this.jobsForTask(task.id).length) {
+						this.saveTask({
+							...task,
+							state: "blocked",
+							waitingReason: "blocker",
+						});
+						this.event(
+							now,
+							{ projectId: task.projectId, taskId: task.id },
+							"task.blocked",
+							"Repository plan has no durable child jobs; inspect configuration",
+						);
+						return null;
+					}
+				} else if (prepareJob) {
 					const spec = prepareJob(task);
 					const existing = decode<FactoryJob>(
 						this.db
@@ -398,7 +497,7 @@ export class FactoryStore {
 							spec.configFingerprint,
 							now,
 						);
-						this.db.run("INSERT INTO task_jobs VALUES (?,?)", [
+						this.db.run("INSERT INTO task_jobs(task,job) VALUES (?,?)", [
 							task.id,
 							key.jobId,
 						]);
@@ -450,6 +549,450 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	attachRepoPlan(
+		taskId: string,
+		plan: RepoPlan,
+		specs: TaskJobSpec[],
+		now: number,
+	): ParentTask {
+		return this.db
+			.transaction(() => {
+				const task = this.getTask(taskId);
+				if (!task || task.repoPlan || task.state === "cancelled")
+					throw new Error("Task cannot accept a repository plan");
+				if (specs.length !== plan.jobs.length)
+					throw new Error("Repository plan enrollment mismatch");
+				for (const [index, job] of plan.jobs.entries()) {
+					const spec = specs[index];
+					if (!spec || spec.repoId !== job.repoId)
+						throw new Error("Repository plan enrollment mismatch");
+					const key: RepoRunKey = {
+						projectId: task.projectId,
+						taskId: task.id,
+						repoId: job.repoId,
+						jobId: randomUUID(),
+					};
+					this.saveJob({
+						key,
+						title: task.title,
+						options: spec.options,
+						configFingerprint: spec.configFingerprint,
+						state: "queued",
+						runId: randomUUID(),
+						version: 0,
+					});
+					this.db.run("INSERT INTO task_jobs(task,job) VALUES (?,?)", [
+						task.id,
+						key.jobId,
+					]);
+					this.event(now, key, "job.queued", "Repository child job queued");
+				}
+				const parent: ParentTask = { ...task, repoPlan: plan };
+				this.saveTask(parent);
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId: task.id },
+					"task.repo_plan_attached",
+					"Linked repository plan attached",
+				);
+				return parent;
+			})
+			.immediate();
+	}
+	recordVerification(
+		taskId: string,
+		evidence: VerificationEvidence,
+		now: number,
+	): void {
+		this.db
+			.transaction(() => {
+				const task = this.getTask(taskId);
+				if (!task?.repoPlan)
+					throw new Error("Verification requires a repository plan");
+				if (this.releaseRuns(taskId).some(({ status }) => status === "running"))
+					throw new Error(
+						"Cannot replace verification during an active release",
+					);
+				this.db.run(
+					"INSERT INTO verification(task,body) VALUES (?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body, revision=verification.revision+1",
+					[taskId, JSON.stringify(evidence)],
+				);
+				if (evidence.result === "failed")
+					this.saveTask({
+						...task,
+						state: "blocked",
+						waitingReason: "blocker",
+					});
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId },
+					`verification.${evidence.result}`,
+					"Candidate-set verification recorded",
+				);
+			})
+			.immediate();
+	}
+	verification(taskId: string): VerificationEvidence | undefined {
+		return decode<VerificationEvidence>(
+			this.db
+				.query<Body, [string]>("SELECT body FROM verification WHERE task=?")
+				.get(taskId),
+		);
+	}
+	private verificationRevision(taskId: string): number | undefined {
+		return this.db
+			.query<{ revision: number }, [string]>(
+				"SELECT revision FROM verification WHERE task=?",
+			)
+			.get(taskId)?.revision;
+	}
+	private packetVerificationRevision(packetId: string): number | undefined {
+		return this.db
+			.query<{ verification_revision: number }, [string]>(
+				"SELECT verification_revision FROM review_packets WHERE id=?",
+			)
+			.get(packetId)?.verification_revision;
+	}
+	hasFreshVerificationForPacket(taskId: string): boolean {
+		const revision = this.verificationRevision(taskId);
+		const prior = this.latestReviewPacket(taskId);
+		return (
+			revision !== undefined &&
+			(!prior ||
+				revision > (this.packetVerificationRevision(prior.packetId) ?? 0))
+		);
+	}
+	saveReviewPacket(packet: ReviewPacket): ReviewPacket {
+		return this.db
+			.transaction(() => {
+				const task = this.getTask(packet.taskId);
+				if (!task) throw new Error("Unknown packet task");
+				const current = this.db
+					.query<{ version: number }, [string]>(
+						"SELECT MAX(version) AS version FROM review_packets WHERE task=?",
+					)
+					.get(packet.taskId)?.version;
+				if (packet.version !== (current ?? 0) + 1)
+					throw new Error("Invalid review packet version");
+				const evidence = this.verification(packet.taskId);
+				const revision = this.verificationRevision(packet.taskId);
+				if (
+					!revision ||
+					evidence?.result !== "passed" ||
+					JSON.stringify(evidence) !== JSON.stringify(packet.evidence) ||
+					!this.hasFreshVerificationForPacket(packet.taskId) ||
+					this.releaseRuns(task.id).some(({ status }) => status === "running")
+				)
+					throw new Error(
+						"Fresh verification evidence is required for a new packet",
+					);
+				this.db.run(
+					"INSERT INTO review_packets(id,task,version,body,verification_revision) VALUES (?,?,?,?,?)",
+					[
+						packet.packetId,
+						packet.taskId,
+						packet.version,
+						JSON.stringify(packet),
+						revision,
+					],
+				);
+				this.saveTask({
+					...task,
+					state: "review-ready",
+					waitingReason: undefined,
+				});
+				for (const artifactId of packet.evidence.artifactIds) {
+					// Evidence names opaque factory IDs only. An unavailable artifact is
+					// represented by its packet provenance; never resolve an agent path.
+					if (this.getArtifact(artifactId))
+						this.changeArtifactHold(artifactId, "decision-evidence", true);
+				}
+				this.event(
+					packet.createdAt,
+					{ projectId: task.projectId, taskId: task.id },
+					"review.packet_ready",
+					"Review packet recorded",
+				);
+				return packet;
+			})
+			.immediate();
+	}
+	latestReviewPacket(taskId: string): ReviewPacket | undefined {
+		const packet = decode<ReviewPacket>(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM review_packets WHERE task=? ORDER BY version DESC LIMIT 1",
+				)
+				.get(taskId),
+		);
+		return (
+			packet && { ...packet, linkedPrs: this.draftsForPacket(packet.packetId) }
+		);
+	}
+	getReviewPacket(packetId: string): ReviewPacket | undefined {
+		const packet = decode<ReviewPacket>(
+			this.db
+				.query<Body, [string]>("SELECT body FROM review_packets WHERE id=?")
+				.get(packetId),
+		);
+		return packet && { ...packet, linkedPrs: this.draftsForPacket(packetId) };
+	}
+	isCurrentReviewPacket(packet: ReviewPacket): boolean {
+		const latest = this.latestReviewPacket(packet.taskId);
+		const evidence = this.verification(packet.taskId);
+		const task = this.getTask(packet.taskId);
+		return (
+			task !== undefined &&
+			["review-ready", "releasing", "release-partial", "released"].includes(
+				task.state,
+			) &&
+			latest?.packetId === packet.packetId &&
+			latest.version === packet.version &&
+			this.verificationRevision(packet.taskId) ===
+				this.packetVerificationRevision(packet.packetId) &&
+			!this.db
+				.query("SELECT 1 FROM stale_review_packets WHERE id=?")
+				.get(packet.packetId) &&
+			evidence?.result === "passed" &&
+			JSON.stringify(evidence) === JSON.stringify(packet.evidence) &&
+			sameCandidateSet(packet.candidateSet, evidence.revisions) &&
+			packet.evidence.artifactIds.every((id) => {
+				const artifact = this.getArtifact(id);
+				return (
+					artifact?.key.taskId === packet.taskId &&
+					artifact.holds.includes("decision-evidence")
+				);
+			})
+		);
+	}
+	invalidateReviewPacket(packet: ReviewPacket, now: number): void {
+		this.db
+			.transaction(() => {
+				const task = this.getTask(packet.taskId);
+				if (
+					!task ||
+					!this.db.run(
+						"INSERT OR IGNORE INTO stale_review_packets VALUES (?)",
+						[packet.packetId],
+					).changes
+				)
+					return;
+				if (
+					task.state === "review-ready" &&
+					this.latestReviewPacket(task.id)?.packetId === packet.packetId
+				)
+					this.saveTask({
+						...task,
+						state: "blocked",
+						waitingReason: "blocker",
+					});
+				this.event(
+					now,
+					{ taskId: task.id, projectId: task.projectId },
+					"review.stale",
+					"Candidate or base ref moved; fresh verification and approval required",
+				);
+			})
+			.immediate();
+	}
+	reserveDraftPublication(key: string, packetId: string): boolean {
+		const packet = this.getReviewPacket(packetId);
+		return this.db
+			.transaction(() =>
+				Boolean(
+					packet &&
+						this.isCurrentReviewPacket(packet) &&
+						this.db.run(
+							"INSERT OR IGNORE INTO draft_publications(key,packet) VALUES (?,?)",
+							[key, packetId],
+						).changes,
+				),
+			)
+			.immediate();
+	}
+	draftsForPacket(packetId: string): DraftPr[] {
+		return this.db
+			.query<Body, [string]>(
+				"SELECT body FROM draft_publications WHERE packet=? AND body IS NOT NULL ORDER BY rowid",
+			)
+			.all(packetId)
+			.map((row) => JSON.parse(row.body));
+	}
+	saveDraftPublication(key: string, packetId: string, draft: DraftPr): void {
+		this.db.run(
+			"UPDATE draft_publications SET body=? WHERE key=? AND packet=? AND body IS NULL",
+			[JSON.stringify(draft), key, packetId],
+		);
+	}
+	releaseRun(requestId: string): ReleaseRun | undefined {
+		return decode<ReleaseRun>(
+			this.db
+				.query<Body, [string]>("SELECT body FROM release_runs WHERE request=?")
+				.get(requestId),
+		);
+	}
+	releaseRuns(taskId: string): ReleaseRun[] {
+		return this.db
+			.query<Body, [string]>(
+				"SELECT body FROM release_runs WHERE task=? ORDER BY rowid",
+			)
+			.all(taskId)
+			.map((row) => JSON.parse(row.body));
+	}
+	private latestReleaseRun(taskId: string): ReleaseRun | undefined {
+		return decode<ReleaseRun>(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM release_runs WHERE task=? ORDER BY rowid DESC LIMIT 1",
+				)
+				.get(taskId),
+		);
+	}
+	releasePredecessor(taskId: string): string | null {
+		const prior = this.latestReleaseRun(taskId);
+		if (prior?.status === "running" || prior?.intent)
+			throw new Error(
+				"Reconcile the previous release before requesting recovery",
+			);
+		return prior?.requestId ?? null;
+	}
+	beginRelease(run: ReleaseRun, now: number): boolean {
+		return this.db
+			.transaction(() => {
+				const packet = this.getReviewPacket(run.packetId);
+				const task = this.getTask(run.taskId);
+				if (
+					!packet ||
+					!task ||
+					packet.taskId !== task.id ||
+					!this.isCurrentReviewPacket(packet)
+				)
+					throw new Error("Review packet is stale");
+				if (this.releaseRun(run.requestId)) return false;
+				const request = this.getDecision(run.requestId);
+				if (
+					!request ||
+					request.kind !== "release" ||
+					request.payload.packetId !== run.packetId ||
+					request.resolution?.decision.action !== "approve" ||
+					now >= request.expiresAt
+				)
+					throw new Error("Current operator approval is required");
+				if (request.payload.previousRun !== this.releasePredecessor(run.taskId))
+					throw new Error(
+						"Release history changed; obtain fresh recovery approval",
+					);
+				this.db.run("INSERT INTO release_runs VALUES (?,?,?,?)", [
+					run.requestId,
+					run.taskId,
+					run.revision,
+					JSON.stringify(run),
+				]);
+				this.saveTask({
+					...task,
+					state: "releasing",
+					waitingReason: undefined,
+				});
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId: task.id },
+					"release.started",
+					"Approved release started",
+				);
+				return true;
+			})
+			.immediate();
+	}
+	updateRelease(
+		previous: ReleaseRun,
+		next: ReleaseRun,
+		now: number,
+		effect?: { reserve?: string; failed?: string },
+	): boolean {
+		return this.db
+			.transaction(() => {
+				const current = this.releaseRun(previous.requestId);
+				if (current?.revision !== previous.revision) return false;
+				const task = this.getTask(previous.taskId);
+				if (!task) throw new Error("Unknown release task");
+				if (effect?.reserve) {
+					const packet = this.getReviewPacket(previous.packetId);
+					const request = this.getDecision(previous.requestId);
+					if (
+						current.status !== "running" ||
+						current.intent ||
+						!packet ||
+						!this.isCurrentReviewPacket(packet) ||
+						!request ||
+						request.kind !== "release" ||
+						request.resolution?.decision.action !== "approve" ||
+						now >= request.expiresAt
+					)
+						return false;
+					if (
+						!this.db.run("INSERT OR IGNORE INTO release_effects VALUES (?,?)", [
+							effect.reserve,
+							previous.requestId,
+						]).changes
+					)
+						return false;
+				}
+				if (effect?.failed)
+					this.db.run("DELETE FROM release_effects WHERE key=? AND request=?", [
+						effect.failed,
+						previous.requestId,
+					]);
+				this.db.run(
+					"UPDATE release_runs SET revision=?,body=? WHERE request=?",
+					[next.revision, JSON.stringify(next), next.requestId],
+				);
+				if (next.status !== "running") {
+					const packet = this.getReviewPacket(previous.packetId);
+					const earlierPartial = this.releaseRuns(task.id).some(
+						(entry) =>
+							entry.requestId !== next.requestId &&
+							entry.status === "partial" &&
+							entry.applied.length,
+					);
+					const state =
+						next.status === "released"
+							? "released"
+							: next.status === "partial" || earlierPartial
+								? "release-partial"
+								: packet && this.isCurrentReviewPacket(packet)
+									? "review-ready"
+									: "blocked";
+					if (
+						this.latestReleaseRun(task.id)?.requestId === next.requestId &&
+						(task.state === "releasing" || task.state === "release-partial")
+					)
+						this.saveTask({
+							...task,
+							state,
+							waitingReason: state === "blocked" ? "blocker" : undefined,
+						});
+					this.event(
+						now,
+						{ projectId: task.projectId, taskId: task.id },
+						`release.${next.status}`,
+						next.reason ?? "Approved release completed",
+					);
+				}
+				return true;
+			})
+			.immediate();
+	}
+	reviewEvidenceHold(packetId: string): boolean {
+		const packet = decode<ReviewPacket>(
+			this.db
+				.query<Body, [string]>("SELECT body FROM review_packets WHERE id=?")
+				.get(packetId),
+		);
+		if (!packet) return false;
+		return packet.evidence.artifactIds.every((id) =>
+			this.getArtifact(id)?.holds.includes("decision-evidence"),
+		);
+	}
 	private saveJob(job: FactoryJob): void {
 		this.db.run(
 			"INSERT INTO jobs(id,state,body) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state, body=excluded.body",
@@ -492,11 +1035,7 @@ export class FactoryStore {
 				if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 100)
 					throw new Error("Invalid worker capacity");
 				const running = this.jobs("running");
-				if (
-					running.length >= capacity ||
-					running.some((job) => job.key.projectId === key.projectId)
-				)
-					return null;
+				if (running.length >= capacity) return null;
 				// An answered job must be readmitted by the project scheduler.
 				const parent = this.linkedTask(key);
 				if (parent && parent.state !== "running") return null;
@@ -533,21 +1072,51 @@ export class FactoryStore {
 	private syncTask(key: RepoRunKey, state: TaskState, now: number): void {
 		const task = this.linkedTask(key);
 		if (!task) return;
+		if (!task.repoPlan) {
+			this.saveTask({
+				...task,
+				state,
+				waitingReason:
+					state === "waiting"
+						? "decision"
+						: state === "blocked"
+							? "blocker"
+							: undefined,
+			});
+			this.event(
+				now,
+				{ projectId: key.projectId, taskId: key.taskId },
+				`task.${state}`,
+				"Task state updated from its job",
+			);
+			return;
+		}
+		const children = this.jobsForTask(task.id);
+		const next = children.some((child) =>
+			["failed", "blocked", "cancelled"].includes(child.state),
+		)
+			? "blocked"
+			: children.length > 0 &&
+					children.every((child) => child.state === "completed")
+				? "completed"
+				: children.some((child) => child.state === "waiting")
+					? "waiting"
+					: "running";
 		this.saveTask({
 			...task,
-			state,
+			state: next,
 			waitingReason:
-				state === "waiting"
+				next === "waiting"
 					? "decision"
-					: state === "blocked"
+					: next === "blocked"
 						? "blocker"
 						: undefined,
 		});
 		this.event(
 			now,
 			{ projectId: key.projectId, taskId: key.taskId },
-			`task.${state}`,
-			"Task state updated from its job",
+			`task.${next}`,
+			"Task state updated from its repository children",
 		);
 	}
 	private fenced(key: RepoRunKey, version: number): FactoryJob {
@@ -929,12 +1498,14 @@ export class FactoryStore {
 		if (
 			input.kind === "clarification"
 				? !validQuestions(input.payload.questions)
-				: input.kind !== "permission" ||
-					(input.payload.operation === "dependency-access"
-						? !/^[a-z0-9.-]{1,253}$/.test(input.payload.scope.registry)
-						: input.payload.operation !== "add_one_retry" ||
-							!input.scope.jobId ||
-							input.payload.scope.jobId !== input.scope.jobId)
+				: input.kind === "release"
+					? !this.validReleaseDecision(input)
+					: input.kind !== "permission" ||
+						(input.payload.operation === "dependency-access"
+							? !/^[a-z0-9.-]{1,253}$/.test(input.payload.scope.registry)
+							: input.payload.operation !== "add_one_retry" ||
+								!input.scope.jobId ||
+								input.payload.scope.jobId !== input.scope.jobId)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -976,9 +1547,48 @@ export class FactoryStore {
 		this.event(now, input.scope, "decision.opened", "Decision requested");
 		return request;
 	}
-	openDecision(input: DecisionInput): DecisionRequest {
+	private validReleaseDecision(
+		input: Extract<DecisionInput, { kind: "release" }>,
+	): boolean {
+		const payload = input.payload;
+		const task = this.getTask(input.scope.taskId);
+		const packet = payload && this.getReviewPacket(payload.packetId);
+		return Boolean(
+			input.requester.role === "coordinator" &&
+				task &&
+				packet &&
+				!input.scope.jobId &&
+				!input.scope.repoId &&
+				!input.checkpointId &&
+				task.projectId === input.scope.projectId &&
+				packet.taskId === task.id &&
+				packet.version === payload.packetVersion &&
+				this.isCurrentReviewPacket(packet) &&
+				/^[a-f0-9]{64}$/.test(payload.policyFingerprint) &&
+				payload.previousRun ===
+					(this.latestReleaseRun(task.id)?.requestId ?? null) &&
+				Array.isArray(payload.actions) &&
+				payload.actions.length > 0 &&
+				payload.actions.length <= 40 &&
+				payload.actions.every(
+					(action, index) =>
+						action &&
+						action.order === index + 1 &&
+						(action.operation === "merge" || action.operation === "deploy") &&
+						typeof action.target === "string" &&
+						action.target.length > 0 &&
+						action.target.length <= 256 &&
+						isCommitSha(action.candidate?.headSha) &&
+						isCommitSha(action.candidate?.baseSha) &&
+						packet.candidateSet.some((candidate) =>
+							sameCandidate(candidate, action.candidate),
+						),
+				),
+		);
+	}
+	openDecision(input: DecisionInput, now = Date.now()): DecisionRequest {
 		return this.db
-			.transaction(() => this.insertDecision(input, Date.now()))
+			.transaction(() => this.insertDecision(input, now))
 			.immediate();
 	}
 	getDecision(id: string): DecisionRequest | undefined {
@@ -1024,6 +1634,12 @@ export class FactoryStore {
 						: decision?.action !== "approve" && decision?.action !== "deny"
 				)
 					throw new Error("Invalid decision transition");
+				if (
+					request.kind === "release" &&
+					decision.action === "approve" &&
+					!this.validReleaseDecision(request)
+				)
+					throw new Error("Stale release packet or scope");
 				const normalized =
 					decision.action === "answer"
 						? {

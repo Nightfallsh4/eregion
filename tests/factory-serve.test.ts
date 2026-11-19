@@ -89,6 +89,43 @@ test("portfolio enrollments cannot share paths or escape their project charter",
 	}
 });
 
+test("release enrollment requires charter permission and keeps credentials outside worker roots", () => {
+	const f = fixture();
+	try {
+		const credentialsFile = join(f.dir, "github.json");
+		writeFileSync(credentialsFile, "{}", { mode: 0o600 });
+		const release = {
+			credentialsFile,
+			targets: [
+				{
+					projectId: "alpha",
+					repoId: "app",
+					owner: "org",
+					repository: "app",
+					baseRef: "refs/heads/main",
+					merge: true,
+				},
+			],
+		};
+		const save = () =>
+			writeFileSync(f.file, JSON.stringify({ ...f.config, release }));
+		save();
+		expect(() => loadFactoryConfig(f.file)).toThrow(/charter/);
+		f.config.projects[0].actions.push("merge");
+		save();
+		expect(loadFactoryConfig(f.file).release?.targets[0].merge).toBe(true);
+		release.credentialsFile = join(
+			f.config.repos[0].workspaceRoot,
+			"github.json",
+		);
+		writeFileSync(release.credentialsFile, "{}", { mode: 0o600 });
+		save();
+		expect(() => loadFactoryConfig(f.file)).toThrow(/outside worker roots/);
+	} finally {
+		f.cleanup();
+	}
+});
+
 async function eventually<T>(read: () => T | undefined): Promise<T> {
 	for (let attempt = 0; attempt < 100; attempt++) {
 		const result = read();

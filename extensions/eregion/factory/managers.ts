@@ -4,10 +4,13 @@ import type {
 	DecisionRequest,
 	DecisionScope,
 	RequestId,
+	RepoPlan,
+	ParentTask,
 	Task,
 	TaskId,
 } from "./contracts.js";
 import type { ProjectRegistry } from "./projects.js";
+import type { RepoPlanService } from "./repo-plan.js";
 import type { FactoryStore } from "./store.js";
 
 export type TriageProposal =
@@ -47,6 +50,7 @@ export interface ManagerServiceOptions {
 	store: FactoryStore;
 	registry: ProjectRegistry;
 	provider: ManagerProvider;
+	repoPlans?: RepoPlanService;
 	now?: () => number;
 }
 
@@ -99,6 +103,16 @@ export class ManagerService {
 		if (!this.isRecommendation(proposal))
 			throw new Error("First Mate cannot select a workflow");
 		return proposal;
+	}
+
+	attachRepoPlan(
+		taskId: TaskId,
+		plan: RepoPlan,
+		actor: AuthenticatedActor,
+	): ParentTask {
+		if (!this.options.repoPlans)
+			throw new Error("Repository planning is not configured");
+		return this.options.repoPlans.attachRepoPlan(taskId, plan, actor);
 	}
 
 	requestDecision(

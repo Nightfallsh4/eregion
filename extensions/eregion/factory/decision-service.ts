@@ -17,6 +17,19 @@ export function requestDecision(
 	return service.requestDecision(input, actor);
 }
 
+export function allowsDecisionScope(
+	request: DecisionRequest,
+	allowsScope: (scope: DecisionScope) => boolean,
+): boolean {
+	return (
+		allowsScope(request.scope) &&
+		(request.kind !== "release" ||
+			request.payload.actions.every(({ candidate }) =>
+				allowsScope({ ...request.scope, repoId: candidate.repoId }),
+			))
+	);
+}
+
 /** Resolve only the stored scope, never an actor or scope from the browser. */
 export function resolveOperatorDecision(
 	store: FactoryStore,
@@ -28,7 +41,7 @@ export function resolveOperatorDecision(
 	now = Date.now(),
 ): DecisionRequest {
 	const request = store.getDecision(requestId);
-	if (!request || !allowsScope(request.scope))
+	if (!request || !allowsDecisionScope(request, allowsScope))
 		throw new Error("Unknown decision in this enrollment");
 	return store.resolveDecision(
 		{ requestId, version, decision, scope: request.scope },

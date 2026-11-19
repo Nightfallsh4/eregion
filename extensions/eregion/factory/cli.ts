@@ -33,6 +33,9 @@ import { startDashboard } from "./http.js";
 import { createFactoryDashboard } from "./dashboard.js";
 import { resolveOperatorDecision } from "./decision-service.js";
 import { createScheduler } from "./scheduler.js";
+import type { ForgeTarget } from "./forge.js";
+import { GitHubForge, type GitHubTokens } from "./github.js";
+import { ReleaseService } from "./release.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
 import {
 	safeComponent,
@@ -50,6 +53,7 @@ export interface FactoryConfig {
 	model?: string;
 	projectRegistry?: ProjectRegistry;
 	dashboard?: { secret: string; port: number };
+	release?: { targets: ForgeTarget[]; credentialsFile: string };
 }
 function text(value: unknown, label: string, max: number): string {
 	if (
@@ -86,6 +90,87 @@ function enrollment(value: unknown): EnrolledRepo {
 		qualityProfile: parsePinnedQuality(repo.qualityProfile),
 		worktrunkPolicy: "hooks-disabled",
 	};
+}
+
+function releaseEnrollment(
+	value: unknown,
+	config: FactoryConfig,
+): NonNullable<FactoryConfig["release"]> {
+	const input = record(value);
+	const credentialsFile = safeMountPath(
+		text(input.credentialsFile, "release credentials path", 4096),
+	);
+	const repos = config.repos ?? [config.repo];
+	const workerRoots = [
+		config.stateDir,
+		...repos.flatMap(({ clonePath, workspaceRoot }) => [
+			clonePath,
+			workspaceRoot,
+		]),
+	];
+	if (
+		!config.projectRegistry ||
+		!config.dashboard ||
+		workerRoots.some(
+			(root) =>
+				credentialsFile === root || credentialsFile.startsWith(`${root}/`),
+		) ||
+		!Array.isArray(input.targets) ||
+		input.targets.length < 1 ||
+		input.targets.length > 100
+	)
+		throw new Error(
+			"Release requires an owner charter, dashboard and credentials outside worker roots",
+		);
+	assertPrivate(credentialsFile, "file");
+	const targets = input.targets.map((value: unknown): ForgeTarget => {
+		const target = record(value);
+		const projectId = component(target.projectId);
+		const repoId = component(target.repoId);
+		const repo = repos.find(
+			(repo) => repo.projectId === projectId && repo.repoId === repoId,
+		);
+		const charter = config.projectRegistry?.project(projectId);
+		const deployments = target.deployments ?? [];
+		const { publishDrafts = false, merge = false } = target;
+		if (
+			!repo ||
+			!charter?.repos.some(({ id }) => id === repoId) ||
+			typeof publishDrafts !== "boolean" ||
+			typeof merge !== "boolean" ||
+			!Array.isArray(deployments) ||
+			deployments.length > 20 ||
+			(publishDrafts && !charter.actions.includes("publish-draft")) ||
+			(merge && !charter.actions.includes("merge")) ||
+			(deployments.length && !charter.actions.includes("deploy"))
+		)
+			throw new Error(
+				"Release target exceeds its project charter or worker enrollment",
+			);
+		return {
+			projectId,
+			repoId,
+			owner: text(target.owner, "GitHub owner", 100),
+			repository: text(target.repository, "GitHub repository", 100),
+			baseRef: text(target.baseRef, "release base ref", 256),
+			publishDrafts,
+			merge,
+			deployments: deployments.map((item: unknown) => {
+				const entry = record(item);
+				return {
+					environment: text(entry.environment, "deployment environment", 100),
+					workflow: text(entry.workflow, "deployment workflow", 100),
+					ref: text(entry.ref, "deployment workflow branch", 200),
+					workflowRefSha: text(
+						entry.workflowRefSha,
+						"deployment workflow SHA",
+						64,
+					),
+				};
+			}),
+		};
+	});
+	return { targets, credentialsFile };
 }
 
 export function loadFactoryConfig(path: string): FactoryConfig {
@@ -186,6 +271,8 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 		assertPrivate(repo.clonePath, "directory");
 		assertPrivate(repo.workspaceRoot, "directory");
 	}
+	if (input.release !== undefined)
+		config.release = releaseEnrollment(input.release, config);
 	return config;
 }
 
@@ -694,6 +781,44 @@ async function serve(
 				};
 			},
 		});
+	const release =
+		config.release &&
+		(() => {
+			const { credentialsFile, targets } = config.release;
+			const projects = record(privateJson(credentialsFile).projects);
+			const credentials = new Map<string, GitHubTokens>();
+			for (const target of targets) {
+				const raw = record(projects[target.projectId]);
+				const token = (kind: string) =>
+					raw[kind] === undefined
+						? undefined
+						: text(raw[kind], `GitHub ${kind} credential`, 4096);
+				const tokens = {
+					read: text(raw.read, "GitHub read credential", 4096),
+					draft: token("draft"),
+					merge: token("merge"),
+					deploy: token("deploy"),
+				};
+				if (
+					(target.publishDrafts && !tokens.draft) ||
+					(target.merge && !tokens.merge) ||
+					(target.deployments.length && !tokens.deploy)
+				)
+					throw new Error(
+						"Missing scoped GitHub credential for an enrolled operation",
+					);
+				credentials.set(target.projectId, tokens);
+			}
+			const forge = new GitHubForge({
+				tokens: (target) => credentials.get(target.projectId),
+			});
+			return new ReleaseService({
+				store,
+				forge,
+				targets,
+				operatorId: config.operatorId,
+			});
+		})();
 	const controller = new AbortController();
 	const stop = () => controller.abort();
 	process.on("SIGINT", stop);
@@ -708,6 +833,7 @@ async function serve(
 						secret: config.dashboard.secret,
 						store,
 						tasks,
+						release,
 						actor: { id: config.operatorId, role: "operator" },
 						allowsScope: (scope) => allowsScope(config, scope),
 					}),

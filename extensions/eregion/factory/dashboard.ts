@@ -5,8 +5,15 @@ import type {
 	DecisionRequest,
 	DecisionScope,
 	FactoryJob,
+	ReviewPacket,
+	ReleaseAction,
 } from "./contracts.js";
-import { resolveOperatorDecision } from "./decision-service.js";
+import {
+	allowsDecisionScope,
+	resolveOperatorDecision,
+} from "./decision-service.js";
+import type { ReleaseOutcome } from "./forge.js";
+import type { ReleaseService } from "./release.js";
 import type { FactoryStore } from "./store.js";
 import type { TaskService } from "./tasks.js";
 
@@ -28,6 +35,18 @@ export interface DashboardSnapshot {
 		title?: unknown;
 		state?: unknown;
 		jobs?: ReturnType<typeof jobSummary>[];
+		packet?: Pick<
+			ReviewPacket,
+			| "packetId"
+			| "version"
+			| "candidateSet"
+			| "acceptance"
+			| "linkedPrs"
+			| "evidence"
+			| "rolloutNotes"
+			| "recoveryNotes"
+		> & { stale: boolean };
+		releases?: ReleaseOutcome[];
 	}>;
 	events: Array<{ cursor?: unknown; summary?: unknown }>;
 	requests?: DecisionRequest[];
@@ -37,6 +56,12 @@ export interface DashboardServices {
 	snapshot: () => DashboardSnapshot;
 	submitTask?: (input: Record<string, unknown>) => unknown;
 	requestQuestion?: (input: Record<string, unknown>) => unknown;
+	applyRelease?: (requestId: string) => Promise<ReleaseOutcome>;
+	publishDrafts?: (packetId: string) => Promise<unknown>;
+	requestRelease?: (
+		packetId: string,
+		actions: ReleaseAction[],
+	) => DecisionRequest;
 	resolveRequest?: (
 		requestId: string,
 		version: number,
@@ -47,10 +72,25 @@ export function createFactoryDashboard(options: {
 	secret: string;
 	store: FactoryStore;
 	tasks?: TaskService;
+	release?: ReleaseService;
 	actor: AuthenticatedActor;
 	allowsScope: (scope: DecisionScope) => boolean;
 }): DashboardServices {
-	const { store, tasks, actor, allowsScope } = options;
+	const { store, tasks, actor, allowsScope, release } = options;
+	const authorizePacket = (packetId: string) => {
+		const packet = store.getReviewPacket(packetId);
+		const task = packet && store.getTask(packet.taskId);
+		if (
+			actor.role !== "operator" ||
+			!task ||
+			!packet ||
+			!allowsScope({ projectId: task.projectId, taskId: task.id }) ||
+			!packet.candidateSet.every(({ repoId }) =>
+				allowsScope({ projectId: task.projectId, taskId: task.id, repoId }),
+			)
+		)
+			throw new Error("Unknown review packet in this enrollment");
+	};
 	return {
 		secret: options.secret,
 		snapshot: () => {
@@ -72,6 +112,10 @@ export function createFactoryDashboard(options: {
 					const entries = jobs.get(key) ?? [];
 					jobs.delete(key);
 					const { id, projectId, title, state, waitingReason } = task;
+					const packet = store.latestReviewPacket(task.id);
+					const canViewPacket = packet?.candidateSet.every(({ repoId }) =>
+						allowsScope({ projectId, taskId: id, repoId }),
+					);
 					return {
 						id,
 						projectId,
@@ -79,6 +123,21 @@ export function createFactoryDashboard(options: {
 						state,
 						waitingReason,
 						jobs: entries.map(jobSummary),
+						packet:
+							packet && canViewPacket
+								? { ...packet, stale: !store.isCurrentReviewPacket(packet) }
+								: undefined,
+						releases: store
+							.releaseRuns(id)
+							.flatMap(
+								({ requestId, status, applied, reason, uncertainOrder }) => {
+									const request = store.getDecision(requestId);
+									return request?.assignee === actor.id &&
+										allowsDecisionScope(request, allowsScope)
+										? [{ requestId, status, applied, reason, uncertainOrder }]
+										: [];
+								},
+							),
 					};
 				});
 			// Legacy CLI invocations predate the tasks table.
@@ -91,6 +150,8 @@ export function createFactoryDashboard(options: {
 					state: job.state,
 					waitingReason: undefined,
 					jobs: entries.map(jobSummary),
+					packet: undefined,
+					releases: [],
 				});
 			}
 			return {
@@ -102,7 +163,8 @@ export function createFactoryDashboard(options: {
 					.decisions()
 					.filter(
 						(request) =>
-							request.assignee === actor.id && allowsScope(request.scope),
+							request.assignee === actor.id &&
+							allowsDecisionScope(request, allowsScope),
 					),
 			};
 		},
@@ -115,6 +177,32 @@ export function createFactoryDashboard(options: {
 					request: input.request as string,
 					source: { kind: "manual", externalId: randomUUID() },
 				})),
+		publishDrafts:
+			release &&
+			((id) => {
+				authorizePacket(id);
+				return release.publishDrafts(id);
+			}),
+		requestRelease:
+			release &&
+			((id, actions) => {
+				authorizePacket(id);
+				return release.requestRelease(id, actions);
+			}),
+		applyRelease:
+			release &&
+			((id) => {
+				const request = store.getDecision(id);
+				if (
+					actor.role !== "operator" ||
+					request?.kind !== "release" ||
+					request.assignee !== actor.id ||
+					!allowsDecisionScope(request, allowsScope)
+				)
+					throw new Error("Unknown release in this enrollment");
+				authorizePacket(request.payload.packetId);
+				return release.applyApprovedRelease(id);
+			}),
 		resolveRequest: (id, version, decision) =>
 			resolveOperatorDecision(
 				store,
@@ -174,21 +262,41 @@ function decisionForm(request: DecisionRequest): string {
 	return `<form method="post" action="${action}"><input type="hidden" name="version" value="${request.version}">${fields}</form>`;
 }
 
-function portfolioPage(snapshot: DashboardSnapshot): Response {
+function releaseSummary(task: DashboardSnapshot["tasks"][number]): string {
+	const packet = task.packet;
+	const review = packet
+		? `<p>Packet ${escapeHtml(packet.packetId)} v${packet.version}${packet.stale ? " (stale)" : ""}: ${escapeHtml(packet.acceptance.scenario)} — ${escapeHtml(packet.evidence.result)}</p><ul>${packet.candidateSet.map((candidate) => `<li>${escapeHtml(candidate.repoId)}: head ${escapeHtml(candidate.headSha)} · base ${escapeHtml(candidate.baseSha)}</li>`).join("")}</ul><ul>${packet.linkedPrs.map((pr) => `<li>${escapeHtml(pr.repoId)}: ${escapeHtml(pr.url)}</li>`).join("")}</ul>`
+		: "";
+	const releases = task.releases
+		?.map(
+			(release) =>
+				`<li>${escapeHtml(release.status)}: ${escapeHtml(release.reason)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}<pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></li>`,
+		)
+		.join("");
+	return review + (releases ? `<ul>${releases}</ul>` : "");
+}
+
+function portfolioPage(
+	snapshot: DashboardSnapshot,
+	canApply: boolean,
+): Response {
 	const tasks = snapshot.tasks
 		.map(
 			(task) =>
-				`<li>${escapeHtml(task.title)}${task.state ? ` — ${escapeHtml(task.state)}` : ""}${task.jobs?.length ? `<ul>${task.jobs.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)}${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}</li>`).join("")}</ul>` : ""}</li>`,
+				`<li>${escapeHtml(task.title)}${task.state ? ` — ${escapeHtml(task.state)}` : ""}${task.jobs?.length ? `<ul>${task.jobs.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)}${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}</li>`).join("")}</ul>` : ""}${releaseSummary(task)}</li>`,
 		)
 		.join("");
 	const requests = snapshot.requests
 		?.filter(
 			(request) =>
-				request.status === "pending" && request.expiresAt > Date.now(),
+				(request.status === "pending" && request.expiresAt > Date.now()) ||
+				(canApply &&
+					request.kind === "release" &&
+					request.resolution?.decision.action === "approve"),
 		)
 		.map(
 			(request) =>
-				`<li><p>${escapeHtml(request.kind)}: ${escapeHtml(request.reason)} · ${escapeHtml(request.requester.role)} (${escapeHtml(request.requester.id)}) · version ${request.version}</p><p>Scope: ${escapeHtml(JSON.stringify(request.scope))}</p>${request.kind === "permission" ? `<p>${escapeHtml(JSON.stringify(request.payload))}</p>` : ""}${decisionForm(request)}</li>`,
+				`<li><p>${escapeHtml(request.kind)}: ${escapeHtml(request.reason)} · ${escapeHtml(request.requester.role)} (${escapeHtml(request.requester.id)}) · version ${request.version}</p><p>Scope: ${escapeHtml(JSON.stringify(request.scope))}</p>${request.kind === "clarification" ? "" : `<pre>${escapeHtml(JSON.stringify(request.payload, null, 2))}</pre>`}${request.status === "pending" ? decisionForm(request) : `<form method="post" action="/api/requests/${encodeURIComponent(request.requestId)}/apply-release"><button>Apply approved release or reconcile</button></form>`}</li>`,
 		)
 		.join("");
 	return page(
@@ -352,6 +460,49 @@ export function createDashboardHandler(
 				});
 			}
 		}
+		const packetAction = /^\/api\/packets\/([^/]+)\/(drafts|release)$/.exec(
+			url.pathname,
+		);
+		if (packetAction && request.method === "POST") {
+			const [, packetId, action] = packetAction;
+			try {
+				if (action === "drafts" && services.publishDrafts)
+					return json(await services.publishDrafts(packetId));
+				if (action === "release" && services.requestRelease) {
+					const body = (await request.json().catch(() => null)) as {
+						actions?: unknown;
+					} | null;
+					if (!Array.isArray(body?.actions))
+						return new Response("Invalid actions", { status: 400 });
+					return json(services.requestRelease(packetId, body.actions), 201);
+				}
+				return new Response("Not implemented", { status: 501 });
+			} catch {
+				return new Response("Review operation not authorized or not current", {
+					status: 409,
+				});
+			}
+		}
+		const release = /^\/api\/requests\/([^/]+)\/apply-release$/.exec(
+			url.pathname,
+		);
+		if (release && request.method === "POST") {
+			if (!services.applyRelease)
+				return new Response("Not implemented", { status: 501 });
+			try {
+				const result = await services.applyRelease(release[1]);
+				return form
+					? new Response(null, {
+							status: 303,
+							headers: { location: "/", "cache-control": "no-store" },
+						})
+					: json(result);
+			} catch {
+				return new Response("Release not authorized or not current", {
+					status: 409,
+				});
+			}
+		}
 		if (url.pathname === "/api/events" && request.method === "GET") {
 			const after = Number(url.searchParams.get("after") ?? "0");
 			return json({
@@ -361,7 +512,7 @@ export function createDashboardHandler(
 			});
 		}
 		if (url.pathname === "/" && request.method === "GET")
-			return portfolioPage(snapshot);
+			return portfolioPage(snapshot, Boolean(services.applyRelease));
 		return new Response("Not found", { status: 404 });
 	};
 }
