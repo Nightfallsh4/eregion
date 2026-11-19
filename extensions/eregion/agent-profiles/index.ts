@@ -66,7 +66,7 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 	});
 	pi.on("mcp_servers_change", () => applyTools());
 
-	const completions = () => [...(resolved?.profiles.keys() || [])].sort().map((name) => ({ value: name, label: name, description: resolved?.profiles.get(name)?.source }));
+	const completions = (prefix = "") => [...(resolved?.profiles.keys() || [])].filter((name) => name.startsWith(prefix.trim())).sort().map((name) => ({ value: name, label: name, description: resolved?.profiles.get(name)?.source }));
 	const switchHandler = async (args: string, ctx: any) => {
 		const name = args.trim();
 		if (!name || !switchProfile(name, ctx)) ctx.ui?.notify?.(`Unknown agent profile: ${name || "(missing name)"}`, "warning");

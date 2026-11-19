@@ -106,6 +106,13 @@ test("package entrypoint reserves agent-profiles under the collision policy", (t
 	assert.ok(!missingPackageExtensionNames(root).includes("agent-profiles"));
 });
 
+test("profile completions narrow results to the requested prefix", async () => {
+	const pi = fakePi();
+	registerAgentProfiles(pi as never);
+	await pi.handlers.get("session_start")![0]({}, { cwd: process.cwd(), ui: { setStatus() {} }, sessionManager: { getBranch: () => [] } });
+	assert.deepEqual(pi.commands.get("swa").getArgumentCompletions("b").map((item: { value: string }) => item.value), ["brainstormer", "builder"]);
+});
+
 test("a get-docs child activates its assigned direct MCP tools even with an explicit generic tools list", async () => {
 	const pi = fakePi();
 	let active = ["read"];
