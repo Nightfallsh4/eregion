@@ -6,17 +6,20 @@ import { RUNS_DIR } from "../one-for-all/constants.js";
 import {
 	type AuthenticatedActor,
 	type DraftPr,
+	type Decision,
 	type DecisionInput,
 	type DecisionRequest,
 	type DecisionResolution,
 	type DecisionScope,
 	type FactoryEvent,
 	type FactoryJob,
+	type IntakeOutcome,
 	type JobLease,
 	type Liveness,
 	type ProcessIdentity,
 	type RepoPlan,
 	type RepoRunKey,
+	type SourceStatus,
 	type ParentTask,
 	type ReviewPacket,
 	type Task,
@@ -36,7 +39,23 @@ import {
 	sameCandidateSet,
 } from "./forge.js";
 
-export const FACTORY_SCHEMA = 7;
+import {
+	checkSourceBudget,
+	type SourceDiscard,
+	sourceReasons,
+	SOURCE_RATE_WINDOW_MS,
+	SOURCE_RECEIPT_RETENTION_MS,
+} from "./source-budget.js";
+import {
+	designDigest,
+	sameDesign,
+	validDesignScope,
+	MAX_DESIGN_BYTES,
+} from "./design.js";
+import { isDesignWorkflow, isReviewWorkflow } from "./workflow-policy.js";
+import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
+
+export const FACTORY_SCHEMA = 8;
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -83,6 +102,15 @@ const releaseMigration = `
  CREATE TABLE release_effects (key TEXT PRIMARY KEY, request TEXT NOT NULL);
 `;
 
+const sourceMigration = `
+ CREATE TABLE source_receipts (source TEXT NOT NULL, delivery TEXT NOT NULL, task TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY(source,delivery));
+ CREATE INDEX source_receipts_by_time ON source_receipts(received);
+ CREATE INDEX source_receipts_by_rate ON source_receipts(source,received);
+ CREATE INDEX tasks_by_project_source ON tasks(project,source_kind,state);
+ CREATE TABLE source_stats (source TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, ignored INTEGER NOT NULL DEFAULT 0, discardedPaused INTEGER NOT NULL DEFAULT 0, rateLimited INTEGER NOT NULL DEFAULT 0, backlogFull INTEGER NOT NULL DEFAULT 0, archivedReceipts INTEGER NOT NULL DEFAULT 0, lastReason TEXT);
+ CREATE TABLE project_admissions (project TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
+`;
+
 export interface TaskJobSpec {
 	repoId: string;
 	options: NonNullable<FactoryJob["options"]>;
@@ -98,6 +126,8 @@ function matchesEnrollment(
 		job.key.projectId === task.projectId &&
 		job.key.taskId === task.id &&
 		job.key.repoId === spec.repoId &&
+		(job.options?.workflow ?? "pbt-interactive") ===
+			(spec.options.workflow ?? "pbt-interactive") &&
 		job.configFingerprint === spec.configFingerprint
 	);
 }
@@ -107,6 +137,7 @@ export const JOB_ARTIFACTS = [
 	"result.json",
 	"result.tmp",
 	"worker.log",
+	REVIEW_BUNDLE,
 ] as const;
 export const ENGINE_ARTIFACTS = [
 	"state.json",
@@ -116,6 +147,9 @@ export const ENGINE_ARTIFACTS = [
 	"build.jsonl",
 	"test.jsonl",
 	"get-docs.jsonl",
+	"design-state.json",
+	"design.jsonl",
+	"review.jsonl",
 ] as const;
 export type ArtifactHold = "pin" | "recovery" | "decision-evidence";
 export type ArtifactLocator =
@@ -124,7 +158,8 @@ export type ArtifactLocator =
 			attempt: number;
 			relativePath: (typeof JOB_ARTIFACTS)[number];
 	  }
-	| { kind: "engine"; relativePath: (typeof ENGINE_ARTIFACTS)[number] };
+	| { kind: "engine"; relativePath: (typeof ENGINE_ARTIFACTS)[number] }
+	| { kind: "design"; relativePath: "index.html" };
 export interface ArtifactObservation {
 	bytes: number;
 	inode: string;
@@ -224,6 +259,8 @@ export class FactoryStore {
 					db.exec(`${reviewMigration} PRAGMA user_version=6;`);
 				if (user_version < 7)
 					db.exec(`${releaseMigration} PRAGMA user_version=7;`);
+				if (user_version < 8)
+					db.exec(`${sourceMigration} PRAGMA user_version=8;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -240,10 +277,12 @@ export class FactoryStore {
 		scope: DecisionScope,
 		type: string,
 		summary: string,
-	): void {
-		this.db.run(
-			"INSERT INTO events(timestamp,scope,type,summary) VALUES (?,?,?,?)",
-			[timestamp, JSON.stringify(scope), type, summary],
+	): number {
+		return Number(
+			this.db.run(
+				"INSERT INTO events(timestamp,scope,type,summary) VALUES (?,?,?,?)",
+				[timestamp, JSON.stringify(scope), type, summary],
+			).lastInsertRowid,
 		);
 	}
 	eventsAfter(cursor: number, limit: number): FactoryEvent[] {
@@ -381,6 +420,135 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	sourceStatus(sourceId: string): SourceStatus {
+		const stats = this.db
+			.query<
+				Omit<SourceStatus, "sourceId" | "paused" | "lastReason"> & {
+					paused: number;
+					lastReason: string | null;
+				},
+				[string]
+			>(
+				"SELECT paused, ignored, discardedPaused, rateLimited, backlogFull, archivedReceipts, lastReason FROM source_stats WHERE source=?",
+			)
+			.get(sourceId);
+		return {
+			sourceId,
+			ignored: 0,
+			discardedPaused: 0,
+			rateLimited: 0,
+			backlogFull: 0,
+			archivedReceipts: 0,
+			...stats,
+			paused: Boolean(stats?.paused),
+			lastReason: stats?.lastReason ?? undefined,
+		};
+	}
+	setSourcePaused(sourceId: string, paused: boolean): SourceStatus {
+		return this.db
+			.transaction(() => {
+				this.db.run(
+					"INSERT INTO source_stats(source,paused) VALUES (?,?) ON CONFLICT(source) DO UPDATE SET paused=excluded.paused",
+					[sourceId, Number(paused)],
+				);
+				// A paused source must not hold a parent slot if its worker has not yet leased it.
+				if (paused) {
+					for (const task of this.tasks("running")) {
+						if (
+							"sourceId" in task.source &&
+							task.source.sourceId === sourceId &&
+							this.jobsForTask(task.id).every((job) => job.state === "queued")
+						)
+							this.saveTask({
+								...task,
+								state: "queued",
+								version: task.version + 1,
+							});
+					}
+				}
+				return this.sourceStatus(sourceId);
+			})
+			.immediate();
+	}
+	recordSourceDiscard(sourceId: string, reason: SourceDiscard): void {
+		const column = {
+			ignored: "ignored",
+			paused: "discardedPaused",
+			"rate-limited": "rateLimited",
+			"backlog-full": "backlogFull",
+		}[reason];
+		this.db.run(
+			`INSERT INTO source_stats(source,${column},lastReason) VALUES (?,1,?) ON CONFLICT(source) DO UPDATE SET ${column}=${column}+1,lastReason=excluded.lastReason`,
+			[sourceId, sourceReasons[reason]],
+		);
+	}
+	projectAdmissions(): Map<string, number> {
+		return new Map(
+			this.db
+				.query<{ project: string; cursor: number }, []>(
+					"SELECT project,cursor FROM project_admissions",
+				)
+				.all()
+				.map(({ project, cursor }) => [project, cursor]),
+		);
+	}
+	admitSourceTask(
+		task: Task,
+		delivery: string,
+		now: number,
+		rate: number,
+		backlog: number,
+	): IntakeOutcome {
+		const { source } = task;
+		if (!("sourceId" in source)) throw new Error("Expected an external task");
+		return this.db
+			.transaction((): IntakeOutcome => {
+				const receipt = this.db
+					.query<{ task: string }, [string, string]>(
+						"SELECT task FROM source_receipts WHERE source=? AND delivery=?",
+					)
+					.get(source.sourceId, delivery);
+				if (receipt) return { outcome: "duplicate", taskId: receipt.task };
+				const existing = this.db
+					.query<{ id: string }, [string, string, string]>(
+						"SELECT id FROM tasks WHERE project=? AND source_kind=? AND source_external=?",
+					)
+					.get(task.projectId, source.kind, source.externalId);
+				if (existing) return { outcome: "duplicate", taskId: existing.id };
+				const recent =
+					this.db
+						.query<{ count: number }, [string, number]>(
+							"SELECT count(*) AS count FROM source_receipts WHERE source=? AND received>?",
+						)
+						.get(source.sourceId, now - SOURCE_RATE_WINDOW_MS)?.count ?? 0;
+				const open =
+					this.db
+						.query<{ count: number }, [string]>(
+							`SELECT count(*) AS count FROM tasks WHERE project=? AND source_kind IN ('github','support','monitoring') AND state NOT IN ('completed','failed','cancelled','released')`,
+						)
+						.get(task.projectId)?.count ?? 0;
+				const limited = checkSourceBudget({
+					paused: this.sourceStatus(source.sourceId).paused,
+					recent,
+					rate,
+					open,
+					backlog,
+				});
+				if (limited) {
+					this.recordSourceDiscard(source.sourceId, limited.outcome);
+					return limited;
+				}
+				this.submitTask(task, now);
+				this.db.run("INSERT INTO source_receipts VALUES (?,?,?,?)", [
+					source.sourceId,
+					delivery,
+					task.id,
+					now,
+				]);
+				return { outcome: "queued", taskId: task.id };
+			})
+			.immediate();
+	}
 	/** Recheck admissions that survived shutdown before the worker obtained a lease. */
 	revalidateTaskAdmissions(
 		prepareJob: (task: Task) => TaskJobSpec | null,
@@ -425,7 +593,13 @@ export class FactoryStore {
 				if (!Number.isSafeInteger(capacity) || capacity < 1)
 					throw new Error("Invalid scheduler capacity");
 				const task = this.getTask(id);
-				if (!task || task.state !== "queued") return null;
+				if (
+					!task ||
+					task.state !== "queued" ||
+					("sourceId" in task.source &&
+						this.sourceStatus(task.source.sourceId).paused)
+				)
+					return null;
 				const running =
 					this.db
 						.query<{ count: number }, []>(
@@ -479,7 +653,7 @@ export class FactoryStore {
 							now,
 							{ projectId: task.projectId, taskId: task.id },
 							"task.blocked",
-							"No current charter and matching PBT worker enrollment; inspect configuration",
+							"Project triage, source routing, or worker enrollment does not permit dispatch",
 						);
 						return null;
 					}
@@ -511,11 +685,15 @@ export class FactoryStore {
 					waitingReason: undefined,
 				};
 				this.saveTask(reserved);
-				this.event(
+				const cursor = this.event(
 					now,
 					{ projectId: task.projectId, taskId: task.id },
 					"task.reserved",
 					"Task execution slot reserved",
+				);
+				this.db.run(
+					"INSERT INTO project_admissions VALUES (?,?) ON CONFLICT(project) DO UPDATE SET cursor=excluded.cursor",
+					[task.projectId, cursor],
 				);
 				return reserved;
 			})
@@ -549,6 +727,21 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	cancelUnstartedTask(id: string, now: number): boolean {
+		return this.db
+			.transaction(() => {
+				const task = this.getTask(id);
+				if (
+					!task ||
+					!["queued", "blocked", "triage"].includes(task.state) ||
+					this.jobsForTask(id).length
+				)
+					return false;
+				this.setTaskState(id, "cancelled", now);
+				return true;
+			})
+			.immediate();
+	}
 	attachRepoPlan(
 		taskId: string,
 		plan: RepoPlan,
@@ -558,7 +751,12 @@ export class FactoryStore {
 		return this.db
 			.transaction(() => {
 				const task = this.getTask(taskId);
-				if (!task || task.repoPlan || task.state === "cancelled")
+				if (
+					!task ||
+					task.repoPlan ||
+					task.state === "cancelled" ||
+					"sourceId" in task.source
+				)
 					throw new Error("Task cannot accept a repository plan");
 				if (specs.length !== plan.jobs.length)
 					throw new Error("Repository plan enrollment mismatch");
@@ -662,6 +860,21 @@ export class FactoryStore {
 				revision > (this.packetVerificationRevision(prior.packetId) ?? 0))
 		);
 	}
+	private approvedReviewCandidates(packet: ReviewPacket): boolean {
+		return this.jobsForTask(packet.taskId).every(
+			(job) =>
+				!job.options?.workflow ||
+				!isReviewWorkflow(job.options.workflow) ||
+				(job.state === "completed" &&
+					Boolean(job.reviewCommitSha) &&
+					packet.candidateSet.some(
+						(candidate) =>
+							candidate.repoId === job.key.repoId &&
+							candidate.headSha === job.reviewCommitSha &&
+							candidate.baseSha === job.baseSha,
+					)),
+		);
+	}
 	saveReviewPacket(packet: ReviewPacket): ReviewPacket {
 		return this.db
 			.transaction(() => {
@@ -681,6 +894,7 @@ export class FactoryStore {
 					evidence?.result !== "passed" ||
 					JSON.stringify(evidence) !== JSON.stringify(packet.evidence) ||
 					!this.hasFreshVerificationForPacket(packet.taskId) ||
+					!this.approvedReviewCandidates(packet) ||
 					this.releaseRuns(task.id).some(({ status }) => status === "running")
 				)
 					throw new Error(
@@ -756,6 +970,7 @@ export class FactoryStore {
 			evidence?.result === "passed" &&
 			JSON.stringify(evidence) === JSON.stringify(packet.evidence) &&
 			sameCandidateSet(packet.candidateSet, evidence.revisions) &&
+			this.approvedReviewCandidates(packet) &&
 			packet.evidence.artifactIds.every((id) => {
 				const artifact = this.getArtifact(id);
 				return (
@@ -1024,6 +1239,22 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	blockUnstartedJob(key: RepoRunKey, now: number): void {
+		this.db
+			.transaction(() => {
+				const job = this.getJob(key);
+				if (job?.state !== "queued") return;
+				this.saveJob({ ...job, state: "blocked" });
+				this.syncTask(key, "blocked", now);
+				this.event(
+					now,
+					key,
+					"job.blocked",
+					"Worker isolation could not be verified before launch",
+				);
+			})
+			.immediate();
+	}
 	reserveJob(
 		key: RepoRunKey,
 		now: number,
@@ -1038,7 +1269,13 @@ export class FactoryStore {
 				if (running.length >= capacity) return null;
 				// An answered job must be readmitted by the project scheduler.
 				const parent = this.linkedTask(key);
-				if (parent && parent.state !== "running") return null;
+				if (
+					parent &&
+					(parent.state !== "running" ||
+						("sourceId" in parent.source &&
+							this.sourceStatus(parent.source.sourceId).paused))
+				)
+					return null;
 				const job = this.getJob(key) ?? {
 					key,
 					runId: randomUUID(),
@@ -1101,7 +1338,10 @@ export class FactoryStore {
 				? "completed"
 				: children.some((child) => child.state === "waiting")
 					? "waiting"
-					: "running";
+					: state === "queued" &&
+							!children.some((child) => child.state === "running")
+						? "queued"
+						: "running";
 		this.saveTask({
 			...task,
 			state: next,
@@ -1211,6 +1451,23 @@ export class FactoryStore {
 	): void {
 		if (job.cancelRequested) outcome = { status: "cancelled" };
 		if (outcome.status === "paused") {
+			const preview = "preview" in outcome ? outcome.preview : undefined;
+			if (
+				outcome.request.kind === "permission" &&
+				(!preview ||
+					!job.options?.workflow ||
+					!isDesignWorkflow(job.options.workflow) ||
+					!validDesignScope(preview.scope, job.key) ||
+					!sameDesign(preview.scope, outcome.request.payload.scope) ||
+					preview.scope.previewRevision !==
+						(job.designResponse?.previewRevision ?? 0) + 1 ||
+					job.designResponse?.action === "approve" ||
+					typeof preview.html !== "string" ||
+					!preview.html.trim() ||
+					Buffer.byteLength(preview.html) > MAX_DESIGN_BYTES ||
+					designDigest(preview.html) !== preview.scope.previewDigest)
+			)
+				throw new Error("Invalid or stale design checkpoint");
 			const request = this.insertDecision(
 				{
 					...outcome.request,
@@ -1218,7 +1475,9 @@ export class FactoryStore {
 					scope: job.key,
 					requester: { role: "coordinator", id: "factory" },
 					assignee,
-					reason: "Workflow clarification",
+					reason: preview
+						? "Approve, revise, or reject the exact design preview"
+						: "Workflow clarification",
 					expiresAt: now + 30 * 86_400_000,
 				},
 				now,
@@ -1230,21 +1489,40 @@ export class FactoryStore {
 				state: "waiting",
 				requestId: request.requestId,
 				response: undefined,
+				preview,
+				checkpointPhase: "phase" in outcome ? outcome.phase : undefined,
 			});
 			this.syncTask(job.key, "waiting", now);
 			this.event(
 				now,
 				job.key,
 				"job.waiting",
-				"Worker paused for clarification",
+				preview
+					? "Worker paused for design sign-off"
+					: "Worker paused for clarification",
 			);
 		} else {
+			const review =
+				job.options?.workflow && isReviewWorkflow(job.options.workflow);
+			const reviewCommitSha =
+				outcome.status === "completed" && review
+					? outcome.reviewCommitSha
+					: undefined;
+			if (
+				outcome.status === "completed" &&
+				review &&
+				!isCommitSha(reviewCommitSha)
+			)
+				outcome = { status: "failed" };
 			this.saveJob({
 				...job,
 				state: outcome.status,
 				terminalAt: now,
 				closed: true,
 				response: undefined,
+				preview: undefined,
+				reviewCommitSha:
+					outcome.status === "completed" ? reviewCommitSha : undefined,
 			});
 			this.syncTask(job.key, outcome.status, now);
 			this.event(
@@ -1321,13 +1599,19 @@ export class FactoryStore {
 			);
 		}
 		if (
-			locator.kind === "engine" &&
-			ENGINE_ARTIFACTS.includes(locator.relativePath) &&
+			((locator.kind === "engine" &&
+				ENGINE_ARTIFACTS.includes(locator.relativePath)) ||
+				(locator.kind === "design" && locator.relativePath === "index.html")) &&
 			job.workspace &&
 			job.workspace.path === resolve(job.workspace.path) &&
 			job.workspace.branch === `factory/${job.key.jobId}`
 		) {
-			return join(job.workspace.path, RUNS_DIR, job.runId);
+			return join(
+				job.workspace.path,
+				RUNS_DIR,
+				job.runId,
+				...(locator.kind === "design" ? ["design-preview"] : []),
+			);
 		}
 		throw new Error("Not a registered factory artifact location");
 	}
@@ -1463,6 +1747,16 @@ export class FactoryStore {
 					 AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id = json_extract(events.scope, '$.jobId') AND json_extract(jobs.body, '$.recoveryHold') = 1)`,
 					[oldestTelemetry],
 				);
+				const receiptCutoff = now - SOURCE_RECEIPT_RETENTION_MS;
+				this.db.run(
+					`INSERT INTO source_stats(source,archivedReceipts)
+				 SELECT source,count(*) FROM source_receipts WHERE received<=? GROUP BY source
+				 ON CONFLICT(source) DO UPDATE SET archivedReceipts=archivedReceipts+excluded.archivedReceipts`,
+					[receiptCutoff],
+				);
+				this.db.run("DELETE FROM source_receipts WHERE received<=?", [
+					receiptCutoff,
+				]);
 				const artifacts = this.artifacts();
 				const bytes = artifacts.reduce(
 					(total, artifact) => total + artifact.bytes,
@@ -1500,12 +1794,7 @@ export class FactoryStore {
 				? !validQuestions(input.payload.questions)
 				: input.kind === "release"
 					? !this.validReleaseDecision(input)
-					: input.kind !== "permission" ||
-						(input.payload.operation === "dependency-access"
-							? !/^[a-z0-9.-]{1,253}$/.test(input.payload.scope.registry)
-							: input.payload.operation !== "add_one_retry" ||
-								!input.scope.jobId ||
-								input.payload.scope.jobId !== input.scope.jobId)
+					: input.kind !== "permission" || !this.validPermission(input)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -1546,6 +1835,25 @@ export class FactoryStore {
 		]);
 		this.event(now, input.scope, "decision.opened", "Decision requested");
 		return request;
+	}
+	private validPermission(
+		input: Extract<DecisionInput, { kind: "permission" }>,
+	): boolean {
+		const { payload, scope } = input;
+		if (payload.operation === "dependency-access")
+			return /^[a-z0-9.-]{1,253}$/.test(payload.scope.registry);
+		if (payload.operation === "add_one_retry")
+			return Boolean(scope.jobId && payload.scope.jobId === scope.jobId);
+		return (
+			payload.operation === "design_signoff" &&
+			input.requester.role === "coordinator" &&
+			Boolean(
+				input.checkpointId &&
+					scope.repoId &&
+					scope.jobId &&
+					validDesignScope(payload.scope, scope as RepoRunKey),
+			)
+		);
 	}
 	private validReleaseDecision(
 		input: Extract<DecisionInput, { kind: "release" }>,
@@ -1627,11 +1935,21 @@ export class FactoryStore {
 				)
 					throw new Error("Decision scope, authority or expiry mismatch");
 				const decision = input.decision;
+				const designScope =
+					request.kind === "permission" &&
+					request.payload.operation === "design_signoff"
+						? request.payload.scope
+						: undefined;
 				if (
 					request.kind === "clarification"
 						? decision?.action !== "answer" ||
 							!validAnswers(request.payload.questions, decision.answers)
-						: decision?.action !== "approve" && decision?.action !== "deny"
+						: decision?.action === "revise"
+							? !designScope ||
+								typeof decision.feedback !== "string" ||
+								!decision.feedback.trim() ||
+								decision.feedback.length > 4096
+							: decision?.action !== "approve" && decision?.action !== "deny"
 				)
 					throw new Error("Invalid decision transition");
 				if (
@@ -1640,7 +1958,7 @@ export class FactoryStore {
 					!this.validReleaseDecision(request)
 				)
 					throw new Error("Stale release packet or scope");
-				const normalized =
+				const normalized: Decision =
 					decision.action === "answer"
 						? {
 								action: decision.action,
@@ -1650,7 +1968,9 @@ export class FactoryStore {
 									),
 								),
 							}
-						: { action: decision.action };
+						: decision.action === "revise"
+							? { action: "revise", feedback: decision.feedback.trim() }
+							: { action: decision.action };
 				if (
 					request.status === "resolved" &&
 					input.version === request.version - 1 &&
@@ -1665,7 +1985,33 @@ export class FactoryStore {
 					repoId && jobId
 						? this.getJob({ projectId, taskId, repoId, jobId })
 						: undefined;
-				if (job && request.checkpointId) {
+				if (designScope) {
+					if (
+						!job ||
+						job.state !== "waiting" ||
+						job.requestId !== request.requestId ||
+						!job.preview ||
+						!sameDesign(designScope, job.preview.scope) ||
+						normalized.action === "answer"
+					)
+						throw new Error(
+							"Stale design decision; exact preview is not awaiting review",
+						);
+					if (normalized.action === "deny")
+						this.finish(job, { status: "cancelled" }, now, request.assignee);
+					else {
+						this.saveJob({
+							...job,
+							state: "queued",
+							preview: undefined,
+							designResponse:
+								normalized.action === "revise"
+									? { ...designScope, ...normalized }
+									: { ...designScope, action: "approve" },
+						});
+						this.syncTask(job.key, "queued", now);
+					}
+				} else if (job && request.checkpointId) {
 					if (
 						job.state !== "waiting" ||
 						job.requestId !== request.requestId ||
@@ -1678,6 +2024,7 @@ export class FactoryStore {
 						key: job.key,
 						runId: job.runId,
 						checkpointId: request.checkpointId,
+						phase: job.checkpointPhase,
 						answers: normalized.answers,
 					};
 					this.saveJob({

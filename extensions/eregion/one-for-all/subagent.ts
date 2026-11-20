@@ -90,6 +90,8 @@ export interface SubagentOptions {
 	profile?: string;
 	/** Start a child with the factory's trusted, headless Pi SDK entry. */
 	factoryEntrypoint?: string;
+	factoryReviewerEnv?: NodeJS.ProcessEnv;
+	factoryDesignPath?: string;
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
@@ -503,8 +505,9 @@ async function runSubagentHeadless(
 			shell: false,
 			stdio: [options.factoryEntrypoint ? "pipe" : "ignore", "pipe", "pipe"],
 			env: {
-				...process.env,
+				...(options.factoryReviewerEnv ?? process.env),
 				[GUARDRAIL_RELAY_ENV]: relay ? JSON.stringify(relay) : undefined,
+				EREGION_FACTORY_DESIGN_PATH: options.factoryDesignPath,
 				EREGION_REVIEWER_COMMIT_EXCEPTION: options.reviewerCommitException
 					? "1"
 					: undefined,

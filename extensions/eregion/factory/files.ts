@@ -9,7 +9,7 @@ import {
 import { dirname } from "node:path";
 
 /** Read a bounded regular file, not a symlink, device, FIFO or hard link. */
-export function readBoundedJson(path: string, limit: number): unknown {
+export function readBoundedBytes(path: string, limit: number): Buffer {
 	const parent = dirname(path);
 	if (realpathSync(parent) !== parent)
 		throw new Error("Unexpected file parent");
@@ -30,10 +30,20 @@ export function readBoundedJson(path: string, limit: number): unknown {
 		}
 		if (offset !== stat.size)
 			throw new Error("Factory file changed while reading");
-		return JSON.parse(bytes.subarray(0, offset).toString("utf8"));
+		return bytes.subarray(0, offset);
 	} finally {
 		closeSync(fd);
 	}
+}
+
+export function readBoundedText(path: string, limit: number): string {
+	return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+		readBoundedBytes(path, limit),
+	);
+}
+
+export function readBoundedJson(path: string, limit: number): unknown {
+	return JSON.parse(readBoundedText(path, limit));
 }
 
 export function record(value: unknown): Record<string, unknown> {

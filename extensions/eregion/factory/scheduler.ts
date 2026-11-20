@@ -1,4 +1,5 @@
 import type { DispatchSummary, Task } from "./contracts.js";
+import type { TriageProposal } from "./managers.js";
 import type { ProjectRegistry } from "./projects.js";
 import type { FactoryStore, TaskJobSpec } from "./store.js";
 
@@ -6,9 +7,13 @@ export type SchedulerOptions = {
 	store: FactoryStore;
 	registry: ProjectRegistry;
 	capacity?: number;
+	triage?: (task: Task) => Promise<TriageProposal>;
 } & (
 	| { dispatch: (task: Task) => Promise<void>; prepareJob?: never }
-	| { prepareJob: (task: Task) => TaskJobSpec | null; dispatch?: never }
+	| {
+			prepareJob: (task: Task, proposal?: TriageProposal) => TaskJobSpec | null;
+			dispatch?: never;
+	  }
 );
 
 function priority(task: Task, registry: ProjectRegistry): [number, number] {
@@ -31,16 +36,51 @@ export class Scheduler {
 	async tickScheduler(now: number): Promise<DispatchSummary> {
 		if (!Number.isSafeInteger(now) || now < 0)
 			throw new Error("Invalid scheduler time");
-		if (this.options.prepareJob)
-			this.options.store.revalidateTaskAdmissions(this.options.prepareJob, now);
+		const { store, triage, prepareJob } = this.options;
+		const decide = async (task: Task) => {
+			try {
+				return await triage?.(task);
+			} catch {
+				return {
+					kind: "block",
+					reason: "Project triage rejected the task",
+				} as const;
+			}
+		};
+		const reserved = new Map<string, TriageProposal | undefined>();
+		if (prepareJob) {
+			if (triage)
+				for (const job of store.dispatchableJobs()) {
+					const task = store.getTask(job.key.taskId);
+					if (task && !task.repoPlan && !reserved.has(task.id))
+						reserved.set(task.id, await decide(task));
+				}
+			store.revalidateTaskAdmissions(
+				(task) => prepareJob(task, reserved.get(task.id)),
+				now,
+			);
+		}
 		const dispatched: Task[] = [];
 		for (const candidate of this.eligible()) {
+			if (store.tasks("running").length >= this.capacity) break;
+			if (
+				store
+					.tasks("running")
+					.some((task) => task.projectId === candidate.projectId)
+			)
+				continue;
+			if (
+				"sourceId" in candidate.source &&
+				store.sourceStatus(candidate.source.sourceId).paused
+			)
+				continue;
+			const proposal = candidate.repoPlan ? undefined : await decide(candidate);
 			const task = this.options.store.reserveTask(
 				candidate.id,
 				this.options.registry.intent.version,
 				now,
 				this.capacity,
-				this.options.prepareJob,
+				prepareJob && ((task) => prepareJob(task, proposal)),
 			);
 			if (!task) continue;
 			try {
@@ -72,7 +112,17 @@ export class Scheduler {
 	}
 
 	private eligible(): Task[] {
+		const admissions = this.options.store.projectAdmissions();
 		return this.options.store.tasks("queued").sort((a, b) => {
+			const externalA = "sourceId" in a.source;
+			const externalB = "sourceId" in b.source;
+			if (externalA !== externalB) return Number(externalA) - Number(externalB);
+			if (externalA && a.projectId !== b.projectId) {
+				const fairness =
+					(admissions.get(a.projectId) ?? 0) -
+					(admissions.get(b.projectId) ?? 0);
+				if (fairness) return fairness;
+			}
 			const [projectA, taskA] = priority(a, this.options.registry);
 			const [projectB, taskB] = priority(b, this.options.registry);
 			return projectB - projectA || taskB - taskA || a.createdAt - b.createdAt;

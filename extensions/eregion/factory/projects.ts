@@ -1,5 +1,13 @@
 import { readFileSync } from "node:fs";
-import type { OperatorIntent, ProjectCharter, ProjectId } from "./contracts.js";
+import type {
+	OperatorIntent,
+	ProjectCharter,
+	ProjectId,
+	SourceBinding,
+} from "./contracts.js";
+import { record } from "./files.js";
+import { PROJECT_BACKLOG_CAP, SOURCE_RATE_CAP } from "./source-budget.js";
+import { isFactoryWorkflow } from "./workflow-policy.js";
 import { assertPrivate } from "./store.js";
 
 const identifier = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -19,6 +27,18 @@ function strings(value: unknown, label: string): string[] {
 	if (!Array.isArray(value) || value.length < 1 || value.length > 100)
 		throw new Error(`Invalid ${label}`);
 	return value.map((item) => text(item, label, 4096));
+}
+
+function limit(value: unknown, cap: number, label: string): number {
+	const result = value ?? cap;
+	if (
+		typeof result !== "number" ||
+		!Number.isSafeInteger(result) ||
+		result < 1 ||
+		result > cap
+	)
+		throw new Error(`Invalid ${label}`);
+	return result;
 }
 
 function charter(value: unknown): ProjectCharter {
@@ -48,8 +68,23 @@ function charter(value: unknown): ProjectCharter {
 	});
 	if (new Set(repos.map((repo) => repo.id)).size !== repos.length)
 		throw new Error("Duplicate project repository");
+	const sources =
+		input.sources === undefined
+			? undefined
+			: strings(input.sources, "source allowlist");
+	if (
+		sources?.some((source) => !identifier.test(source)) ||
+		(sources && new Set(sources).size !== sources.length)
+	)
+		throw new Error("Invalid project source allowlist");
 	return {
 		id,
+		sources,
+		externalBacklogLimit: limit(
+			input.externalBacklogLimit,
+			PROJECT_BACKLOG_CAP,
+			"external backlog limit",
+		),
 		productContext: text(input.productContext, "product context"),
 		goals: strings(input.goals, "project goals"),
 		version: input.version as number,
@@ -116,10 +151,145 @@ export class ProjectRegistry {
 		);
 	}
 
+	allowsSource(binding: SourceBinding): boolean {
+		return Boolean(
+			this.project(binding.projectId)?.sources?.includes(binding.sourceId) &&
+				this.allowsRepo(binding.projectId, binding.repoId),
+		);
+	}
+
 	updateIntent(next: OperatorIntent): void {
 		if (next.version <= this.intent.version)
 			throw new Error("Operator intent version must advance");
 		this.intent = intent(next, this.projects);
+	}
+}
+
+export interface SourceEnrollment {
+	binding: SourceBinding;
+	secret: string;
+}
+
+export class SourceRegistry {
+	readonly #entries = new Map<string, SourceEnrollment>();
+
+	constructor(projects: ProjectRegistry, input: unknown) {
+		if (!Array.isArray(input) || input.length < 1 || input.length > 100)
+			throw new Error("Invalid intake sources");
+		const secrets = new Set<string>();
+		for (const value of input) {
+			const source = record(value);
+			const sourceId = text(source.sourceId, "intake source ID", 100);
+			const projectId = text(source.projectId, "source project ID", 100);
+			const repoId = text(source.repoId, "source repo ID", 100);
+			const secret = text(source.secret, "source secret", 1024);
+			if (
+				!identifier.test(sourceId) ||
+				this.#entries.has(sourceId) ||
+				secrets.has(secret) ||
+				secret.length < 32
+			)
+				throw new Error(
+					"Each intake source requires a unique ID and independent signing secret",
+				);
+			const workflow = source.workflow;
+			const charter = projects.project(projectId);
+			if (
+				workflow !== undefined &&
+				(!isFactoryWorkflow(workflow) ||
+					(!charter?.workflows.includes(workflow) &&
+						!(
+							workflow === "pbt-interactive" &&
+							charter?.workflows.includes("pbt")
+						)))
+			)
+				throw new Error("Intake workflow is not enrolled in its charter");
+			const route = this.provider(source);
+			const binding: SourceBinding = {
+				sourceId,
+				projectId,
+				repoId,
+				...route,
+				request: text(source.request, "owner intake request", 24_000),
+				ratePerMinute: limit(
+					source.ratePerMinute,
+					SOURCE_RATE_CAP,
+					"source rate limit",
+				),
+				workflow,
+			};
+			if (!projects.allowsSource(binding))
+				throw new Error("Source is not enrolled in its project charter");
+			secrets.add(secret);
+			this.#entries.set(sourceId, { binding, secret });
+		}
+	}
+
+	private provider(
+		source: Record<string, unknown>,
+	):
+		| Pick<Extract<SourceBinding, { kind: "github" }>, "kind" | "github">
+		| Pick<
+				Extract<SourceBinding, { kind: "monitoring" }>,
+				"kind" | "monitoring"
+		  >
+		| { kind: "support" } {
+		if (source.kind === "support") return { kind: "support" };
+		if (source.kind === "monitoring") {
+			const transitions = strings(
+				record(source.monitoring).transitions,
+				"monitoring transitions",
+			);
+			if (
+				transitions.some(
+					(value) =>
+						!["opened", "escalated", "reopened", "resolved"].includes(value),
+				)
+			)
+				throw new Error("Invalid monitoring transition");
+			return { kind: "monitoring", monitoring: { transitions } };
+		}
+		if (source.kind !== "github") throw new Error("Unsupported intake source");
+		const github = record(source.github);
+		const installationId = text(
+			github.installationId,
+			"GitHub installation ID",
+			16,
+		);
+		const repositoryId = text(github.repositoryId, "GitHub repository ID", 16);
+		const owner = text(github.owner, "GitHub owner", 100).toLowerCase();
+		const repository = text(
+			github.repository,
+			"GitHub repository",
+			100,
+		).toLowerCase();
+		if (
+			!/^[1-9][0-9]*$/.test(installationId) ||
+			!/^[1-9][0-9]*$/.test(repositoryId) ||
+			!/^[a-z0-9-]+$/.test(owner) ||
+			!/^[a-z0-9_.-]+$/.test(repository) ||
+			repository === "." ||
+			repository === ".."
+		)
+			throw new Error("Invalid GitHub source identity");
+		return {
+			kind: "github",
+			github: {
+				installationId,
+				repositoryId,
+				owner,
+				repository,
+				labels: strings(github.labels, "GitHub issue labels"),
+			},
+		};
+	}
+
+	enrollment(sourceId: string): SourceEnrollment | undefined {
+		return this.#entries.get(sourceId);
+	}
+
+	bindings(): SourceBinding[] {
+		return [...this.#entries.values()].map(({ binding }) => binding);
 	}
 }
 

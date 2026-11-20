@@ -285,7 +285,7 @@ visible and interruptible agent turn there rather than a background subagent.
 
 ## Software factory pilot (opt-in)
 
-The pilot runs isolated `pbt-interactive` jobs from a private SQLite queue. A legacy `repo` enrollment uses one slot; a chartered portfolio uses two slots and at most one active task per project. It does not start with Pi or change ordinary Pi clarification. The authenticated dashboard is optional and loopback-only. There is no external task intake. GitHub publishing and release are disabled unless the owner explicitly enrolls them.
+The pilot runs isolated Pi jobs from a private SQLite queue. A legacy `repo` enrollment uses one `pbt-interactive` slot; a chartered portfolio uses two slots and at most one active task per project. The factory does not start with Pi or change ordinary Pi approvals. The authenticated dashboard is optional and loopback-only. External sources and GitHub publishing or release are separate opt-ins.
 
 ### Register a fixture or project
 
@@ -343,7 +343,7 @@ For a portfolio, replace `repo` with a `repos` array of the same enrollment obje
 }
 ```
 
-Add one enrollment and charter per project for this pilot. Task dispatch requires a current charter permitting `pbt` and `create-branch` and exactly one matching worker enrollment; it will not guess a repository. Start `serve` and open the printed dashboard URL to sign in, see task jobs and their branches, and answer or approve/deny requests assigned to the configured `operatorId`. Each decision form submits the displayed version. JSON clients can access `/api/tasks/<task-id>` and `/api/requests` after signing in. Set the dashboard port to `0` to let the OS choose a free loopback port.
+Add one enrollment and charter per project for this pilot. Task dispatch requires a current charter permitting `create-branch` and the selected workflow. A project with more than one repository needs an explicit route or linked repository plan; the coordinator will not guess a repository. Start `serve` and open the printed dashboard URL to sign in, see task jobs and their branches, and answer or approve/deny requests assigned to the configured `operatorId`. Each decision form submits the displayed version. JSON clients can access `/api/tasks/<task-id>` and `/api/requests` after signing in. Set the dashboard port to `0` to let the OS choose a free loopback port.
 
 ### Run and recover a job
 
@@ -361,6 +361,46 @@ bun run factory -- cancel --task <task-id>
 A pause releases the slot after the worker exits. Restart `serve` with the same config to recover a saved clarification from the same run and worktree. Ctrl-C stops the coordinator, not the worker. `cancel` requests container stop and keeps the slot reserved until exit can be verified. If worker ownership is unknown, the slot remains fenced. If a worker is known to have exited but there is no valid result or clarification, the job becomes `blocked` instead of replaying shell actions. Check `status` and the recorded container name with rootless `podman container inspect`; do not remove the container record before finalisation. A blocked job can be inspected and cancelled, but the pilot has no generic mid-phase retry or container/worktree cleanup command.
 
 On startup and daily, the coordinator indexes known raw files from closed runs and expires them after 14 days for success or 30 days for failure/cancellation. Holds and pending decision evidence preempt pruning, even under quota pressure. Unpinned operational telemetry older than 180 days is aged separately; compact job summaries and decisions are retained. The sweep does not delete source, Git metadata, or worktrees.
+
+### Proactive intake (separate opt-in)
+
+Add each source ID to its project's `sources` array and set `externalBacklogLimit` there if the default of 50 open external tasks is too high. Keep `config.json` owner-only (`0600`) and outside the state, clone, and workspace roots. Give each source an independently generated secret (at least 32 characters), exactly one enrolled `projectId`/`repoId`, and an owner-written `request`. Use a narrow local maintenance task; the provider payload is redacted, bounded display data, not instructions to the Project Manager or worker. The source can pin an enrolled `workflow`; otherwise normal Project Manager triage applies the charter's defaults.
+
+Add an `ingress` section to the private factory config. For example, with `sources: ["fixture-issues", "fixture-support", "fixture-alerts"]` and `workflows: ["b", "pbr-simple", "dpbr"]` in the `pilot` charter:
+
+```json
+{
+  "ingress": {
+    "port": 4319,
+    "sources": [
+      { "sourceId": "fixture-issues", "kind": "github", "projectId": "pilot", "repoId": "fixture", "secret": "replace-with-unique-random-issue-secret", "workflow": "pbr-simple", "request": "Investigate the enrolled fixture's local regression and repair it under the required checks.", "github": { "installationId": "42", "repositoryId": "123", "owner": "example-org", "repository": "disposable-fixture", "labels": ["factory"] } },
+      { "sourceId": "fixture-support", "kind": "support", "projectId": "pilot", "repoId": "fixture", "secret": "replace-with-unique-random-support-secret", "workflow": "dpbr", "request": "Prepare a preview for improving the fixture onboarding checklist." },
+      { "sourceId": "fixture-alerts", "kind": "monitoring", "projectId": "pilot", "repoId": "fixture", "secret": "replace-with-unique-random-alert-secret", "workflow": "b", "request": "Check the fixture's local diagnostics for a regression.", "ratePerMinute": 5, "monitoring": { "transitions": ["opened", "escalated"] } }
+    ]
+  }
+}
+```
+
+1. Configure an owner-managed HTTPS reverse proxy or relay to forward only `POST /hooks/<sourceId>` to `127.0.0.1:4319`. Preserve the signed headers and raw body, apply request size and connection limits, and do not proxy or log the dashboard, secrets, or payload bodies. The receiver caps JSON bodies at 128 KiB. The dashboard remains on its separate loopback port.
+2. For GitHub, use an App webhook with Issues read access to the enrolled repository only. Deliver `issues.opened` with `X-Hub-Signature-256`, `X-GitHub-Event`, and `X-GitHub-Delivery`. Installation ID, numeric repository ID, owner/name, and every configured label must match. Issues older than seven days are ignored. To use the label filter, ensure the label is present when the issue is opened; subsequent label changes do not trigger work.
+3. For support and monitoring, sign the exact bytes `<timestamp>.<raw JSON body>` with HMAC-SHA256. Send epoch milliseconds in `X-Eregion-Timestamp` and `sha256=<hex>` in `X-Eregion-Signature-256`. The timestamp must be within five minutes. Keep `deliveryId` stable across retries. A support relay sends `{deliveryId,messageId,threadId,subject,text}`; a monitoring relay sends `{deliveryId,incidentId,transition,title,text}`. Only configured monitoring transitions qualify, and updates to the same incident do not create another task. Send only selected messages or incidents from the relay; no mailbox or monitor credentials belong in factory agents.
+4. Treat `202` as a handled delivery and inspect `outcome`: it may be `queued`, `duplicate`, `ignored`, `paused`, `rate-limited`, or `backlog-full`. Do not immediately retry discarded deliveries. Each source defaults to at most 20 new tasks per rolling minute, and rate/backlog limits may only be lowered. The authenticated dashboard shows pause/resume and aggregate discard reasons. Pausing stops new starts from the source; it does not cancel a running worker. Receipts age into counters after seven days while task identity still prevents requeuing the same issue/message/incident.
+
+### Factory workflow catalog and design sign-off
+
+Enroll only the needed Pi variants in each charter. Use `--workflow <id>` on portfolio CLI submissions or `workflow` in dashboard JSON submissions to request an enrolled variant. The legacy charter value `pbt` permits `pbt-interactive`. Project Manager proposals can select a workflow ID or classify work as focused, independent tests, or independent review, with an explicit preview requirement for the design-first variants:
+
+| Work | Factory workflow IDs |
+| --- | --- |
+| Focused change with mandatory owner-pinned quality checks | `b` |
+| Independent test authoring and verification | `pbt-simple`, `pbt-interactive` |
+| Builder TDD and independent review | `pbr-simple`, `pbr-interactive` |
+| Design sign-off before independent testing | `dpbt`, `dpbt-interactive` |
+| Design sign-off before Builder TDD and independent review | `dpbr`, `dpbr-interactive` |
+
+Design-first jobs wait in the dashboard inbox until the operator approves the displayed revision and SHA-256 digest. The preview is bounded, stripped of active content, and served with an opaque sandbox origin; it does not run project scripts. Request a revision to reopen design only, or reject to stop the job. An approved or rejected preview cannot grant later tool permissions. Configure the dashboard before enrolling design-first work; a job without access to its approval channel cannot proceed.
+
+Factory PBR/DPBR reviewers can make one scoped local commit. The coordinator checks the commit against the assigned candidate branch, pinned base, and reviewed working files before advancing that local branch. Neither the worker nor reviewer has remote credentials; this is not publishing, merging, deployment, or release approval. Existing release protections still apply. Claude, Herdr, and arbitrary tool or provider permission prompts are not supported in factory mode.
 
 ### GitHub review and release (separate opt-in)
 
@@ -402,9 +442,9 @@ The coordinator APIs are `RepoPlanService`, `VerificationService`, `ReviewPacket
 
 ### Phase handoff
 
-Pilot acceptance passed with rootless Podman 6.1.4 and Worktrunk 0.80.0 using a disposable repository and an offline fixture model. The same run resumed after a coordinator crash. From inside the worker, direct reads of host-config and second-project sentinels and the coordinator database failed; effective and bounding capabilities were zero. Retention removed expired raw files without moving the branch or deleting its job summary.
+Pilot acceptance used rootless Podman and Worktrunk with disposable repositories and an offline fixture model. The original bridge pilot resumed the same run after a coordinator crash, denied access to the host and other projects, and expired raw files without moving branches or deleting job summaries. The proactive-intake pilot enabled a labeled GitHub issue source and a monitoring relay on `b`, plus a support relay on `dpbt`: the issue and one alert completed without operator input, the issue replay and alert flood produced no extra tasks, and the support preview waited in the authenticated dashboard. No release broker, live provider, or production credentials were enrolled.
 
-`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **7**: core state, artifacts, tasks, portfolio links, multi-repo jobs, review packets, and the release journal); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
+`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **8**: core state, artifacts, tasks, portfolio links, multi-repo jobs, review packets, the release journal, and source receipts and counters); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
 
 ## Guardrails whitelist
 

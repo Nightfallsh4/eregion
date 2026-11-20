@@ -91,9 +91,11 @@ export function indexJobArtifacts(
 		for (const relativePath of JOB_ARTIFACTS)
 			candidates.push({ kind: "job", relativePath, attempt });
 	}
-	if (job.workspace && includeEngine)
+	if (job.workspace && includeEngine) {
 		for (const relativePath of ENGINE_ARTIFACTS)
 			candidates.push({ kind: "engine", relativePath });
+		candidates.push({ kind: "design", relativePath: "index.html" });
+	}
 	const artifacts: FactoryArtifact[] = [];
 	for (const locator of candidates) {
 		let observation: ArtifactObservation;

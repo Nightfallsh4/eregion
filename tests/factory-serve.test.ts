@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -125,6 +126,199 @@ test("release enrollment requires charter permission and keeps credentials outsi
 		f.cleanup();
 	}
 });
+
+test("signed issue and relays launch only their enrolled isolated jobs without operator input", async () => {
+	const f = fixture();
+	const controller = new AbortController();
+	const store = FactoryStore.open(f.config.stateDir);
+	const workers: WorkerInvocation[] = [];
+	let hook: string | undefined;
+	let dashboard: string | undefined;
+	let failed: unknown;
+	const secret = (id: string) => `fixture-only-long-signing-secret-${id}`;
+	const sources = [
+		{
+			sourceId: "issues",
+			projectId: "alpha",
+			kind: "github",
+			github: {
+				installationId: "42",
+				repositoryId: "7",
+				owner: "example",
+				repository: "fixture",
+				labels: ["factory"],
+			},
+		},
+		{
+			sourceId: "alerts",
+			projectId: "beta",
+			kind: "monitoring",
+			monitoring: { transitions: ["opened"] },
+		},
+		{ sourceId: "support", projectId: "gamma", kind: "support" },
+	].map((source) => ({
+		...source,
+		repoId: "app",
+		secret: secret(source.sourceId),
+		workflow: "b",
+		request: `Owner-approved ${source.kind} task`,
+		ratePerMinute: 1,
+	}));
+	writeFileSync(
+		f.file,
+		JSON.stringify({
+			...f.config,
+			projects: f.config.projects.map((project) => ({
+				...project,
+				workflows: ["b"],
+				sources: sources
+					.filter((source) => source.projectId === project.id)
+					.map((source) => source.sourceId),
+			})),
+			ingress: { port: 0, sources },
+		}),
+	);
+	const runtime = runFactoryCli(
+		["serve", "--config", f.file],
+		(line) => {
+			const address = /http:\/\/127\.0\.0\.1:\d+/.exec(line)?.[0];
+			if (line.includes("webhook receiver")) hook = address;
+			if (line.includes("dashboard")) dashboard = address;
+		},
+		{
+			signal: controller.signal,
+			worktrees: {
+				resolveBase: async () => baseSha,
+				validate: async () => "unused",
+				ensureWorktree: async (key, repo) => {
+					if (key.projectId !== repo.projectId || key.repoId !== repo.repoId)
+						throw new Error("Wrong enrollment");
+					return {
+						branch: `factory/${key.jobId}`,
+						baseSha,
+						path: join(repo.workspaceRoot, key.jobId),
+					};
+				},
+			},
+			createSandbox: () => {
+				const identity = (lease: JobLease) => lease.key.jobId;
+				return {
+					identity,
+					verify: async () => {},
+					launch: async (_workspace, invocation) => {
+						workers.push(invocation);
+						return {
+							identity: invocation.key.jobId,
+							wait: async () => 0,
+							cancel: async () => {},
+						};
+					},
+					liveness: async () => "live",
+					exitCode: async () => undefined,
+					cancel: async () => {},
+				};
+			},
+		},
+	).catch((error) => {
+		failed = error;
+	});
+	try {
+		const url = await eventually(() => {
+			if (failed) throw failed;
+			return hook;
+		});
+		const operator = await eventually(() => dashboard);
+		const deliver = async (id: string, fields: object, github = false) => {
+			const stamp = String(Date.now());
+			const body = JSON.stringify(fields);
+			const signature = `sha256=${createHmac("sha256", secret(id))
+				.update(github ? body : `${stamp}.${body}`)
+				.digest("hex")}`;
+			const response = await fetch(`${url}/hooks/${id}`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					...(github
+						? {
+								"x-github-event": "issues",
+								"x-github-delivery": "issue-opened",
+								"x-hub-signature-256": signature,
+							}
+						: {
+								"x-eregion-timestamp": stamp,
+								"x-eregion-signature-256": signature,
+							}),
+				},
+				body,
+			});
+			expect(response.status).toBe(202);
+			return (await response.json()) as { outcome: string; taskId?: string };
+		};
+		const issue = {
+			action: "opened",
+			installation: { id: 42 },
+			repository: { id: 7, full_name: "example/fixture" },
+			issue: {
+				id: 20,
+				number: 1,
+				labels: [{ name: "factory" }],
+				created_at: new Date().toISOString(),
+				title: "Fixture issue",
+				body: "payload-only-sentinel",
+			},
+		};
+		const first = await deliver("issues", issue, true);
+		expect((await fetch(`${url}/api/portfolio`)).status).toBe(404);
+		expect((await fetch(`${operator}/hooks/issues`)).status).toBe(401);
+		await eventually(() =>
+			workers.find((worker) => worker.key.taskId === first.taskId),
+		);
+		expect(await deliver("issues", issue, true)).toEqual({
+			outcome: "duplicate",
+			taskId: first.taskId,
+		});
+		for (let i = 0; i < 10; i++)
+			expect(
+				(
+					await deliver("alerts", {
+						deliveryId: `delivery-${i}`,
+						incidentId: `incident-${i}`,
+						transition: "opened",
+						title: "Service alert",
+					})
+				).outcome,
+			).toBe(i === 0 ? "queued" : "rate-limited");
+		await eventually(() =>
+			workers.find((worker) => worker.key.projectId === "beta"),
+		);
+		const support = await deliver("support", {
+			deliveryId: "message",
+			messageId: "1",
+			threadId: "1",
+			subject: "Support fixture",
+			text: "payload-only-sentinel",
+		});
+		expect(support.outcome).toBe("queued");
+		expect(store.tasks()).toHaveLength(3);
+		expect(
+			workers.map(({ key, options }) => [
+				key.projectId,
+				options.workflow,
+				options.request,
+			]),
+		).toEqual([
+			["alpha", "b", "Owner-approved github task"],
+			["beta", "b", "Owner-approved monitoring task"],
+		]);
+		expect(JSON.stringify(workers)).not.toContain("payload-only-sentinel");
+		expect(store.getTask(support.taskId ?? "")?.state).toBe("queued");
+	} finally {
+		controller.abort();
+		await runtime;
+		store.close();
+		f.cleanup();
+	}
+}, 10_000);
 
 async function eventually<T>(read: () => T | undefined): Promise<T> {
 	for (let attempt = 0; attempt < 100; attempt++) {

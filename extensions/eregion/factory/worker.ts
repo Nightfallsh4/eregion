@@ -9,17 +9,35 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@mariozechner/pi-coding-agent";
-import { MAX_ITERATIONS, RUNS_DIR } from "../one-for-all/constants.js";
+import {
+	MAX_ITERATIONS,
+	MAX_LINT_REPAIR_ATTEMPTS,
+	RUNS_DIR,
+} from "../one-for-all/constants.js";
+import { runBuildWorkflow } from "../one-for-all/build-orchestrator.js";
+import { runReviewWorkflow } from "../one-for-all/review-orchestrator.js";
 import { runWorkflow } from "../one-for-all/orchestrator.js";
 import type { QualityConfig } from "../one-for-all/quality.js";
 import type { WorkflowState } from "../one-for-all/types.js";
 import {
 	sameScope,
+	type FactoryWorkflowInvocation,
 	type WorkerInvocation,
 	type WorkerOutcome,
 	validQuestions,
 } from "./contracts.js";
 import { readBoundedJson, record } from "./files.js";
+import {
+	readDesignCheckpoint,
+	runFactoryDesign,
+	savedDesignVersion,
+} from "./design.js";
+import {
+	isDesignWorkflow,
+	isFactoryWorkflow,
+	isReviewWorkflow,
+} from "./workflow-policy.js";
+import { createReviewerCandidate } from "./reviewer-candidate.js";
 
 const stateLimit = 16 * 1024 * 1024;
 const token = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -28,12 +46,14 @@ const phaseEntry = fileURLToPath(
 );
 export const WORKER_CONFIG_DIR = "/opt/eregion/factory-agent";
 
-type RunIdentity = Pick<WorkerInvocation, "key" | "runId" | "workspace">;
+type RunIdentity = Pick<WorkerInvocation, "key" | "runId" | "workspace"> &
+	Partial<Pick<WorkerInvocation, "options">>;
 interface WorkerRuntime {
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	version: number;
 	phaseEntrypoint?: string;
+	attemptDir?: string;
 }
 
 export function parsePinnedQuality(value: unknown): QualityConfig {
@@ -80,7 +100,7 @@ function matchingState(value: unknown, input: RunIdentity): WorkflowState {
 	const state = record(value) as unknown as WorkflowState;
 	if (
 		state.runId !== input.runId ||
-		state.workflowId !== "pbt-interactive" ||
+		state.workflowId !== (input.options?.workflow ?? "pbt-interactive") ||
 		!state.factory ||
 		!sameScope(state.factory.key, input.key) ||
 		!Number.isSafeInteger(state.factory.version) ||
@@ -95,6 +115,13 @@ export function readWorkerCheckpoint(
 	input: RunIdentity,
 	version: number,
 ): WorkerOutcome | null {
+	if (input.options) {
+		const design = readDesignCheckpoint(
+			{ ...input, options: input.options },
+			version,
+		);
+		if (design) return design;
+	}
 	try {
 		const state = matchingState(
 			readBoundedJson(statePath(input), stateLimit),
@@ -162,7 +189,11 @@ function resumeState(input: WorkerInvocation): WorkflowState | undefined {
 		throw err;
 	}
 	const state = matchingState(raw, input);
-	const priorResponses = input.priorResponses ?? [];
+	const workflow = input.options.workflow ?? "pbt-interactive";
+	const review = isReviewWorkflow(workflow);
+	const priorResponses = (input.priorResponses ?? []).filter(
+		(response) => response.phase !== "design",
+	);
 	if (
 		priorResponses.some(
 			(response) =>
@@ -175,7 +206,8 @@ function resumeState(input: WorkerInvocation): WorkflowState | undefined {
 		state.status !== "awaiting-clarification" ||
 		state.phase !== "plan" ||
 		!state.interactive ||
-		state.design ||
+		!workflow.endsWith("-interactive") ||
+		(Boolean(state.design) && !isDesignWorkflow(workflow)) ||
 		state.documentationRequested ||
 		state.activityLogPath !==
 			join(dirname(statePath(input)), "activity.jsonl") ||
@@ -184,7 +216,9 @@ function resumeState(input: WorkerInvocation): WorkflowState | undefined {
 		state.questionRounds !== priorResponses.length + 1
 	)
 		throw new Error("Not a resumable factory clarification");
-	for (const path of [state.builderPlanPath, state.testerPlanPath]) {
+	for (const path of review
+		? [state.builderPlanPath]
+		: [state.builderPlanPath, state.testerPlanPath]) {
 		if (!path || !/^acache\/plans\/[a-zA-Z0-9_-]+\.md$/.test(path))
 			throw new Error("Unsafe saved plan path");
 		const absolute = resolve(input.workspace.path, path);
@@ -204,8 +238,14 @@ function resumeState(input: WorkerInvocation): WorkflowState | undefined {
 	// Carry forward only the planner's filesystem/session anchors. Topology,
 	// previous answers and verification barriers cannot come from repo files.
 	return {
-		workflowName: "pbt",
-		workflowId: "pbt-interactive",
+		workflowName: review
+			? isDesignWorkflow(workflow)
+				? "dpbr"
+				: "pbr"
+			: isDesignWorkflow(workflow)
+				? "dpbt"
+				: "pbt",
+		workflowId: workflow,
 		runId: input.runId,
 		factory: state.factory,
 		request: input.options.request,
@@ -246,8 +286,12 @@ async function dispatch(
 		runtime.version < 1
 	)
 		throw new Error("Invalid factory worker context");
+	const workflow = input.options.workflow ?? "pbt-interactive";
+	if (!isFactoryWorkflow(workflow))
+		throw new Error("Unsupported factory workflow");
+	const interactive = workflow.endsWith("-interactive");
+	const design = isDesignWorkflow(workflow);
 	preparePaths(input);
-	const saved = resumeState(input);
 	const configured = input.options.model;
 	const slash = configured?.indexOf("/") ?? -1;
 	const model =
@@ -259,34 +303,93 @@ async function dispatch(
 			: runtime.ctx.modelRegistry.getAvailable()[0];
 	if (!model || !runtime.ctx.modelRegistry.hasConfiguredAuth(model))
 		throw new Error("Pinned factory model is not configured");
-	const state = await runWorkflow(
-		runtime.pi,
-		runtime.ctx,
-		input.options.request,
-		true,
-		MAX_ITERATIONS,
-		runtime.ctx.signal,
-		saved,
-		false,
-		"pbt-interactive",
-		false,
-		undefined,
-		false,
-		undefined,
-		undefined,
-		undefined,
-		{
-			key: input.key,
-			runId: input.runId,
-			version: runtime.version,
-			qualityProfile: parsePinnedQuality(input.options.qualityProfile),
-			model: `${model.provider}/${model.id}`,
-			response: input.response,
-			phaseEntrypoint: runtime.phaseEntrypoint ?? phaseEntry,
-		},
-	);
+	const factory: FactoryWorkflowInvocation = {
+		key: input.key,
+		runId: input.runId,
+		version: runtime.version,
+		qualityProfile: parsePinnedQuality(input.options.qualityProfile),
+		model: `${model.provider}/${model.id}`,
+		response: input.response?.phase === "design" ? undefined : input.response,
+		phaseEntrypoint: runtime.phaseEntrypoint ?? phaseEntry,
+	};
+	if (design) {
+		const result = await runFactoryDesign(input, {
+			...factory,
+			interactive,
+			signal: runtime.ctx.signal,
+		});
+		if ("status" in result) return result;
+		factory.approvedDesign = result;
+	} else if (input.designResponse || input.response?.phase === "design")
+		throw new Error("Unexpected design response");
+	if (isReviewWorkflow(workflow))
+		factory.reviewerCandidate = () =>
+			createReviewerCandidate(
+				input.workspace,
+				runtime.attemptDir ?? dirname(statePath(input)),
+				input.key.jobId,
+			);
+	const saved = resumeState(input);
+	const { pi, ctx } = runtime;
+	const request = input.options.request;
+	const state =
+		workflow === "b"
+			? await runBuildWorkflow(
+					pi,
+					ctx,
+					request,
+					MAX_LINT_REPAIR_ATTEMPTS,
+					ctx.signal,
+					saved,
+					false,
+					workflow,
+					undefined,
+					false,
+					undefined,
+					undefined,
+					undefined,
+					factory,
+				)
+			: isReviewWorkflow(workflow)
+				? await runReviewWorkflow(
+						pi,
+						ctx,
+						request,
+						interactive,
+						MAX_ITERATIONS,
+						ctx.signal,
+						saved,
+						workflow,
+						design,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						factory,
+					)
+				: await runWorkflow(
+						pi,
+						ctx,
+						request,
+						interactive,
+						MAX_ITERATIONS,
+						ctx.signal,
+						saved,
+						false,
+						workflow,
+						design,
+						undefined,
+						false,
+						undefined,
+						undefined,
+						undefined,
+						factory,
+					);
 	if (state.status === "awaiting-clarification") return pauseOutcome(state);
-	if (state.status === "completed") return { status: "completed" };
+	if (state.status === "completed")
+		return state.reviewCommitSha
+			? { status: "completed", reviewCommitSha: state.reviewCommitSha }
+			: { status: "completed" };
 	return { status: state.status === "aborted" ? "cancelled" : "failed" };
 }
 
@@ -318,7 +421,11 @@ export async function runRepoJob(
 						outcome = await dispatch(input, {
 							pi,
 							ctx,
-							version: (resumeState(input)?.factory?.version ?? 0) + 1,
+							version:
+								Math.max(
+									resumeState(input)?.factory?.version ?? 0,
+									savedDesignVersion(input),
+								) + 1,
 						});
 					});
 				},

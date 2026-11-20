@@ -1,7 +1,15 @@
-import { randomUUID } from "node:crypto";
-import type { Task, TaskSubmission } from "./contracts.js";
+import { createHash, randomUUID } from "node:crypto";
+import type {
+	IntakeOutcome,
+	SourceBinding,
+	SourceEvent,
+	Task,
+	TaskSubmission,
+} from "./contracts.js";
 import type { ProjectRegistry } from "./projects.js";
 import type { FactoryStore } from "./store.js";
+import { PROJECT_BACKLOG_CAP } from "./source-budget.js";
+import { isFactoryWorkflow } from "./workflow-policy.js";
 
 function text(value: unknown, label: string, max: number): string {
 	if (
@@ -28,6 +36,8 @@ function validate(
 	)
 		throw new Error("Invalid task source");
 	const externalId = text(input.source.externalId, "source external ID", 256);
+	if (input.workflow !== undefined && !isFactoryWorkflow(input.workflow))
+		throw new Error("Unknown Pi factory workflow");
 	if (
 		input.priority !== undefined &&
 		(!Number.isSafeInteger(input.priority) ||
@@ -41,6 +51,7 @@ function validate(
 		request,
 		source: { kind: input.source.kind, externalId },
 		priority: input.priority,
+		workflow: input.workflow,
 	};
 }
 
@@ -52,6 +63,67 @@ export interface TaskServiceOptions {
 
 export class TaskService {
 	constructor(private readonly options: TaskServiceOptions) {}
+
+	recordIgnoredSource(sourceId: string): void {
+		this.options.store.recordSourceDiscard(sourceId, "ignored");
+	}
+
+	admitSourceEvent(event: SourceEvent, now: number): IntakeOutcome {
+		const {
+			binding,
+			providerEventId,
+			itemId,
+			threadId,
+			title,
+			text: context,
+			eventClass,
+			timestamp,
+			url,
+		} = event;
+		const { registry, store } = this.options;
+		const charter = registry.project(binding.projectId);
+		if (!charter || !registry.allowsSource(binding))
+			return { outcome: "ignored" };
+		const identity =
+			binding.kind === "github"
+				? [
+						binding.sourceId,
+						binding.github.installationId,
+						binding.github.repositoryId,
+					]
+				: [binding.sourceId, binding.repoId];
+		return store.admitSourceTask(
+			{
+				id: randomUUID(),
+				projectId: binding.projectId,
+				title,
+				request: binding.request,
+				workflow: binding.workflow,
+				state: "queued",
+				version: 0,
+				createdAt: now,
+				charterVersion: charter.version,
+				source: {
+					kind: binding.kind,
+					sourceId: binding.sourceId,
+					repoId: binding.repoId,
+					externalId: digest([...identity, itemId]),
+					routingDigest: sourceRoutingDigest(binding),
+				},
+				sourceContext: { text: context, eventClass, timestamp, url, threadId },
+			},
+			digest([
+				binding.kind,
+				binding.projectId,
+				binding.repoId,
+				...identity,
+				providerEventId,
+			]),
+			now,
+			binding.ratePerMinute,
+			charter.externalBacklogLimit ?? PROJECT_BACKLOG_CAP,
+		);
+	}
 
 	submitTask(input: TaskSubmission): Task {
 		const submission = validate(input, this.options.registry);
@@ -69,6 +141,14 @@ export class TaskService {
 			(this.options.now ?? Date.now)(),
 		);
 	}
+}
+
+function digest(value: unknown): string {
+	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+export function sourceRoutingDigest(binding: SourceBinding): string {
+	return digest(binding);
 }
 
 export function createTaskService(options: TaskServiceOptions): TaskService {

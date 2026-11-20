@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { lstatSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
@@ -5,6 +6,7 @@ import {
 	classifyGuardrailRequest,
 	type GuardrailTool,
 } from "../global/guardrail-policy.js";
+import { isReviewerCommitCommand } from "../global/plan-only.js";
 import type { WorkerInvocation } from "./contracts.js";
 import { readBoundedJson, record } from "./files.js";
 import { runRepoJob } from "./worker.js";
@@ -19,6 +21,84 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 			const input = event.input as Record<string, unknown>;
 			const path = input.path ?? input.directory;
 			try {
+				const designPath = process.env.EREGION_FACTORY_DESIGN_PATH;
+				if (
+					designPath &&
+					(event.toolName === "bash" ||
+						((event.toolName === "write" || event.toolName === "edit") &&
+							(typeof path !== "string" ||
+								resolve(ctx.cwd, path) !== designPath)))
+				)
+					throw new Error("Designer may write only the isolated preview");
+				const branch = process.env.EREGION_FACTORY_REVIEW_BRANCH;
+				if (branch && (event.toolName === "write" || event.toolName === "edit"))
+					throw new Error("Read-only Reviewer");
+				if (
+					branch &&
+					event.toolName === "bash" &&
+					typeof input.command === "string"
+				) {
+					const command = input.command.trim();
+					if (
+						isReviewerCommitCommand(
+							command,
+							process.env.EREGION_REVIEWER_COMMIT_EXCEPTION === "1",
+						)
+					) {
+						const parts =
+							/^git add -- ((?:[a-zA-Z0-9_.@/+~-]+ )*[a-zA-Z0-9_.@/+~-]+) && git commit -m (['"])[a-zA-Z0-9 .:_/-]{1,180}\2$/.exec(
+								command,
+							);
+						const names = parts?.[1].split(" ");
+						if (
+							!names?.every(
+								(name) =>
+									!name.startsWith("/") &&
+									!name.startsWith("-") &&
+									name
+										.split("/")
+										.every(
+											(part) =>
+												part &&
+												part !== "." &&
+												part !== ".." &&
+												part.toLowerCase() !== ".git" &&
+												part !== "acache",
+										),
+							) ||
+							!/^factory\/[a-zA-Z0-9_-]+$/.test(branch) ||
+							!process.env.GIT_DIR?.startsWith("/factory-job/") ||
+							process.env.GIT_WORK_TREE !== ctx.cwd ||
+							execFileSync("git", ["symbolic-ref", "HEAD"], {
+								cwd: ctx.cwd,
+								encoding: "utf8",
+								timeout: 3000,
+							}).trim() !== `refs/heads/${branch}` ||
+							execFileSync("git", ["rev-parse", "HEAD"], {
+								cwd: ctx.cwd,
+								encoding: "utf8",
+								timeout: 3000,
+							}).trim() !== process.env.EREGION_FACTORY_REVIEW_BASE
+						)
+							throw new Error("Invalid scoped reviewer commit");
+						return;
+					}
+					const quality: unknown = JSON.parse(
+						process.env.EREGION_FACTORY_REVIEW_QUALITY ?? "[]",
+					);
+					if (
+						(Array.isArray(quality) &&
+							quality.some(
+								(value) =>
+									typeof value === "string" && value.trim() === command,
+							)) ||
+						/^git (?:diff(?: --(?:check|stat|cached))?|status(?: --short)?|rev-parse HEAD|log(?: -[1-9])?)$/.test(
+							command,
+						)
+					)
+						return;
+					throw new Error("Unsupported Reviewer shell command");
+				}
 				if (typeof path === "string") {
 					let candidate = resolve(ctx.cwd, path);
 					if (candidate !== ctx.cwd && !candidate.startsWith(`${ctx.cwd}/`))
@@ -62,7 +142,12 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 		);
 		const input = record(envelope.invocation) as unknown as WorkerInvocation;
 		const version = Number(envelope.version);
-		const outcome = await runRepoJob(input, { pi, ctx, version });
+		const outcome = await runRepoJob(input, {
+			pi,
+			ctx,
+			version,
+			attemptDir: "/factory-job",
+		});
 		const temporary = "/factory-job/result.tmp";
 		writeFileSync(
 			temporary,

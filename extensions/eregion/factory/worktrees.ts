@@ -1,7 +1,16 @@
 import { execFile } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+	lstatSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { EnrolledRepo, RepoRunKey, WorktreeLease } from "./contracts.js";
+import { readBoundedBytes } from "./files.js";
+import { UNTRACKED_CANDIDATE_FILES } from "./reviewer-candidate.js";
 
 export type CommandTransport = (
 	command: string,
@@ -242,6 +251,77 @@ export class WorktreeProvisioner {
 			]);
 		}
 		return common;
+	}
+	/** Promote only the verified single commit, with a compare-and-swap on its assigned ref. */
+	async acceptReviewerCandidate(
+		job: RepoRunKey,
+		repo: EnrolledRepo,
+		workspace: WorktreeLease,
+		path: string,
+		head: string,
+	): Promise<void> {
+		if (!sha(head) || head === workspace.baseSha)
+			throw new Error("Invalid reviewer candidate head");
+		await this.validate(job, repo, workspace);
+		const privateDir = mkdtempSync(join(repo.clonePath, ".eregion-candidate-"));
+		try {
+			const bundle = join(privateDir, "candidate.bundle");
+			writeFileSync(bundle, readBoundedBytes(path, 16 * 1024 * 1024), {
+				flag: "wx",
+				mode: 0o600,
+			});
+			const ref = `refs/heads/${workspace.branch}`;
+			const git = (args: string[], index?: string) =>
+				this.command(
+					"git",
+					["-c", "core.fsmonitor=false", ...args],
+					workspace.path,
+					{ ...gitEnvironment(), ...(index ? { GIT_INDEX_FILE: index } : {}) },
+				);
+			if (
+				(await git(["bundle", "list-heads", bundle])).trim() !==
+				`${head} ${ref}`
+			)
+				throw new Error("Bundle does not name the assigned commit and branch");
+			const current = (await git(["rev-parse", "HEAD"])).trim();
+			if (current !== head && current !== workspace.baseSha)
+				throw new Error("Candidate branch already moved");
+			if (current !== head) {
+				await git(["bundle", "verify", bundle]);
+				await git([
+					"-c",
+					"fetch.fsckObjects=true",
+					"fetch",
+					"--no-auto-maintenance",
+					"--no-write-fetch-head",
+					"--no-tags",
+					"--no-recurse-submodules",
+					"--",
+					bundle,
+					ref,
+				]);
+			}
+			if (
+				(await git(["rev-list", "--parents", "-n1", head])).trim() !==
+					`${head} ${workspace.baseSha}` ||
+				(await git(["symbolic-ref", "HEAD"])).trim() !== ref
+			)
+				throw new Error(
+					"Candidate commit is not scoped to the assigned base and branch",
+				);
+			const index = join(privateDir, "index");
+			await git(["read-tree", head], index);
+			await git(
+				["diff", "--no-ext-diff", "--no-textconv", "--quiet", head, "--"],
+				index,
+			);
+			if ((await git(UNTRACKED_CANDIDATE_FILES, index)).trim())
+				throw new Error("Candidate omits untracked working files");
+			await git(["update-ref", ref, head, current]);
+			await git(["read-tree", head]);
+		} finally {
+			rmSync(privateDir, { recursive: true, force: true });
+		}
 	}
 	async ensureWorktree(
 		job: RepoRunKey,

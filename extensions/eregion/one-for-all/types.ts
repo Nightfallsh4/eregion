@@ -215,6 +215,8 @@ export interface DesignReviewState {
 	feedback: DesignFeedback[];
 	consumedFeedbackIds?: string[];
 	approvedAt?: number;
+	/** Coordinator-verified factory preview bytes; ordinary Pi reviews omit this. */
+	previewDigest?: string;
 	previewUrl?: string;
 	/** Records the one automatic browser launch for the initial mockup. */
 	previewOpenedAt?: number;

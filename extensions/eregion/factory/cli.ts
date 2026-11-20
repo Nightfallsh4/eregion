@@ -27,8 +27,23 @@ import {
 	WorkerSandbox,
 } from "./sandbox.js";
 import { assertPrivate, FactoryStore } from "./store.js";
-import { loadProjectRegistry, type ProjectRegistry } from "./projects.js";
-import { createTaskService } from "./tasks.js";
+import {
+	loadProjectRegistry,
+	type ProjectRegistry,
+	SourceRegistry,
+} from "./projects.js";
+import { createTaskService, sourceRoutingDigest } from "./tasks.js";
+import { startIngress } from "./ingress.js";
+import {
+	defaultTriage,
+	isDesignWorkflow,
+	isFactoryWorkflow,
+	isReviewWorkflow,
+	selectFactoryWorkflow,
+} from "./workflow-policy.js";
+import { ManagerService } from "./managers.js";
+import { isCommitSha } from "./forge.js";
+import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 import { startDashboard } from "./http.js";
 import { createFactoryDashboard } from "./dashboard.js";
 import { resolveOperatorDecision } from "./decision-service.js";
@@ -53,6 +68,7 @@ export interface FactoryConfig {
 	model?: string;
 	projectRegistry?: ProjectRegistry;
 	dashboard?: { secret: string; port: number };
+	ingress?: { sources: SourceRegistry; port: number };
 	release?: { targets: ForgeTarget[]; credentialsFile: string };
 }
 function text(value: unknown, label: string, max: number): string {
@@ -271,6 +287,38 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 		assertPrivate(repo.clonePath, "directory");
 		assertPrivate(repo.workspaceRoot, "directory");
 	}
+	if (input.ingress !== undefined) {
+		const { sources: entries, port = 4319 } = record(input.ingress);
+		if (
+			!projectRegistry ||
+			typeof port !== "number" ||
+			!Number.isSafeInteger(port) ||
+			port < 0 ||
+			port > 65535 ||
+			(port !== 0 && port === config.dashboard?.port)
+		)
+			throw new Error(
+				"Ingress requires a charter and a separate loopback port",
+			);
+		if (
+			dirs.some(
+				(root) =>
+					resolve(path) === root || resolve(path).startsWith(`${root}/`),
+			)
+		)
+			throw new Error("Ingress config must be outside worker and state roots");
+		const sources = new SourceRegistry(projectRegistry, entries);
+		if (
+			sources
+				.bindings()
+				.some(
+					({ projectId, repoId }) =>
+						!identities.has(JSON.stringify([projectId, repoId])),
+				)
+		)
+			throw new Error("Intake source repository is not enrolled for execution");
+		config.ingress = { sources, port };
+	}
 	if (input.release !== undefined)
 		config.release = releaseEnrollment(input.release, config);
 	return config;
@@ -323,7 +371,10 @@ function invocationFor(
 				workspace: job.workspace,
 				options: job.options,
 				response: job.response,
-				priorResponses: job.answerHistory?.slice(0, -1),
+				priorResponses: job.response
+					? job.answerHistory?.slice(0, -1)
+					: job.answerHistory,
+				designResponse: job.designResponse,
 			}
 		: undefined;
 }
@@ -347,9 +398,16 @@ function recoverOutcome(
 		)
 			return null;
 		const outcome = record(result.outcome);
-		return outcome.status === "completed" ||
-			outcome.status === "failed" ||
-			outcome.status === "cancelled"
+		if (outcome.status === "completed") {
+			const review =
+				input.options.workflow && isReviewWorkflow(input.options.workflow);
+			if (review)
+				return isCommitSha(outcome.reviewCommitSha)
+					? { status: "completed", reviewCommitSha: outcome.reviewCommitSha }
+					: null;
+			return { status: "completed" };
+		}
+		return outcome.status === "failed" || outcome.status === "cancelled"
 			? { status: outcome.status }
 			: null;
 	} catch {
@@ -357,7 +415,8 @@ function recoverOutcome(
 	}
 }
 
-type Provisioner = Pick<WorktreeProvisioner, "resolveBase" | "ensureWorktree">;
+type Provisioner = Pick<WorktreeProvisioner, "resolveBase" | "ensureWorktree"> &
+	Partial<Pick<WorktreeProvisioner, "acceptReviewerCandidate">>;
 type Sandbox = Pick<
 	WorkerSandbox,
 	"identity" | "verify" | "launch" | "liveness" | "exitCode" | "cancel"
@@ -464,10 +523,34 @@ export class FactoryCoordinator {
 						: null;
 				if (
 					outcome?.status === "paused" &&
-					(!validQuestions(outcome.request.payload.questions) ||
+					((outcome.request.kind === "clarification" &&
+						!validQuestions(outcome.request.payload.questions)) ||
 						outcome.checkpointId === running.response?.checkpointId)
 				)
 					outcome = null;
+				if (
+					outcome?.status === "completed" &&
+					running.options?.workflow &&
+					isReviewWorkflow(running.options.workflow)
+				) {
+					try {
+						if (
+							!input ||
+							!outcome.reviewCommitSha ||
+							!this.worktrees.acceptReviewerCandidate
+						)
+							throw new Error("Missing independent candidate verification");
+						await this.worktrees.acceptReviewerCandidate(
+							running.key,
+							this.config.repo,
+							input.workspace,
+							join(attempt, REVIEW_BUNDLE),
+							outcome.reviewCommitSha,
+						);
+					} catch {
+						outcome = { status: "failed" };
+					}
+				}
 				try {
 					this.store.reconcileJob(
 						running.key,
@@ -498,7 +581,12 @@ export class FactoryCoordinator {
 		}
 		const job = this.store.dispatchableJobs().find(ownsJob);
 		if (!job) return;
-		await this.sandbox.verify();
+		try {
+			await this.sandbox.verify();
+		} catch (error) {
+			this.store.blockUnstartedJob(job.key, now);
+			throw error;
+		}
 		const lease = this.store.reserveJob(
 			job.key,
 			now,
@@ -577,7 +665,7 @@ export async function runFactoryCli(
 			flags.has(name) ||
 			(name !== "config" &&
 				!routes[route].includes(name) &&
-				!(route === "submit" && name === "source"))
+				!(route === "submit" && ["source", "workflow"].includes(name)))
 		)
 			throw new Error("Invalid factory arguments");
 		flags.set(name, args[index + 1]);
@@ -598,6 +686,12 @@ export async function runFactoryCli(
 				const project = flags.get("project") ?? "";
 				const title = text(flags.get("title"), "title", 256);
 				const request = text(flags.get("request"), "request", 24_000);
+				const workflow = flags.get("workflow");
+				if (
+					workflow !== undefined &&
+					(!config.projectRegistry || !isFactoryWorkflow(workflow))
+				)
+					throw new Error("Invalid portfolio workflow");
 				if (config.projectRegistry) {
 					const task = createTaskService({
 						store,
@@ -606,12 +700,17 @@ export async function runFactoryCli(
 						projectId: project,
 						title,
 						request,
+						workflow: isFactoryWorkflow(workflow) ? workflow : undefined,
 						source: {
 							kind: "cli",
 							externalId:
 								flags.get("source") ??
 								createHash("sha256")
-									.update(`${project}\0${title}\0${request}`)
+									.update(
+										workflow
+											? `${project}\0${title}\0${request}\0${workflow}`
+											: `${project}\0${title}\0${request}`,
+									)
 									.digest("hex"),
 						},
 					});
@@ -688,8 +787,19 @@ export async function runFactoryCli(
 							allowsScope(config, job.key) &&
 							job.key.taskId === flags.get("task"),
 					);
-				if (!job) throw new Error("Unknown task");
-				store.cancelJob(job.key, now);
+				if (job) store.cancelJob(job.key, now);
+				else {
+					const task = store.getTask(flags.get("task") ?? "");
+					if (
+						!task ||
+						!allowsScope(config, {
+							projectId: task.projectId,
+							taskId: task.id,
+						}) ||
+						!store.cancelUnstartedTask(task.id, now)
+					)
+						throw new Error("Unknown or already started task");
+				}
 				break;
 			}
 			case "resolve": {
@@ -749,32 +859,62 @@ async function serve(
 	await Promise.all(workers.map(({ sandbox }) => sandbox.verify()));
 	const registry = config.projectRegistry;
 	const tasks = registry && createTaskService({ store, registry });
+	const managers =
+		registry &&
+		new ManagerService({
+			store,
+			registry,
+			provider: async (context) =>
+				context.project
+					? defaultTriage(context.task, context.project)
+					: { kind: "block", reason: "No project triage context" },
+		});
 	const scheduler =
 		registry &&
+		managers &&
 		createScheduler({
 			store,
 			registry,
 			capacity,
-			prepareJob: (task) => {
+			triage: (task) => managers.triageTask(task.id),
+			prepareJob: (task, proposal) => {
 				const charter = registry.project(task.projectId);
 				const enrolled = workers.filter(
 					({ repo }) =>
 						repo.projectId === task.projectId &&
 						charter?.repos.some(({ id }) => id === repo.repoId),
 				);
+				if (!charter?.actions.includes("create-branch") || !proposal)
+					return null;
+				const workflow = selectFactoryWorkflow(task, charter, proposal);
 				if (
-					enrolled.length !== 1 ||
-					charter?.version !== task.charterVersion ||
-					!charter.workflows.includes("pbt") ||
-					!charter.actions.includes("create-branch")
+					typeof workflow !== "string" ||
+					(isDesignWorkflow(workflow) && !config.dashboard)
 				)
 					return null;
-				const [{ repo, fingerprint }] = enrolled;
+				let worker = enrolled.length === 1 ? enrolled[0] : undefined;
+				if ("sourceId" in task.source) {
+					const source = config.ingress?.sources.enrollment(
+						task.source.sourceId,
+					)?.binding;
+					if (
+						!source ||
+						!registry.allowsSource(source) ||
+						source.projectId !== task.projectId ||
+						source.repoId !== task.source.repoId ||
+						sourceRoutingDigest(source) !== task.source.routingDigest
+					)
+						return null;
+					worker = enrolled.find(({ repo }) => repo.repoId === source.repoId);
+				}
+				if (!worker) return null;
+				const { repo, fingerprint } = worker;
 				return {
 					repoId: repo.repoId,
 					configFingerprint: fingerprint,
 					options: {
 						request: task.request,
+						workflow,
 						qualityProfile: repo.qualityProfile,
 						model: config.model,
 					},
@@ -826,13 +966,23 @@ async function serve(
 	if (runtime.signal?.aborted) stop();
 	runtime.signal?.addEventListener("abort", stop, { once: true });
 	let dashboard: ReturnType<typeof startDashboard> | undefined;
+	let ingress: ReturnType<typeof startIngress> | undefined;
 	try {
+		if (config.ingress && tasks) {
+			ingress = startIngress(
+				config.ingress.sources,
+				tasks,
+				config.ingress.port,
+			);
+			output(`Factory webhook receiver at http://127.0.0.1:${ingress.port}`);
+		}
 		dashboard = config.dashboard
 			? startDashboard(
 					createFactoryDashboard({
 						secret: config.dashboard.secret,
 						store,
 						tasks,
+						sources: config.ingress?.sources,
 						release,
 						actor: { id: config.operatorId, role: "operator" },
 						allowsScope: (scope) => allowsScope(config, scope),
@@ -886,6 +1036,7 @@ async function serve(
 			);
 		}
 	} finally {
+		ingress?.stop(true);
 		dashboard?.stop(true);
 		runtime.signal?.removeEventListener("abort", stop);
 		process.off("SIGINT", stop);

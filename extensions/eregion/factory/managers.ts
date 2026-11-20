@@ -12,9 +12,17 @@ import type {
 import type { ProjectRegistry } from "./projects.js";
 import type { RepoPlanService } from "./repo-plan.js";
 import type { FactoryStore } from "./store.js";
+import { selectFactoryWorkflow, type TaskClass } from "./workflow-policy.js";
 
 export type TriageProposal =
-	| { kind: "dispatch"; workflow: string }
+	| { kind: "dispatch"; workflow: string; executor?: string }
+	| {
+			kind: "dispatch";
+			taskClass: TaskClass;
+			interactive?: boolean;
+			preview?: boolean;
+			executor?: string;
+	  }
 	| { kind: "answer"; answer: string }
 	| { kind: "escalate"; reason: string }
 	| { kind: "block"; reason: string };
@@ -29,7 +37,10 @@ export type ManagerRecommendation =
 	| { kind: "block"; reason: string };
 export interface ManagerContext {
 	role: "project-manager" | "first-mate";
-	task: Pick<Task, "id" | "projectId" | "title" | "request" | "charterVersion">;
+	task: Pick<
+		Task,
+		"id" | "projectId" | "title" | "request" | "charterVersion" | "workflow"
+	>;
 	project?: {
 		id: string;
 		productContext: string;
@@ -75,11 +86,10 @@ export class ManagerService {
 		});
 		if (!this.isTriageProposal(proposal))
 			throw new Error("Invalid Project Manager proposal");
-		if (
-			proposal.kind === "dispatch" &&
-			!charter.workflows.includes(proposal.workflow)
-		)
-			throw new Error("Workflow is not allowed by the charter");
+		if (proposal.kind === "dispatch") {
+			const selected = selectFactoryWorkflow(task, charter, proposal);
+			if (typeof selected !== "string") throw new Error(selected.reason);
+		}
 		return proposal;
 	}
 
@@ -119,6 +129,11 @@ export class ManagerService {
 		input: DecisionInput,
 		actor: AuthenticatedActor,
 	): DecisionRequest {
+		if (
+			input.kind === "permission" &&
+			input.payload.operation === "design_signoff"
+		)
+			throw new Error("Only the worker checkpoint can request design sign-off");
 		if (actor.id !== input.requester.id || actor.role !== input.requester.role)
 			throw new Error("Decision requester identity mismatch");
 		if (actor.role === "operator") {
@@ -177,6 +192,7 @@ export class ManagerService {
 			title: task.title,
 			request: task.request,
 			charterVersion: task.charterVersion,
+			workflow: task.workflow,
 		};
 	}
 	private isTriageProposal(value: unknown): value is TriageProposal {

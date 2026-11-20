@@ -4,9 +4,13 @@ import type {
 	Decision,
 	DecisionRequest,
 	DecisionScope,
+	DesignPreview,
+	RepoRunKey,
 	FactoryJob,
 	ReviewPacket,
 	ReleaseAction,
+	SourceStatus,
+	Task,
 } from "./contracts.js";
 import {
 	allowsDecisionScope,
@@ -16,6 +20,9 @@ import type { ReleaseOutcome } from "./forge.js";
 import type { ReleaseService } from "./release.js";
 import type { FactoryStore } from "./store.js";
 import type { TaskService } from "./tasks.js";
+import type { SourceRegistry } from "./projects.js";
+import { sameDesign } from "./design.js";
+import type { FactoryWorkflowId } from "./workflow-policy.js";
 
 function jobSummary(job: FactoryJob) {
 	return {
@@ -26,6 +33,8 @@ function jobSummary(job: FactoryJob) {
 		branch: job.workspace?.branch,
 		baseSha: job.baseSha,
 		cancelRequested: job.cancelRequested,
+		workflow: job.options?.workflow,
+		reviewCommitSha: job.reviewCommitSha,
 	};
 }
 
@@ -34,6 +43,7 @@ export interface DashboardSnapshot {
 		id?: unknown;
 		title?: unknown;
 		state?: unknown;
+		sourceContext?: Task["sourceContext"];
 		jobs?: ReturnType<typeof jobSummary>[];
 		packet?: Pick<
 			ReviewPacket,
@@ -50,6 +60,7 @@ export interface DashboardSnapshot {
 	}>;
 	events: Array<{ cursor?: unknown; summary?: unknown }>;
 	requests?: DecisionRequest[];
+	sources?: (SourceStatus & { projectId: string; kind: string })[];
 }
 export interface DashboardServices {
 	secret: string;
@@ -57,6 +68,8 @@ export interface DashboardServices {
 	submitTask?: (input: Record<string, unknown>) => unknown;
 	requestQuestion?: (input: Record<string, unknown>) => unknown;
 	applyRelease?: (requestId: string) => Promise<ReleaseOutcome>;
+	designPreview?: (requestId: string) => DesignPreview | undefined;
+	setSourcePaused?: (sourceId: string, paused: boolean) => SourceStatus;
 	publishDrafts?: (packetId: string) => Promise<unknown>;
 	requestRelease?: (
 		packetId: string,
@@ -72,11 +85,19 @@ export function createFactoryDashboard(options: {
 	secret: string;
 	store: FactoryStore;
 	tasks?: TaskService;
+	sources?: SourceRegistry;
 	release?: ReleaseService;
 	actor: AuthenticatedActor;
 	allowsScope: (scope: DecisionScope) => boolean;
 }): DashboardServices {
-	const { store, tasks, actor, allowsScope, release } = options;
+	const { store, tasks, actor, allowsScope, release, sources } = options;
+	const allowedSources = sources
+		?.bindings()
+		.filter(
+			({ projectId, repoId }) =>
+				actor.role === "operator" &&
+				allowsScope({ projectId, repoId, taskId: "" }),
+		);
 	const authorizePacket = (packetId: string) => {
 		const packet = store.getReviewPacket(packetId);
 		const task = packet && store.getTask(packet.taskId);
@@ -93,6 +114,27 @@ export function createFactoryDashboard(options: {
 	};
 	return {
 		secret: options.secret,
+		designPreview: (requestId) => {
+			const request = store.getDecision(requestId);
+			if (
+				actor.role !== "operator" ||
+				request?.kind !== "permission" ||
+				request.payload.operation !== "design_signoff" ||
+				request.status !== "pending" ||
+				request.assignee !== actor.id ||
+				request.expiresAt <= Date.now() ||
+				!allowsDecisionScope(request, allowsScope)
+			)
+				return;
+			const job = store.getJob(request.scope as RepoRunKey);
+			if (
+				job?.state === "waiting" &&
+				job.requestId === requestId &&
+				job.preview &&
+				sameDesign(request.payload.scope, job.preview.scope)
+			)
+				return job.preview;
+		},
 		snapshot: () => {
 			const jobs = new Map<string, FactoryJob[]>();
 			for (const job of store.jobs()) {
@@ -122,6 +164,7 @@ export function createFactoryDashboard(options: {
 						title,
 						state,
 						waitingReason,
+						sourceContext: task.sourceContext,
 						jobs: entries.map(jobSummary),
 						packet:
 							packet && canViewPacket
@@ -149,6 +192,7 @@ export function createFactoryDashboard(options: {
 					title: job.title ?? job.key.taskId,
 					state: job.state,
 					waitingReason: undefined,
+					sourceContext: undefined,
 					jobs: entries.map(jobSummary),
 					packet: undefined,
 					releases: [],
@@ -156,6 +200,11 @@ export function createFactoryDashboard(options: {
 			}
 			return {
 				tasks: summaries,
+				sources: allowedSources?.map(({ sourceId, projectId, kind }) => ({
+					...store.sourceStatus(sourceId),
+					projectId,
+					kind,
+				})),
 				events: store
 					.eventsAfter(0, 1000)
 					.filter((event) => allowsScope(event.scope)),
@@ -168,6 +217,13 @@ export function createFactoryDashboard(options: {
 					),
 			};
 		},
+		setSourcePaused:
+			allowedSources &&
+			((id, paused) => {
+				if (!allowedSources.some(({ sourceId }) => sourceId === id))
+					throw new Error("Unknown source");
+				return store.setSourcePaused(id, paused);
+			}),
 		submitTask:
 			tasks &&
 			((input) =>
@@ -175,6 +231,7 @@ export function createFactoryDashboard(options: {
 					projectId: input.projectId as string,
 					title: input.title as string,
 					request: input.request as string,
+					workflow: input.workflow as FactoryWorkflowId | undefined,
 					source: { kind: "manual", externalId: randomUUID() },
 				})),
 		publishDrafts:
@@ -211,6 +268,8 @@ export function createFactoryDashboard(options: {
 				decision as Decision,
 				actor,
 				allowsScope,
+				Date.now(),
+				"dashboard",
 			),
 	};
 }
@@ -244,6 +303,54 @@ function page(markup: string, status = 200): Response {
 	);
 }
 
+const previewElements = new Set(
+	"html head body title style main header footer nav section article aside div span p h1 h2 h3 h4 h5 h6 ul ol li dl dt dd table caption thead tbody tfoot tr th td strong em b i small pre code blockquote hr br figure figcaption img details summary label button input textarea a".split(
+		" ",
+	),
+);
+const previewAttributes = new Set(
+	"id class style title alt width height colspan rowspan open disabled placeholder type value role lang dir".split(
+		" ",
+	),
+);
+
+function staticPreview(preview: DesignPreview): Response {
+	const response = new Response(preview.html, {
+		headers: {
+			"content-type": "text/html; charset=utf-8",
+			"content-security-policy":
+				"sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+			"x-content-type-options": "nosniff",
+			"referrer-policy": "no-referrer",
+			"cache-control": "no-store",
+			"x-eregion-preview-digest": preview.scope.previewDigest,
+		},
+	});
+	return new HTMLRewriter()
+		.on("*", {
+			element(element) {
+				if (!previewElements.has(element.tagName)) {
+					element.remove();
+					return;
+				}
+				for (const [name, value] of [...element.attributes]) {
+					if (
+						previewAttributes.has(name) ||
+						/^aria-[a-z-]+$/.test(name) ||
+						(element.tagName === "img" &&
+							name === "src" &&
+							/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(
+								value,
+							))
+					)
+						continue;
+					element.removeAttribute(name);
+				}
+			},
+		})
+		.transform(response);
+}
+
 function decisionForm(request: DecisionRequest): string {
 	const action = `/api/requests/${encodeURIComponent(request.requestId)}/resolve`;
 	const fields =
@@ -258,7 +365,10 @@ function decisionForm(request: DecisionRequest): string {
 						return `<p><label>${escapeHtml(text)} ${input}</label></p>`;
 					})
 					.join("")}<button name="action" value="answer">Answer</button>`
-			: '<button name="action" value="approve">Approve</button> <button name="action" value="deny">Deny</button>';
+			: request.kind === "permission" &&
+					request.payload.operation === "design_signoff"
+				? `<p><a href="/api/requests/${encodeURIComponent(request.requestId)}/preview" target="_blank" rel="noopener noreferrer">View static preview</a></p><button name="action" value="approve">Approve this preview</button> <button name="action" value="deny">Reject design</button> <label>Revision feedback <input name="feedback" maxlength="4096"></label> <button name="action" value="revise">Request revision</button>`
+				: '<button name="action" value="approve">Approve</button> <button name="action" value="deny">Deny</button>';
 	return `<form method="post" action="${action}"><input type="hidden" name="version" value="${request.version}">${fields}</form>`;
 }
 
@@ -283,7 +393,7 @@ function portfolioPage(
 	const tasks = snapshot.tasks
 		.map(
 			(task) =>
-				`<li>${escapeHtml(task.title)}${task.state ? ` — ${escapeHtml(task.state)}` : ""}${task.jobs?.length ? `<ul>${task.jobs.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)}${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}</li>`).join("")}</ul>` : ""}${releaseSummary(task)}</li>`,
+				`<li>${escapeHtml(task.title)}${task.state ? ` — ${escapeHtml(task.state)}` : ""}${task.jobs?.length ? `<ul>${task.jobs.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)}${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}</li>`).join("")}</ul>` : ""}${task.sourceContext ? `<details><summary>Untrusted source context</summary><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p></details>` : ""}${releaseSummary(task)}</li>`,
 		)
 		.join("");
 	const requests = snapshot.requests
@@ -299,8 +409,14 @@ function portfolioPage(
 				`<li><p>${escapeHtml(request.kind)}: ${escapeHtml(request.reason)} · ${escapeHtml(request.requester.role)} (${escapeHtml(request.requester.id)}) · version ${request.version}</p><p>Scope: ${escapeHtml(JSON.stringify(request.scope))}</p>${request.kind === "clarification" ? "" : `<pre>${escapeHtml(JSON.stringify(request.payload, null, 2))}</pre>`}${request.status === "pending" ? decisionForm(request) : `<form method="post" action="/api/requests/${encodeURIComponent(request.requestId)}/apply-release"><button>Apply approved release or reconcile</button></form>`}</li>`,
 		)
 		.join("");
+	const sources = snapshot.sources
+		?.map(
+			(source) =>
+				`<li>${escapeHtml(source.projectId)} / ${escapeHtml(source.sourceId)} (${escapeHtml(source.kind)}) — ${source.paused ? "paused" : "active"}; ignored ${source.ignored}, paused drops ${source.discardedPaused}, rate-limited ${source.rateLimited}, backlog-full ${source.backlogFull}, archived receipts ${source.archivedReceipts}. ${escapeHtml(source.lastReason)} <form method="post" action="/api/sources/${encodeURIComponent(source.sourceId)}/pause"><button name="paused" value="${!source.paused}">${source.paused ? "Resume" : "Pause"}</button></form></li>`,
+		)
+		.join("");
 	return page(
-		`<h1>Portfolio</h1><ul>${tasks}</ul><h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul>`,
+		`<h1>Portfolio</h1><ul>${tasks}</ul>${sources ? `<h2>External sources</h2><ul>${sources}</ul>` : ""}<h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul>`,
 	);
 }
 
@@ -370,6 +486,39 @@ export function createDashboardHandler(
 				);
 			return new Response("Unauthorized", { status: 401 });
 		}
+		const pause = /^\/api\/sources\/([a-zA-Z0-9_-]{1,100})\/pause$/.exec(
+			url.pathname,
+		);
+		if (pause && request.method === "POST") {
+			if (!services.setSourcePaused)
+				return new Response("Not found", { status: 404 });
+			const body = form
+				? (await request.formData().catch(() => null))?.get("paused")
+				: (await request.json().catch(() => null))?.paused;
+			const paused =
+				form && (body === "true" || body === "false") ? body === "true" : body;
+			if (typeof paused !== "boolean")
+				return new Response("Invalid pause state", { status: 400 });
+			try {
+				const state = services.setSourcePaused(pause[1], paused);
+				return form
+					? new Response(null, {
+							status: 303,
+							headers: { location: "/", "cache-control": "no-store" },
+						})
+					: json(state);
+			} catch {
+				return new Response("Not found", { status: 404 });
+			}
+		}
+		const previewRoute = /^\/api\/requests\/([^/]+)\/preview$/.exec(
+			url.pathname,
+		);
+		if (previewRoute && request.method === "GET") {
+			const preview = services.designPreview?.(previewRoute[1]);
+			if (!preview) return new Response("Not found", { status: 404 });
+			return staticPreview(preview);
+		}
 		const snapshot = services.snapshot();
 		if (url.pathname === "/api/portfolio" && request.method === "GET")
 			return json(snapshot);
@@ -420,6 +569,7 @@ export function createDashboardHandler(
 							version: Number(fields.get("version")),
 							decision: {
 								action: fields.get("action"),
+								feedback: fields.get("feedback"),
 								answers: Object.fromEntries(
 									[...fields.entries()]
 										.filter(([name]) => name.startsWith("answer."))

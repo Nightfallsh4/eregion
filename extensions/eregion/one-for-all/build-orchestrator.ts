@@ -52,7 +52,8 @@ import type {
 } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { updateUI } from "./ui.js";
-import { projectAgentPath } from "../package-paths.js";
+import { packagePath, projectAgentPath } from "../package-paths.js";
+import type { FactoryWorkflowInvocation } from "../factory/contracts.js";
 import { profileForRole } from "../agent-profiles/storage.js";
 import { refreshOpenRouterModels } from "../openrouter-dynamic-models/index.js";
 import {
@@ -87,10 +88,24 @@ export async function runBuildWorkflow(
 	efforts?: SubagentEfforts,
 	overrides?: ExecutionOverrides,
 	tier?: string,
+	factory?: FactoryWorkflowInvocation,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const resumed = Boolean(resumeState);
-	const runId = resumeState?.runId || createRunId();
+	if (
+		(factory &&
+			(ctx.hasUI ||
+				workflowId !== "b" ||
+				resumed ||
+				documentationRequested ||
+				factory.response ||
+				factory.approvedDesign)) ||
+		resumeState?.factory
+	)
+		throw new Error("Invalid factory build workflow mode");
+	const runId = factory?.runId ?? resumeState?.runId ?? createRunId();
+	const agentPath = (name: string) =>
+		factory ? packagePath("agents", name) : projectAgentPath(cwd, name);
 	const runDir = resumeState?.activityLogPath
 		? path.dirname(path.resolve(resumeState.activityLogPath))
 		: path.join(cwd, RUNS_DIR, runId);
@@ -124,6 +139,7 @@ export async function runBuildWorkflow(
 		eventCount: 0,
 		documentationRequested,
 	};
+	if (factory) state.factory = { key: factory.key, version: factory.version };
 	state.workflowName = "b";
 	state.workflowId = state.workflowId || workflowId;
 	state.tier = state.tier || tier;
@@ -187,7 +203,8 @@ export async function runBuildWorkflow(
 	updateUI(ctx, state);
 
 	try {
-		const qualityConfig: QualityConfig = readQualityConfig(cwd);
+		const qualityConfig: QualityConfig =
+			factory?.qualityProfile ?? readQualityConfig(cwd);
 		state.qualityProfile = {
 			commands: qualityConfig.commands,
 			required: qualityConfig.required,
@@ -205,12 +222,18 @@ export async function runBuildWorkflow(
 			);
 			return !model || !ctx.modelRegistry.hasConfiguredAuth(model);
 		});
-		if (missingOpenRouterModel) await refreshOpenRouterModels(pi);
+		if (!factory && missingOpenRouterModel) await refreshOpenRouterModels(pi);
 
-		const resolvedModels = resolveSubagentModels(
-			ctx,
-			resumed && state.agentModels ? state.agentModels : models,
-		);
+		const resolvedModels = factory
+			? {
+					builder: factory.model,
+					getDocs: factory.model,
+					documentation: undefined,
+				}
+			: resolveSubagentModels(
+					ctx,
+					resumed && state.agentModels ? state.agentModels : models,
+				);
 		const resolvedEfforts = resolveSubagentEfforts(
 			resumed && state.agentEfforts
 				? (state.agentEfforts as SubagentEfforts)
@@ -220,7 +243,7 @@ export async function runBuildWorkflow(
 		const builderEffort = resolvedEfforts.builder;
 		const getDocsModel = resolvedModels.getDocs;
 		const getDocsEffort = resolvedEfforts.getDocs;
-		const herdrTui = isHerdrTuiEnabled();
+		const herdrTui = !factory && isHerdrTuiEnabled();
 		const tui = herdrTui
 			? { runId, agentKey: "builder", tabLabel: "b build", workflowPrefix: "b" }
 			: undefined;
@@ -243,7 +266,9 @@ export async function runBuildWorkflow(
 		if (!resumed)
 			applyResolvedExecution(
 				state,
-				resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides),
+				factory
+					? resolveExecution({})
+					: resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides),
 				probeClaudeCli,
 			);
 		const subagentExecution = (role: SubagentRole) =>
@@ -274,7 +299,8 @@ export async function runBuildWorkflow(
 			onSession: (record: AgentSessionRecord) =>
 				recordAgentSession(cwd, state, pi, record),
 			claudeLifecycle,
-			permissionContext: ctx,
+			permissionContext: factory ? undefined : ctx,
+			factoryEntrypoint: factory?.phaseEntrypoint,
 			permissionWorkflow: "B",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
@@ -286,7 +312,7 @@ export async function runBuildWorkflow(
 		const runBuilderTurn = async (task: string, phase: string) =>
 			runSubagent({
 				cwd,
-				agentPath: projectAgentPath(cwd, "builder.md"),
+				agentPath: agentPath("builder.md"),
 				model: builderModel,
 				task,
 				tools: ["edit", "write", "read", "bash", "grep", "find", "ls"],
@@ -299,7 +325,7 @@ export async function runBuildWorkflow(
 		const runGetDocs = (task: string, options: GetDocsRunOptions) =>
 			runSubagent({
 				cwd,
-				agentPath: projectAgentPath(cwd, "get-docs.md"),
+				agentPath: agentPath("get-docs.md"),
 				model: getDocsModel,
 				task,
 				tools: ["edit", "write", "read", "grep", "find", "ls"],

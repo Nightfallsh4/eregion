@@ -1,4 +1,6 @@
 import type { QualityConfig } from "../one-for-all/quality.js";
+import type { FactoryWorkflowId } from "./workflow-policy.js";
+import type { ReviewerCandidate } from "./reviewer-candidate.js";
 
 export type ProjectId = string;
 export type RepoId = string;
@@ -39,7 +41,8 @@ export type DecisionPayload =
 			kind: "permission";
 			payload:
 				| { operation: "dependency-access"; scope: { registry: string } }
-				| { operation: "add_one_retry"; scope: { jobId: JobId } };
+				| { operation: "add_one_retry"; scope: { jobId: JobId } }
+				| { operation: "design_signoff"; scope: DesignScope };
 	  }
 	| {
 			kind: "release";
@@ -61,7 +64,8 @@ export type DecisionInput = DecisionPayload & {
 };
 export type Decision =
 	| { action: "answer"; answers: Record<string, string> }
-	| { action: "approve" | "deny" };
+	| { action: "approve" | "deny" }
+	| { action: "revise"; feedback: string };
 export interface DecisionResolution {
 	requestId: RequestId;
 	scope: DecisionScope;
@@ -97,12 +101,28 @@ export interface EnrolledRepo {
 }
 export interface PinnedPbtOptions {
 	request: string;
+	workflow?: FactoryWorkflowId;
 	qualityProfile: QualityConfig;
 	model?: string;
 }
 export interface FactoryCheckpoint {
 	id: CheckpointId;
 	questions: FactoryQuestion[];
+}
+export interface DesignScope {
+	jobId: JobId;
+	previewRevision: number;
+	previewDigest: string;
+}
+export interface DesignPreview {
+	scope: DesignScope;
+	html: string;
+}
+export type DesignResponse = DesignScope &
+	({ action: "approve" } | { action: "revise"; feedback: string });
+export interface ApprovedDesign {
+	previewDir: string;
+	scope: DesignScope;
 }
 export interface FactoryWorkflowInvocation {
 	key: RepoRunKey;
@@ -111,6 +131,8 @@ export interface FactoryWorkflowInvocation {
 	qualityProfile: QualityConfig;
 	model: string;
 	response?: CheckpointResponse;
+	approvedDesign?: ApprovedDesign;
+	reviewerCandidate?: () => ReviewerCandidate;
 	/** Trusted runtime entry point, never read from an invocation file. */
 	phaseEntrypoint: string;
 }
@@ -118,6 +140,7 @@ export interface CheckpointResponse {
 	key: RepoRunKey;
 	runId: RunId;
 	checkpointId: CheckpointId;
+	phase?: "design";
 	answers: Record<string, string>;
 }
 export interface WorkerInvocation {
@@ -127,13 +150,25 @@ export interface WorkerInvocation {
 	options: PinnedPbtOptions;
 	response?: CheckpointResponse;
 	priorResponses?: CheckpointResponse[];
+	designResponse?: DesignResponse;
 }
 export type WorkerOutcome =
-	| { status: "completed" | "failed" | "cancelled" }
+	| { status: "completed"; reviewCommitSha?: string }
+	| { status: "failed" | "cancelled" }
 	| {
 			status: "paused";
 			checkpointId: CheckpointId;
 			request: Extract<DecisionPayload, { kind: "clarification" }>;
+			phase?: "design";
+	  }
+	| {
+			status: "paused";
+			checkpointId: CheckpointId;
+			request: {
+				kind: "permission";
+				payload: { operation: "design_signoff"; scope: DesignScope };
+			};
+			preview: DesignPreview;
 	  };
 export interface JobLease {
 	key: RepoRunKey;
@@ -174,21 +209,80 @@ export interface ProjectCharter {
 	repos: ProjectRepoRegistration[];
 	workflows: string[];
 	actions: string[];
+	/** Explicit source IDs permitted to create unattended work for this project. */
+	sources?: string[];
+	externalBacklogLimit?: number;
 }
 export interface OperatorIntent {
 	version: number;
 	standingPreferences: string[];
 	priorities: Record<ProjectId, number>;
 }
-export interface TaskSource {
-	kind: "manual" | "cli";
-	externalId: string;
+export type ExternalSourceKind = "github" | "support" | "monitoring";
+export type TaskSource =
+	| { kind: "manual" | "cli"; externalId: string }
+	| {
+			kind: ExternalSourceKind;
+			externalId: string;
+			sourceId: string;
+			repoId: RepoId;
+			routingDigest: string;
+	  };
+
+export type SourceBinding = {
+	sourceId: string;
+	projectId: ProjectId;
+	repoId: RepoId;
+	/** Owner-written instructions, never assembled from webhook fields. */
+	request: string;
+	ratePerMinute: number;
+	workflow?: FactoryWorkflowId;
+} & (
+	| {
+			kind: "github";
+			github: {
+				installationId: string;
+				repositoryId: string;
+				owner: string;
+				repository: string;
+				labels: string[];
+			};
+	  }
+	| { kind: "support" }
+	| { kind: "monitoring"; monitoring: { transitions: string[] } }
+);
+export interface SourceEvent {
+	/** Trusted enrollment chosen from the request path, never the request body. */
+	binding: SourceBinding;
+	providerEventId: string;
+	itemId: string;
+	threadId?: string;
+	eventClass: string;
+	timestamp: number;
+	title: string;
+	text: string;
+	url?: string;
+}
+export type IntakeOutcome =
+	| { outcome: "queued" | "duplicate"; taskId: TaskId }
+	| { outcome: "ignored" }
+	| { outcome: "paused" | "rate-limited" | "backlog-full"; reason: string };
+export interface SourceStatus {
+	sourceId: string;
+	paused: boolean;
+	ignored: number;
+	discardedPaused: number;
+	rateLimited: number;
+	backlogFull: number;
+	archivedReceipts: number;
+	lastReason?: string;
 }
 export interface TaskSubmission {
 	projectId: ProjectId;
 	title: string;
 	request: string;
 	source: TaskSource;
+	workflow?: FactoryWorkflowId;
 	priority?: number;
 }
 export interface AcceptanceScenario {
@@ -210,12 +304,18 @@ export interface Task {
 	title: string;
 	request: string;
 	source: TaskSource;
+	workflow?: FactoryWorkflowId;
 	priority?: number;
 	state: TaskState;
 	createdAt: number;
 	version: number;
 	charterVersion: number;
 	intentVersion?: number;
+	/** Bounded, untrusted display data. Never included in worker instructions. */
+	sourceContext?: Pick<
+		SourceEvent,
+		"text" | "url" | "timestamp" | "eventClass" | "threadId"
+	>;
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
 	waitingReason?: "triage" | "capacity" | "decision" | "blocker";
@@ -289,6 +389,10 @@ export interface FactoryJob extends JobLease {
 	workerId?: string;
 	response?: CheckpointResponse;
 	answerHistory?: CheckpointResponse[];
+	preview?: DesignPreview;
+	checkpointPhase?: "design";
+	designResponse?: DesignResponse;
+	reviewCommitSha?: string;
 	requestId?: RequestId;
 	cancelRequested?: boolean;
 	terminalAt?: number;
