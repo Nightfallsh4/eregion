@@ -51,6 +51,11 @@ import { createScheduler } from "./scheduler.js";
 import type { ForgeTarget } from "./forge.js";
 import { GitHubForge, type GitHubTokens } from "./github.js";
 import { ReleaseService } from "./release.js";
+import {
+	createImprovementService,
+	DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS,
+	type ImprovementServiceOptions,
+} from "./improvement.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
 import {
 	safeComponent,
@@ -70,6 +75,8 @@ export interface FactoryConfig {
 	dashboard?: { secret: string; port: number };
 	ingress?: { sources: SourceRegistry; port: number };
 	release?: { targets: ForgeTarget[]; credentialsFile: string };
+	/** Operator-owned allow-list; the improvement agent cannot alter it. */
+	improvement?: { allowedResources: ReadonlyMap<string, readonly string[]> };
 }
 function text(value: unknown, label: string, max: number): string {
 	if (
@@ -321,7 +328,39 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 	}
 	if (input.release !== undefined)
 		config.release = releaseEnrollment(input.release, config);
+	if (input.improvement !== undefined)
+		config.improvement = improvementEnrollment(input.improvement, config);
 	return config;
+}
+
+function improvementEnrollment(
+	value: unknown,
+	config: FactoryConfig,
+): NonNullable<FactoryConfig["improvement"]> {
+	if (!config.projectRegistry || !config.dashboard)
+		throw new Error(
+			"Improvement review requires a charter and authenticated dashboard",
+		);
+	const resources = record(record(value).resources);
+	const allowedResources = new Map<string, readonly string[]>();
+	for (const [projectId, value] of Object.entries(resources)) {
+		if (
+			!config.projectRegistry.project(projectId) ||
+			!Array.isArray(value) ||
+			value.length < 1 ||
+			value.length > 100 ||
+			value.some(
+				(resource) =>
+					typeof resource !== "string" ||
+					!/^(?:prompts|workflows)\/[a-zA-Z0-9_./-]{1,240}$/.test(resource),
+			)
+		)
+			throw new Error("Invalid improvement resource allow-list");
+		allowedResources.set(projectId, [...new Set(value)]);
+	}
+	if (!allowedResources.size)
+		throw new Error("Improvement review needs an allow-list");
+	return { allowedResources };
 }
 
 function allowsScope(config: FactoryConfig, scope: DecisionScope): boolean {
@@ -432,6 +471,8 @@ interface FactoryRuntimeOptions {
 	signal?: AbortSignal;
 	worktrees?: Provisioner & Pick<WorktreeProvisioner, "validate">;
 	createSandbox?: (repo: EnrolledRepo, store: FactoryStore) => Sandbox;
+	/** Injected coordinator integration; its context is redacted by ImprovementService. */
+	improvementProvider?: ImprovementServiceOptions["provider"];
 }
 
 export class FactoryCoordinator {
@@ -959,6 +1000,14 @@ async function serve(
 				operatorId: config.operatorId,
 			});
 		})();
+	const improvement =
+		config.improvement && runtime.improvementProvider
+			? createImprovementService({
+					store,
+					provider: runtime.improvementProvider,
+					allowedResources: config.improvement.allowedResources,
+				})
+			: undefined;
 	const controller = new AbortController();
 	const stop = () => controller.abort();
 	process.on("SIGINT", stop);
@@ -996,6 +1045,7 @@ async function serve(
 				: "Factory coordinator started",
 		);
 		let nextSweep = 0;
+		let nextImprovementReview = 0;
 		while (!controller.signal.aborted) {
 			try {
 				const now = Date.now();
@@ -1020,6 +1070,14 @@ async function serve(
 					const report = await sweepRetention(store, now, DEFAULT_RETENTION);
 					if (report.pressure)
 						output("Factory retention quota exceeded; protected files kept");
+				}
+				if (improvement && now >= nextImprovementReview) {
+					nextImprovementReview = now + DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS;
+					const proposals = await improvement.runImprovementReview(now);
+					if (proposals.length)
+						output(
+							`Factory improvement review recorded ${proposals.length} proposal(s)`,
+						);
 				}
 				await scheduler?.tickScheduler(now);
 				// Wait for every tick, even if one worker reports an error.

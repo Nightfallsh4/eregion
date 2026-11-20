@@ -4,6 +4,10 @@
 
 The factory dashboard is local-only: bind it on `127.0.0.1` (default port `4318`) and sign in with the operator secret held in the private factory home. The session cookie is `HttpOnly` and `SameSite=Strict`; state-changing requests must originate from that exact local dashboard origin. Use the dashboard’s decision inbox to answer clarifications or approve/deny only the displayed, versioned scope. A stale page is rejected rather than silently resolving a newer request—the computer is obstinate here for once, and quite correctly.
 
+### Supervised improvements and canaries
+
+Improvement proposals are evidence only. Approving one creates ordinary scoped work; it never activates a resource. A pilot activation requires a second, separate operator decision naming one project, resource, exact candidate revision, known-good revision, metric, and minimum sample. The dashboard retains the canary’s pinned rollback revision after raw logs expire. A regressed required gate stops further canary admission and presents a fresh explicit restore decision; promoting or restoring a resource is never inferred from a dashboard metric or agent recommendation.
+
 
 `eregion` is a shareable [pi package](https://pi.dev) containing the current
 coding workflow configuration. It can be pushed to GitHub, installed on many

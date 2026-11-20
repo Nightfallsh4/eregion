@@ -21,6 +21,8 @@ export interface RetentionReport {
 	removed: number;
 	reclaimedBytes: number;
 	unsafe: number;
+	/** Compact redacted summaries expire on telemetry retention, not raw-log retention. */
+	outcomesExpired: number;
 	bytes: number;
 	pressure: boolean;
 }
@@ -171,6 +173,7 @@ export async function sweepRetention(
 		removed,
 		reclaimedBytes,
 		unsafe,
+		outcomesExpired: store.compactOutcomeSummaries(now - policy.telemetryMs),
 		...store.compactRetention(now, now - policy.telemetryMs, policy.maxBytes),
 	};
 }

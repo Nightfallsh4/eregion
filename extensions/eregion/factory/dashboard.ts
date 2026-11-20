@@ -1,6 +1,7 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type {
 	AuthenticatedActor,
+	Canary,
 	Decision,
 	DecisionRequest,
 	DecisionScope,
@@ -43,6 +44,7 @@ export interface DashboardSnapshot {
 		id?: unknown;
 		title?: unknown;
 		state?: unknown;
+		improvement?: Task["improvement"];
 		sourceContext?: Task["sourceContext"];
 		jobs?: ReturnType<typeof jobSummary>[];
 		packet?: Pick<
@@ -60,6 +62,7 @@ export interface DashboardSnapshot {
 	}>;
 	events: Array<{ cursor?: unknown; summary?: unknown }>;
 	requests?: DecisionRequest[];
+	canaries?: Canary[];
 	sources?: (SourceStatus & { projectId: string; kind: string })[];
 }
 export interface DashboardServices {
@@ -153,7 +156,8 @@ export function createFactoryDashboard(options: {
 					const key = JSON.stringify([task.projectId, task.id]);
 					const entries = jobs.get(key) ?? [];
 					jobs.delete(key);
-					const { id, projectId, title, state, waitingReason } = task;
+					const { id, projectId, title, state, waitingReason, improvement } =
+						task;
 					const packet = store.latestReviewPacket(task.id);
 					const canViewPacket = packet?.candidateSet.every(({ repoId }) =>
 						allowsScope({ projectId, taskId: id, repoId }),
@@ -164,6 +168,7 @@ export function createFactoryDashboard(options: {
 						title,
 						state,
 						waitingReason,
+						improvement,
 						sourceContext: task.sourceContext,
 						jobs: entries.map(jobSummary),
 						packet:
@@ -192,6 +197,7 @@ export function createFactoryDashboard(options: {
 					title: job.title ?? job.key.taskId,
 					state: job.state,
 					waitingReason: undefined,
+					improvement: undefined,
 					sourceContext: undefined,
 					jobs: entries.map(jobSummary),
 					packet: undefined,
@@ -208,6 +214,12 @@ export function createFactoryDashboard(options: {
 				events: store
 					.eventsAfter(0, 1000)
 					.filter((event) => allowsScope(event.scope)),
+				canaries: store.canaries().filter((canary) =>
+					allowsScope({
+						projectId: canary.projectId,
+						taskId: `canary:${canary.resourceId}`,
+					}),
+				),
 				requests: store
 					.decisions()
 					.filter(
@@ -409,6 +421,12 @@ function portfolioPage(
 				`<li><p>${escapeHtml(request.kind)}: ${escapeHtml(request.reason)} · ${escapeHtml(request.requester.role)} (${escapeHtml(request.requester.id)}) · version ${request.version}</p><p>Scope: ${escapeHtml(JSON.stringify(request.scope))}</p>${request.kind === "clarification" ? "" : `<pre>${escapeHtml(JSON.stringify(request.payload, null, 2))}</pre>`}${request.status === "pending" ? decisionForm(request) : `<form method="post" action="/api/requests/${encodeURIComponent(request.requestId)}/apply-release"><button>Apply approved release or reconcile</button></form>`}</li>`,
 		)
 		.join("");
+	const canaries = snapshot.canaries
+		?.map(
+			(canary) =>
+				`<li>${escapeHtml(canary.projectId)} / ${escapeHtml(canary.resourceId)} @ ${escapeHtml(canary.revision)} — ${escapeHtml(canary.state)}; ${canary.samples.passed + canary.samples.failed}/${canary.minimumSample} samples; known-good ${escapeHtml(canary.knownGoodRevision)}</li>`,
+		)
+		.join("");
 	const sources = snapshot.sources
 		?.map(
 			(source) =>
@@ -416,7 +434,7 @@ function portfolioPage(
 		)
 		.join("");
 	return page(
-		`<h1>Portfolio</h1><ul>${tasks}</ul>${sources ? `<h2>External sources</h2><ul>${sources}</ul>` : ""}<h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul>`,
+		`<h1>Portfolio</h1><ul>${tasks}</ul>${canaries ? `<h2>Canaries</h2><ul>${canaries}</ul>` : ""}${sources ? `<h2>External sources</h2><ul>${sources}</ul>` : ""}<h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul>`,
 	);
 }
 

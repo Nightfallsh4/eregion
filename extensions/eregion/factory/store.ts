@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { RUNS_DIR } from "../one-for-all/constants.js";
 import {
 	type AuthenticatedActor,
+	type Canary,
 	type DraftPr,
 	type Decision,
 	type DecisionInput,
@@ -55,7 +56,7 @@ import {
 import { isDesignWorkflow, isReviewWorkflow } from "./workflow-policy.js";
 import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 
-export const FACTORY_SCHEMA = 8;
+export const FACTORY_SCHEMA = 10;
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -109,6 +110,20 @@ const sourceMigration = `
  CREATE INDEX tasks_by_project_source ON tasks(project,source_kind,state);
  CREATE TABLE source_stats (source TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0, ignored INTEGER NOT NULL DEFAULT 0, discardedPaused INTEGER NOT NULL DEFAULT 0, rateLimited INTEGER NOT NULL DEFAULT 0, backlogFull INTEGER NOT NULL DEFAULT 0, archivedReceipts INTEGER NOT NULL DEFAULT 0, lastReason TEXT);
  CREATE TABLE project_admissions (project TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
+`;
+
+// These records deliberately contain only classified, coordinator-derived
+// outcome metadata. Raw worker artifacts remain in the separately retained
+// artifact store and are never joined into an improvement review.
+const improvementMigration = `
+ CREATE TABLE outcome_summaries (id TEXT PRIMARY KEY, job TEXT UNIQUE NOT NULL, project TEXT NOT NULL, terminal INTEGER NOT NULL, body TEXT NOT NULL);
+ CREATE INDEX outcome_summaries_by_window ON outcome_summaries(project,terminal);
+ CREATE TABLE improvement_proposals (id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, body TEXT NOT NULL);
+`;
+
+const canaryMigration = `
+ CREATE TABLE canaries (id TEXT PRIMARY KEY, request TEXT UNIQUE NOT NULL, project TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL);
+ CREATE INDEX canaries_by_project_state ON canaries(project,state);
 `;
 
 export interface TaskJobSpec {
@@ -173,6 +188,45 @@ export type FactoryArtifact = ArtifactLocator &
 		terminalAt: number;
 		holds: ArtifactHold[];
 	};
+
+/** A compact, redacted record produced atomically when a job becomes terminal. */
+export interface StoredOutcome {
+	summaryId: string;
+	jobId: string;
+	projectId: string;
+	taskId: string;
+	workflow: string;
+	revision: string;
+	workloadClass: string;
+	visibilityScope: { kind: "project"; projectId: string };
+	attemptCount: number;
+	durations: { totalMs: number; averageMs: number; p95Ms: number };
+	gateOutcomes: { passed: number; failed: number };
+	escalations: number;
+	failureReasons: Record<string, number>;
+	terminalAt: number;
+}
+
+/** Persisted proposal data is opaque to the store but must have a stable finding fingerprint. */
+export interface StoredImprovementProposal {
+	proposalId: string;
+	fingerprint: string;
+	version: number;
+	projectId: string;
+	targetResource: string;
+	observedPattern: string;
+	predictedBenefit: string;
+	risk: string;
+	measure: string;
+	rollbackStrategy: string;
+	baseline: {
+		cohort: string;
+		count: number;
+		conclusion: "observed" | "inconclusive";
+	};
+	supportingSummaryIds: string[];
+	createdAt: number;
+}
 
 function eligibleJob(
 	job: FactoryJob | undefined,
@@ -261,6 +315,10 @@ export class FactoryStore {
 					db.exec(`${releaseMigration} PRAGMA user_version=7;`);
 				if (user_version < 8)
 					db.exec(`${sourceMigration} PRAGMA user_version=8;`);
+				if (user_version < 9)
+					db.exec(`${improvementMigration} PRAGMA user_version=9;`);
+				if (user_version < 10)
+					db.exec(`${canaryMigration} PRAGMA user_version=10;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -319,6 +377,81 @@ export class FactoryStore {
 					.all(state)
 			: this.db.query<Body, []>("SELECT body FROM jobs ORDER BY rowid").all();
 		return rows.map((row) => JSON.parse(row.body));
+	}
+	outcomes(filter: {
+		from: number;
+		to: number;
+		projectId?: string;
+	}): StoredOutcome[] {
+		if (
+			!Number.isSafeInteger(filter.from) ||
+			!Number.isSafeInteger(filter.to) ||
+			filter.from > filter.to
+		)
+			throw new Error("Invalid outcome window");
+		const rows = this.db
+			.query<Body, []>(
+				"SELECT body FROM outcome_summaries ORDER BY terminal,id",
+			)
+			.all()
+			.map((row) => JSON.parse(row.body) as StoredOutcome);
+		return rows.filter(
+			(outcome) =>
+				outcome.terminalAt >= filter.from &&
+				outcome.terminalAt <= filter.to &&
+				(!filter.projectId || outcome.projectId === filter.projectId),
+		);
+	}
+	/** Compact outcome telemetry independently of raw artifact retention. */
+	compactOutcomeSummaries(before: number): number {
+		// A fake or newly initialised clock can precede the telemetry horizon;
+		// like compactRetention, that simply means no record is old enough.
+		if (!Number.isSafeInteger(before))
+			throw new Error("Invalid outcome retention cutoff");
+		return this.db.run("DELETE FROM outcome_summaries WHERE terminal < ?", [
+			before,
+		]).changes;
+	}
+	improvementProposals(): StoredImprovementProposal[] {
+		return this.db
+			.query<Body, []>("SELECT body FROM improvement_proposals ORDER BY rowid")
+			.all()
+			.map((row) => JSON.parse(row.body) as StoredImprovementProposal);
+	}
+	canaries(): Canary[] {
+		return this.db
+			.query<Body, []>("SELECT body FROM canaries ORDER BY rowid")
+			.all()
+			.map((row) => JSON.parse(row.body) as Canary);
+	}
+	getCanary(id: string): Canary | undefined {
+		return this.canaries().find((canary) => canary.canaryId === id);
+	}
+	saveCanary(canary: Canary): Canary {
+		this.db.run(
+			"INSERT INTO canaries(id,request,project,state,body) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,body=excluded.body",
+			[
+				canary.canaryId,
+				canary.requestId,
+				canary.projectId,
+				canary.state,
+				JSON.stringify(canary),
+			],
+		);
+		return canary;
+	}
+	getImprovementProposal(id: string): StoredImprovementProposal | undefined {
+		return this.improvementProposals().find(
+			(proposal) => proposal.proposalId === id,
+		);
+	}
+	saveImprovementProposal(proposal: StoredImprovementProposal): boolean {
+		return Boolean(
+			this.db.run(
+				"INSERT OR IGNORE INTO improvement_proposals(id,fingerprint,body) VALUES (?,?,?)",
+				[proposal.proposalId, proposal.fingerprint, JSON.stringify(proposal)],
+			).changes,
+		);
 	}
 	dispatchableJobs(): FactoryJob[] {
 		return this.db
@@ -1288,6 +1421,7 @@ export class FactoryStore {
 					...job,
 					...lease,
 					state: "running",
+					startedAt: now,
 					owner,
 					workerId: undefined,
 				});
@@ -1524,6 +1658,7 @@ export class FactoryStore {
 				reviewCommitSha:
 					outcome.status === "completed" ? reviewCommitSha : undefined,
 			});
+			this.recordOutcome(job, outcome.status, now);
 			this.syncTask(job.key, outcome.status, now);
 			this.event(
 				now,
@@ -1532,6 +1667,47 @@ export class FactoryStore {
 				"Worker reached a terminal state",
 			);
 		}
+	}
+	/** Store a safe analytical projection in the terminal-state transaction. */
+	private recordOutcome(
+		job: FactoryJob,
+		status: "completed" | "failed" | "cancelled",
+		now: number,
+	): void {
+		const task = this.linkedTask(job.key);
+		const duration = Math.max(0, now - (job.startedAt ?? now));
+		const outcome: StoredOutcome = {
+			summaryId: `outcome-${job.key.jobId}`,
+			jobId: job.key.jobId,
+			projectId: job.key.projectId,
+			taskId: job.key.taskId,
+			workflow: job.options?.workflow ?? "pbt-interactive",
+			revision: job.configFingerprint ?? "legacy",
+			workloadClass: task ? `source:${task.source.kind}` : "source:legacy",
+			visibilityScope: { kind: "project", projectId: job.key.projectId },
+			attemptCount: job.version,
+			durations: { totalMs: duration, averageMs: duration, p95Ms: duration },
+			gateOutcomes: {
+				passed: status === "completed" ? 1 : 0,
+				failed: status === "completed" ? 0 : 1,
+			},
+			escalations: job.answerHistory?.length ?? (job.requestId ? 1 : 0),
+			failureReasons:
+				status === "completed"
+					? {}
+					: { [status === "cancelled" ? "cancelled" : "workflow-failed"]: 1 },
+			terminalAt: now,
+		};
+		this.db.run(
+			"INSERT OR REPLACE INTO outcome_summaries(id,job,project,terminal,body) VALUES (?,?,?,?,?)",
+			[
+				outcome.summaryId,
+				outcome.jobId,
+				outcome.projectId,
+				outcome.terminalAt,
+				JSON.stringify(outcome),
+			],
+		);
 	}
 	cancelJob(key: RepoRunKey, now: number): void {
 		this.db
@@ -1794,7 +1970,11 @@ export class FactoryStore {
 				? !validQuestions(input.payload.questions)
 				: input.kind === "release"
 					? !this.validReleaseDecision(input)
-					: input.kind !== "permission" || !this.validPermission(input)
+					: input.kind === "improvement"
+						? !this.validImprovementDecision(input)
+						: input.kind === "canary"
+							? !this.validCanaryDecision(input)
+							: input.kind !== "permission" || !this.validPermission(input)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -1853,6 +2033,51 @@ export class FactoryStore {
 					scope.jobId &&
 					validDesignScope(payload.scope, scope as RepoRunKey),
 			)
+		);
+	}
+	private validCanaryDecision(
+		input: Extract<DecisionInput, { kind: "canary" }>,
+	): boolean {
+		const { payload } = input;
+		return Boolean(
+			input.requester.role === "coordinator" &&
+				!input.scope.repoId &&
+				!input.scope.jobId &&
+				!input.checkpointId &&
+				/^(?:prompts|workflows)\/[a-zA-Z0-9_./-]{1,240}$/.test(
+					payload.resourceId,
+				) &&
+				/^[a-zA-Z0-9_.-]{1,128}$/.test(payload.revision) &&
+				/^[a-zA-Z0-9_.-]{1,128}$/.test(payload.knownGoodRevision) &&
+				(payload.operation === "restore_factory_resource" ||
+					payload.revision !== payload.knownGoodRevision) &&
+				Number.isSafeInteger(payload.minimumSample) &&
+				payload.minimumSample >= 1 &&
+				payload.minimumSample <= 10_000 &&
+				typeof payload.targetMetric === "string" &&
+				payload.targetMetric.length > 0 &&
+				payload.targetMetric.length <= 256 &&
+				[payload.baseline.passed, payload.baseline.failed].every(
+					(value) => Number.isSafeInteger(value) && value >= 0,
+				),
+		);
+	}
+	private validImprovementDecision(
+		input: Extract<DecisionInput, { kind: "improvement" }>,
+	): boolean {
+		const proposal = this.getImprovementProposal(input.payload.proposalId);
+		return Boolean(
+			proposal &&
+				!input.scope.repoId &&
+				!input.scope.jobId &&
+				!input.checkpointId &&
+				input.scope.projectId === proposal.projectId &&
+				input.scope.taskId === proposal.proposalId &&
+				input.payload.proposalVersion === proposal.version &&
+				input.payload.targetResource === proposal.targetResource &&
+				/^(?:prompts|workflows)\/[a-zA-Z0-9_./-]{1,240}$/.test(
+					proposal.targetResource,
+				),
 		);
 	}
 	private validReleaseDecision(
@@ -1958,6 +2183,12 @@ export class FactoryStore {
 					!this.validReleaseDecision(request)
 				)
 					throw new Error("Stale release packet or scope");
+				if (
+					request.kind === "improvement" &&
+					decision.action === "approve" &&
+					!this.validImprovementDecision(request)
+				)
+					throw new Error("Stale improvement proposal or scope");
 				const normalized: Decision =
 					decision.action === "answer"
 						? {
@@ -2042,6 +2273,8 @@ export class FactoryStore {
 					resolution: { actor, decision: normalized },
 				};
 				this.saveDecision(result);
+				if (request.kind === "improvement" && normalized.action === "approve")
+					this.enqueueImprovementTask(result, now);
 				this.event(
 					now,
 					request.scope,
@@ -2051,5 +2284,70 @@ export class FactoryStore {
 				return result;
 			})
 			.immediate();
+	}
+	/** Atomically materialise an approved proposal as an ordinary factory task. */
+	private enqueueImprovementTask(request: DecisionRequest, now: number): Task {
+		if (
+			request.kind !== "improvement" ||
+			request.resolution?.decision.action !== "approve"
+		)
+			throw new Error("Current improvement approval is required");
+		const proposal = this.getImprovementProposal(request.payload.proposalId);
+		if (!proposal || !this.validImprovementDecision(request))
+			throw new Error("Improvement proposal is stale");
+		const source = {
+			kind: "improvement" as const,
+			externalId: `${proposal.proposalId}@${proposal.version}`,
+		};
+		const existing = this.db
+			.query<Body, [string, string, string]>(
+				"SELECT body FROM tasks WHERE project=? AND source_kind=? AND source_external=?",
+			)
+			.get(proposal.projectId, source.kind, source.externalId);
+		if (existing) return JSON.parse(existing.body) as Task;
+		const task: Task = {
+			id: randomUUID(),
+			projectId: proposal.projectId,
+			title: `Improvement: ${proposal.targetResource}`,
+			request: `Implement approved change to ${proposal.targetResource}. Observation: ${proposal.observedPattern}. Measure: ${proposal.measure}. Risk: ${proposal.risk}. Rollback: ${proposal.rollbackStrategy}.`,
+			source,
+			state: "queued",
+			createdAt: now,
+			version: 0,
+			charterVersion: 0,
+			improvement: {
+				proposalId: proposal.proposalId,
+				version: proposal.version,
+				targetResource: proposal.targetResource,
+			},
+		};
+		this.saveTask(task);
+		this.event(
+			now,
+			{ projectId: task.projectId, taskId: task.id },
+			"improvement.enqueued",
+			"Approved improvement task queued",
+		);
+		return task;
+	}
+	enqueueApprovedImprovement(requestId: string): Task {
+		const request = this.getDecision(requestId);
+		if (
+			!request ||
+			request.kind !== "improvement" ||
+			request.resolution?.decision.action !== "approve"
+		)
+			throw new Error("Current improvement approval is required");
+		const proposal = this.getImprovementProposal(request.payload.proposalId);
+		const task =
+			proposal &&
+			this.tasks().find(
+				(entry) =>
+					entry.source.kind === "improvement" &&
+					entry.source.externalId ===
+						`${proposal.proposalId}@${proposal.version}`,
+			);
+		if (!task) throw new Error("Approved improvement task is unavailable");
+		return task;
 	}
 }

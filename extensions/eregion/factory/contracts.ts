@@ -8,6 +8,8 @@ export type TaskId = string;
 export type JobId = string;
 export type RequestId = string;
 export type PacketId = string;
+export type ProposalId = string;
+export type CanaryId = string;
 export type RunId = string;
 export type CheckpointId = string;
 
@@ -43,6 +45,26 @@ export type DecisionPayload =
 				| { operation: "dependency-access"; scope: { registry: string } }
 				| { operation: "add_one_retry"; scope: { jobId: JobId } }
 				| { operation: "design_signoff"; scope: DesignScope };
+	  }
+	| {
+			kind: "improvement";
+			payload: {
+				proposalId: ProposalId;
+				proposalVersion: number;
+				targetResource: string;
+			};
+	  }
+	| {
+			kind: "canary";
+			payload: {
+				operation: "activate_factory_resource" | "restore_factory_resource";
+				resourceId: string;
+				revision: string;
+				knownGoodRevision: string;
+				minimumSample: number;
+				targetMetric: string;
+				baseline: { passed: number; failed: number };
+			};
 	  }
 	| {
 			kind: "release";
@@ -220,7 +242,7 @@ export interface OperatorIntent {
 }
 export type ExternalSourceKind = "github" | "support" | "monitoring";
 export type TaskSource =
-	| { kind: "manual" | "cli"; externalId: string }
+	| { kind: "manual" | "cli" | "improvement"; externalId: string }
 	| {
 			kind: ExternalSourceKind;
 			externalId: string;
@@ -316,6 +338,12 @@ export interface Task {
 		SourceEvent,
 		"text" | "url" | "timestamp" | "eventClass" | "threadId"
 	>;
+	/** The approved proposal that originated this ordinary, separately released task. */
+	improvement?: {
+		proposalId: ProposalId;
+		version: number;
+		targetResource: string;
+	};
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
 	waitingReason?: "triage" | "capacity" | "decision" | "blocker";
@@ -332,6 +360,33 @@ export interface ReleaseAction {
 	/** Full base ref for a merge, or exact environment name for a deployment. */
 	target: string;
 	order: number;
+}
+export type CanaryState =
+	| "sampling"
+	| "inconclusive"
+	| "met"
+	| "regressed"
+	| "stopped";
+export interface Canary {
+	canaryId: CanaryId;
+	requestId: RequestId;
+	projectId: ProjectId;
+	resourceId: string;
+	revision: string;
+	knownGoodRevision: string;
+	targetMetric: string;
+	minimumSample: number;
+	baseline: { passed: number; failed: number };
+	samples: { passed: number; failed: number };
+	state: CanaryState;
+	startedAt: number;
+	stoppedAt?: number;
+}
+export interface CanaryResult {
+	canaryId: CanaryId;
+	state: CanaryState;
+	samples: { passed: number; failed: number };
+	rollbackRevision?: string;
 }
 export interface DraftPr {
 	repoId: RepoId;
@@ -395,6 +450,8 @@ export interface FactoryJob extends JobLease {
 	reviewCommitSha?: string;
 	requestId?: RequestId;
 	cancelRequested?: boolean;
+	/** Coordinator timestamp at which this attempt acquired a worker lease. */
+	startedAt?: number;
 	terminalAt?: number;
 	closed?: boolean;
 	recoveryHold?: boolean;
