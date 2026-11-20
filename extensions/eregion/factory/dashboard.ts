@@ -35,11 +35,21 @@ import {
 import { DASHBOARD_CLIENT } from "./dashboard-client.js";
 import { DASHBOARD_STYLE } from "./dashboard-style.js";
 import {
+	escapeHtml,
 	renderDashboardPage,
-	renderWorkboard,
-	type DashboardPageOptions,
+	requestFragment,
+	scopedPath,
+	taskPath,
 } from "./dashboard-layout.js";
-import { buildDashboardView } from "./dashboard-view-model.js";
+import {
+	decisionsPage,
+	newTaskPage,
+	operationsPage,
+	overviewPage,
+	signInPage,
+	taskDetail,
+} from "./dashboard-pages.js";
+import { isOperatorDecision } from "./dashboard-view-model.js";
 import { readIntegrationLog } from "./retention.js";
 
 function jobSummary(job: FactoryJob) {
@@ -177,7 +187,7 @@ export function createFactoryDashboard(options: {
 	};
 	return {
 		secret: options.secret,
-		actorId: actor.id,
+		actorId: actor.role === "operator" ? actor.id : undefined,
 		packetArtifact: (id, artifactId) => {
 			authorizePacket(id);
 			const packet = store.getReviewPacket(id);
@@ -543,28 +553,11 @@ export function createFactoryDashboard(options: {
 }
 
 const defaultOrigin = "http://127.0.0.1:4318";
-const escapeHtml = (value: unknown) =>
-	String(value ?? "")
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;")
-		.replaceAll("'", "&#39;");
-
 export function getDashboardSnapshot(
 	services: DashboardServices,
 ): DashboardSnapshot {
 	return services.snapshot();
 }
-function page(
-	markup: string,
-	status = 200,
-	cursor?: number,
-	options: DashboardPageOptions = {},
-): Response {
-	return renderDashboardPage(markup, { ...options, status, cursor });
-}
-
 const previewElements = new Set(
 	"html head body title style main header footer nav section article aside div span p h1 h2 h3 h4 h5 h6 ul ol li dl dt dd table caption thead tbody tfoot tr th td strong em b i small pre code blockquote hr br figure figcaption img details summary label button input textarea a".split(
 		" ",
@@ -613,201 +606,37 @@ function staticPreview(preview: DesignPreview): Response {
 		.transform(response);
 }
 
-function taskPath(id: unknown): string {
-	return `/tasks/${encodeURIComponent(String(id ?? ""))}`;
+function validProject(
+	snapshot: DashboardSnapshot,
+	project: unknown,
+): string | undefined {
+	return typeof project === "string" &&
+		snapshot.projects?.some(({ id }) => id === project)
+		? project
+		: undefined;
 }
 
-function decisionForm(request: DecisionRequest, detail = false): string {
-	const action = `/api/requests/${encodeURIComponent(request.requestId)}/resolve`;
-	const fields =
-		request.kind === "clarification"
-			? `${request.payload.questions
-					.map(({ id, text, options, allowFreeform }) => {
-						const name = `answer.${escapeHtml(id)}`;
-						const input =
-							allowFreeform === false
-								? `<select required name="${name}">${options?.map((value) => `<option>${escapeHtml(value)}</option>`).join("")}</select>`
-								: `<input required name="${name}">${options?.length ? ` (${options.map(escapeHtml).join(", ")})` : ""}`;
-						return `<p><label>${escapeHtml(text)} ${input}</label></p>`;
-					})
-					.join("")}<button name="action" value="answer">Answer</button>`
-			: request.kind === "permission" &&
-					request.payload.operation === "design_signoff"
-				? `<p><a href="/api/requests/${encodeURIComponent(request.requestId)}/preview" target="_blank" rel="noopener noreferrer">View static preview</a></p><button name="action" value="approve">Approve this preview</button> <button name="action" value="deny">Reject design</button> <label>Revision feedback <input name="feedback" maxlength="4096"></label> <button name="action" value="revise">Request revision</button>`
-				: request.kind === "local_review"
-					? '<button name="action" value="approve">Accept exact packet</button> <button name="action" value="deny">Needs work</button>'
-					: request.kind === "canary"
-						? `<button name="action" value="approve">${{ activate_factory_resource: "Activate pilot canary", restore_factory_resource: "Restore known-good guidance", promote_factory_resource: "Promote measured guidance" }[request.payload.operation]}</button> <button name="action" value="deny">Deny</button>`
-						: '<button name="action" value="approve">Approve</button> <button name="action" value="deny">Deny</button>';
-	return `<form method="post" action="${action}"><input type="hidden" name="version" value="${request.version}">${detail ? '<input type="hidden" name="returnToTask" value="yes">' : ""}${fields}</form>`;
-}
-
-function releaseSummary(task: DashboardSnapshot["tasks"][number]): string {
-	const packet = task.packet;
-	const review = packet
-		? `<p>Packet ${escapeHtml(packet.packetId)} v${packet.version}${packet.stale ? " (stale)" : ""}: ${escapeHtml(packet.acceptance.scenario)} — ${escapeHtml(packet.evidence.result)}${packet.recipe ? ` · ${escapeHtml(packet.recipe.id)} v${packet.recipe.version} · exit ${escapeHtml(packet.evidence.exitCode)} (local inspection only)` : ""}</p>${packet.recipe ? `<ul>${packet.evidence.artifactIds.map((id) => `<li><a href="/api/packets/${encodeURIComponent(packet.packetId)}/artifacts/${id}">Integration output ${id}</a></li>`).join("")}</ul>` : ""}<ul>${packet.candidateSet.map((candidate) => `<li>${escapeHtml(candidate.repoId)}: head ${escapeHtml(candidate.headSha)} · base ${escapeHtml(candidate.baseSha)}</li>`).join("")}</ul><ul>${packet.linkedPrs.map((pr) => `<li>${escapeHtml(pr.repoId)}: ${escapeHtml(pr.url)}</li>`).join("")}</ul>`
-		: "";
-	const releases = task.releases
-		?.map(
-			(release) =>
-				`<li>${escapeHtml(release.status)}: ${escapeHtml(release.reason)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}<pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></li>`,
-		)
-		.join("");
-	return review + (releases ? `<ul>${releases}</ul>` : "");
-}
-
-function requestSummary(
-	request: DecisionRequest,
-	actorId?: string,
-	detail = false,
+function decisionDestination(
+	snapshot: DashboardSnapshot,
+	fields: FormData | null,
+	request?: DecisionRequest,
 ): string {
-	const thread = request.thread;
-	const actionable =
-		request.status === "pending" &&
-		request.expiresAt > Date.now() &&
-		(!thread || thread.stage === "operator") &&
-		(actorId === undefined || request.assignee === actorId);
-	const link = detail
-		? ""
-		: ` · <a href="${taskPath(request.scope.taskId)}">View task</a>`;
-	const questions =
-		request.kind === "clarification" && !actionable
-			? `<ul>${request.payload.questions.map((q) => `<li>${escapeHtml(q.text)}</li>`).join("")}</ul>`
-			: "";
-	const history = thread
-		? `<p>Origin: ${escapeHtml(thread.origin.kind)} (${escapeHtml(thread.origin.requester.role)})${thread.origin.checkpointId ? ` · ${escapeHtml(thread.origin.checkpointId)}` : ""} · Routed to ${escapeHtml(thread.stage)}</p><ul>${thread.turns.map((turn) => `<li>${escapeHtml(turn.role)}: ${escapeHtml(turn.reason)}</li>`).join("")}</ul>${thread.escalation ? `<pre>${escapeHtml(JSON.stringify(thread.escalation, null, 2))}</pre>` : ""}`
-		: "";
-	const outcome = request.resolution
-		? `<p>Resolved by ${escapeHtml(request.resolution.actor.role)} (${escapeHtml(request.resolution.actor.id)})</p><pre>${escapeHtml(JSON.stringify(request.resolution.decision, null, 2))}</pre>`
-		: "";
-	return `<p>${escapeHtml(request.kind)}: ${escapeHtml(request.reason)} · ${escapeHtml(request.requester.role)} (${escapeHtml(request.requester.id)}) · ${escapeHtml(request.status)} · version ${request.version}${link}</p><p>Scope: ${escapeHtml(JSON.stringify(request.scope))}</p>${history}${questions}${request.kind === "clarification" ? "" : `<pre>${escapeHtml(JSON.stringify(request.payload, null, 2))}</pre>`}${outcome}${actionable ? decisionForm(request, detail) : ""}`;
-}
-
-function newTaskForm(
-	snapshot: DashboardSnapshot,
-	draft: Record<string, unknown> = {},
-): string {
-	if (!snapshot.projects?.length)
-		return "<p>Browser task intake requires an enrolled project.</p>";
-	const projects = snapshot.projects
-		.map(
-			({ id }) =>
-				`<option${id === draft.projectId ? " selected" : ""}>${escapeHtml(id)}</option>`,
-		)
-		.join("");
-	const workflows = [
-		...new Set(
-			snapshot.projects.flatMap((project) =>
-				project.workflows
-					.map((w) => (w === "pbt" ? "pbt-interactive" : w))
-					.filter(isFactoryWorkflow),
-			),
-		),
-	]
-		.map(
-			(w) =>
-				`<option${w === draft.workflow ? " selected" : ""}>${escapeHtml(w)}</option>`,
-		)
-		.join("");
-	return `<section><h2>New task</h2><form method="post" action="/api/tasks"><input type="hidden" name="submissionId" value="${escapeHtml(draft.submissionId || randomUUID())}"><p><label>Project <select name="projectId" required>${projects}</select></label></p><p><label>Repository hints (optional, comma-separated) <input name="repoIds" value="${escapeHtml(draft.repoIds)}"></label></p><p><label>Workflow hint (optional) <select name="workflow"><option value="">Manager selects</option>${workflows}</select></label></p><p><label>Title <input name="title" maxlength="256" required value="${escapeHtml(draft.title)}"></label></p><p><label>Request <textarea name="request" maxlength="24000" required>${escapeHtml(draft.request)}</textarea></label></p><button>Create task</button></form></section>`;
-}
-
-function taskDetail(
-	snapshot: DashboardSnapshot,
-	task: DashboardSnapshot["tasks"][number],
-	services: DashboardServices,
-	draft: Record<string, unknown> = {},
-	invalid = false,
-): Response {
-	const requests =
-		snapshot.requests?.filter(({ scope }) => scope.taskId === task.id) ?? [];
-	const ask = services.requestQuestion
-		? `<section><h2>Ask a manager</h2><form method="post" action="/api/requests"><input type="hidden" name="taskId" value="${escapeHtml(task.id)}"><input type="hidden" name="submissionId" value="${escapeHtml(draft.submissionId || randomUUID())}"><label>Question <textarea name="question" required maxlength="4096">${escapeHtml(draft.question)}</textarea></label><p><button name="target" value="first-mate">Ask First Mate</button> <button name="target" value="project-manager">Ask Project Manager</button></p></form></section>`
-		: "<p>Manager questions require model-backed management.</p>";
-	return page(
-		`<nav><a href="/">Portfolio</a></nav><h1>${escapeHtml(task.title)}</h1>${invalid ? '<p role="alert">Question could not be submitted. Check the question and enrollment.</p>' : ""}<section id="task-status" data-live aria-live="polite"><p>Project: ${escapeHtml(task.projectId)} · ${escapeHtml(task.state)} · source ${escapeHtml(task.source)}${task.workflow ? ` · ${escapeHtml(task.workflow)}` : ""}</p>${task.waitingReason || task.blocker ? `<p>Waiting: ${escapeHtml(task.blocker ?? task.waitingReason)}</p>` : ""}<details><summary>Task request</summary><pre>${escapeHtml(task.request)}</pre></details><h2>Repository jobs</h2><ul>${task.jobs?.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)} · ${escapeHtml(job.workflow)}${job.branch ? ` · worktree ${escapeHtml(job.branch)} · base ${escapeHtml(job.baseSha)}` : ""}</li>`).join("") || "<li>No jobs started.</li>"}</ul>${releaseSummary(task)}</section>${ask}<section id="task-decisions" data-live><h2>Decision history</h2>${requests.map((request) => `<article>${requestSummary(request, services.actorId, true)}</article>`).join("") || "<p>No decisions yet.</p>"}</section>`,
-		invalid ? 400 : 200,
-		snapshot.cursor,
-	);
-}
-
-function portfolioPage(
-	snapshot: DashboardSnapshot,
-	canApply: boolean,
-	actorId?: string,
-	draft?: Record<string, unknown>,
-	projectId?: string,
-): Response {
-	const view = buildDashboardView(snapshot, {
-		now: Date.now(),
-		actorId,
-		projectId,
-	});
-	const tasks = snapshot.tasks
-		.filter((task) => projectId === undefined || task.projectId === projectId)
-		.map(
+	const selected = validProject(snapshot, fields?.get("returnProject"));
+	const projectId =
+		selected === request?.scope.projectId ? selected : undefined;
+	const task =
+		fields?.get("returnToTask") === "yes" &&
+		request &&
+		snapshot.tasks.some(
 			(task) =>
-				`<li>${task.id ? `<a href="${taskPath(task.id)}">${escapeHtml(task.title)}</a>` : escapeHtml(task.title)}${task.projectId ? ` (${escapeHtml(task.projectId)})` : ""}${task.waitingReason || task.blocker ? ` · ${escapeHtml(task.blocker ?? task.waitingReason)}` : ""}${task.state ? ` — ${escapeHtml(task.state)}` : ""}${task.jobs?.length ? `<ul>${task.jobs.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)}${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}</li>`).join("")}</ul>` : ""}${task.sourceContext ? `<details><summary>Untrusted source context</summary><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p></details>` : ""}${releaseSummary(task)}</li>`,
-		)
-		.join("");
-	const requests = snapshot.requests
-		?.filter(
-			(request) =>
-				(projectId === undefined || request.scope.projectId === projectId) &&
-				((request.status === "pending" && request.expiresAt > Date.now()) ||
-					(canApply &&
-						request.kind === "release" &&
-						request.resolution?.decision.action === "approve")),
-		)
-		.map(
-			(request) =>
-				`<li>${requestSummary(request, actorId)}${request.status === "pending" ? "" : `<form method="post" action="/api/requests/${encodeURIComponent(request.requestId)}/apply-release"><button>Apply approved release or reconcile</button></form>`}</li>`,
-		)
-		.join("");
-	const canaries = snapshot.canaries
-		?.map(
-			(canary) =>
-				`<li>${escapeHtml(canary.projectId)} / ${escapeHtml(canary.resourceId)} @ ${escapeHtml(canary.revision)} — ${escapeHtml(canary.state)}; ${canary.samples.passed + canary.samples.failed}/${canary.minimumSample} samples · required gates ${canary.samples.passed} passed, ${canary.samples.failed} failed (baseline ${canary.baseline.passed} passed, ${canary.baseline.failed} failed) · known-good ${escapeHtml(canary.knownGoodRevision)}${canary.medianDurationMs !== undefined ? ` · median ${canary.medianDurationMs} ms (baseline ${canary.baselineMedianDurationMs ?? "unknown"} ms) · escalations ${canary.escalations ?? 0} (baseline ${canary.baselineEscalations ?? "unknown"})` : ""}</li>`,
-		)
-		.join("");
-	const sources = snapshot.sources
-		?.map(
-			(source) =>
-				`<li>${escapeHtml(source.projectId)} / ${escapeHtml(source.sourceId)} (${escapeHtml(source.kind)}) — ${source.paused ? "paused" : "active"}; ignored ${source.ignored}, paused drops ${source.discardedPaused}, rate-limited ${source.rateLimited}, backlog-full ${source.backlogFull}, archived receipts ${source.archivedReceipts}. ${escapeHtml(source.lastReason)} <form method="post" action="/api/sources/${encodeURIComponent(source.sourceId)}/pause"><button name="paused" value="${!source.paused}">${source.paused ? "Resume" : "Pause"}</button></form></li>`,
-		)
-		.join("");
-	const capabilities = Object.entries(snapshot.capabilities ?? {})
-		.map(([key, value]) => `<li>${escapeHtml(key)}: ${escapeHtml(value)}</li>`)
-		.join("");
-	const resources = snapshot.resources
-		?.map(
-			({ active, knownGood, canaryId }) =>
-				`<li>${escapeHtml(active.targetProjectId)} / ${escapeHtml(active.resourceId)} · ${canaryId ? "Canary" : "Known-good"} ${escapeHtml(active.revision)} · restore ${escapeHtml(knownGood.revision)}</li>`,
-		)
-		.join("");
-	const proposals = snapshot.proposals
-		?.map(
-			({ projectId, targetResource, observedPattern, canaryTargets }) =>
-				`<li>${escapeHtml(projectId)} / ${escapeHtml(targetResource)} · ${canaryTargets.length ? `Local canary enrollment: ${canaryTargets.map(escapeHtml).join(", ")}` : "Manual-only (not locally activatable)"} · ${escapeHtml(observedPattern)}</li>`,
-		)
-		.join("");
-	const cadence = snapshot.improvementReview;
-	const improvement =
-		proposals || cadence
-			? `<h2>Improvement review</h2>${cadence ? `<p>${escapeHtml(cadence.status)} · last ${cadence.last ? new Date(cadence.last).toISOString() : "not yet"} · next ${new Date(cadence.next).toISOString()}</p>` : ""}<ul>${proposals ?? ""}</ul>`
-			: "";
-	const projects = snapshot.projects
-		?.map(
-			(project) =>
-				`<li>${escapeHtml(project.id)} · ${project.waiting} waiting · repos ${project.repoIds.map(escapeHtml).join(", ")}</li>`,
-		)
-		.join("");
-	return page(
-		`<h1>Operations board</h1>${draft ? '<p class="alert" role="alert">Task could not be submitted. Check the project, repository hints and workflow.</p>' : ""}${renderWorkboard(view)}<section class="activity" id="queue"><h2>Queue and recent activity</h2>${view.queue.length ? view.queue.map((item) => `<p>${escapeHtml(item.task.title)} · ${escapeHtml(item.status.label)}</p>`).join("") : '<p class="empty">No queued tasks.</p>'}<p class="meta">${escapeHtml(view.recentActivityLabel)}</p></section>${newTaskForm(snapshot, draft)}<section id="portfolio-status" data-live aria-live="polite">${capabilities ? `<h2>Capabilities</h2><ul>${capabilities}</ul>` : ""}${projects ? `<h2>Projects</h2><ul>${projects}</ul>` : ""}<h2>Tasks</h2><ul>${tasks}</ul>${improvement}${resources ? `<h2>Planner resources</h2><ul>${resources}</ul>` : ""}${canaries ? `<h2>Canaries</h2><ul>${canaries}</ul>` : ""}${sources ? `<h2>External sources</h2><ul>${sources}</ul>` : ""}</section><section id="portfolio-inbox" data-live><h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul></section>`,
-		draft ? 400 : 200,
-		snapshot.cursor,
-		{ projectId },
+				task.id === request.scope.taskId &&
+				task.projectId === request.scope.projectId,
+		);
+	const path = scopedPath(
+		task && request ? taskPath(request.scope.taskId) : "/decisions",
+		projectId,
 	);
+	return request ? `${path}${requestFragment(request.requestId)}` : path;
 }
 
 export function createDashboardHandler(
@@ -862,10 +691,7 @@ export function createDashboardHandler(
 				!timingSafeEqual(expected, actual)
 			)
 				return form
-					? page(
-							'<h1>Sign in</h1><p class="alert" role="alert">The operator secret was not accepted.</p><form method="post" action="/session"><label>Operator secret <input type="password" name="secret" required></label> <button>Sign in</button></form>',
-							401,
-						)
+					? signInPage(true)
 					: new Response("Unauthorized", { status: 401 });
 			const token = randomUUID();
 			sessions.add(token);
@@ -883,15 +709,11 @@ export function createDashboardHandler(
 				headers: {
 					"content-type": "text/css; charset=utf-8",
 					"x-content-type-options": "nosniff",
-					"cache-control": "public, max-age=3600",
+					"cache-control": "no-cache",
 				},
 			});
 		if (!authenticated(request)) {
-			if (url.pathname === "/" && request.method === "GET")
-				return page(
-					'<h1>Eregion Factory</h1><form method="post" action="/session"><label>Operator secret <input type="password" name="secret" required></label> <button>Sign in</button></form>',
-					401,
-				);
+			if (url.pathname === "/" && request.method === "GET") return signInPage();
 			return new Response("Unauthorized", { status: 401 });
 		}
 		const pause = /^\/api\/sources\/([a-zA-Z0-9_-]{1,100})\/pause$/.exec(
@@ -900,21 +722,22 @@ export function createDashboardHandler(
 		if (pause && request.method === "POST") {
 			if (!services.setSourcePaused)
 				return new Response("Not found", { status: 404 });
+			const fields = form ? await request.formData().catch(() => null) : null;
 			const body = form
-				? (await request.formData().catch(() => null))?.get("paused")
+				? fields?.get("paused")
 				: (await request.json().catch(() => null))?.paused;
 			const paused =
 				form && (body === "true" || body === "false") ? body === "true" : body;
 			if (typeof paused !== "boolean")
 				return new Response("Invalid pause state", { status: 400 });
 			try {
+				const selected = fields?.get("returnProject");
+				const destination = scopedPath(
+					"/operations",
+					selected ? validProject(services.snapshot(), selected) : undefined,
+				);
 				const state = services.setSourcePaused(pause[1], paused);
-				return form
-					? new Response(null, {
-							status: 303,
-							headers: { location: "/", "cache-control": "no-store" },
-						})
-					: json(state);
+				return form ? redirect(destination) : json(state);
 			} catch {
 				return new Response("Not found", { status: 404 });
 			}
@@ -955,13 +778,45 @@ export function createDashboardHandler(
 			);
 			return task ? json(task) : new Response("Not found", { status: 404 });
 		}
-		if (url.pathname.startsWith("/tasks/") && request.method === "GET") {
-			const task = snapshot.tasks.find(
-				(item) => taskPath(item.id) === url.pathname,
-			);
-			return task
-				? taskDetail(snapshot, task, services)
-				: new Response("Not found", { status: 404 });
+		const context = { snapshot, services, now: Date.now() };
+		if (
+			request.method === "GET" &&
+			(url.pathname === "/" ||
+				url.pathname === "/decisions" ||
+				url.pathname === "/operations" ||
+				url.pathname.startsWith("/tasks/"))
+		) {
+			const rawProject = url.searchParams.get("project");
+			const projectId = validProject(snapshot, rawProject);
+			if (
+				(rawProject && projectId === undefined) ||
+				url.searchParams.getAll("project").length > 1
+			)
+				return renderDashboardPage(
+					'<h1>Unknown project</h1><p><a href="/">Return to all projects</a></p>',
+					{ status: 404 },
+				);
+			const scoped = { ...context, projectId };
+			switch (url.pathname) {
+				case "/":
+					return overviewPage(scoped);
+				case "/decisions":
+					return decisionsPage(scoped);
+				case "/operations":
+					return operationsPage(scoped);
+				case "/tasks/new":
+					return newTaskPage(scoped);
+				default: {
+					const task = snapshot.tasks.find(
+						(item) =>
+							taskPath(item.id) === url.pathname &&
+							(projectId === undefined || item.projectId === projectId),
+					);
+					return task
+						? taskDetail(scoped, task)
+						: new Response("Not found", { status: 404 });
+				}
+			}
 		}
 		if (url.pathname === "/api/tasks" && request.method === "POST") {
 			if (!services.submitTask)
@@ -982,19 +837,20 @@ export function createDashboardHandler(
 			) as Record<string, unknown> | null;
 			if (!input || (form && typeof input.submissionId !== "string"))
 				return new Response("Invalid task", { status: 400 });
+			const selected = validProject(snapshot, draft?.returnProject);
 			try {
 				const result = services.submitTask(input);
 				return form
-					? redirect(taskPath((result as Task).id))
+					? redirect(
+							scopedPath(
+								taskPath((result as Task).id),
+								selected === input.projectId ? selected : undefined,
+							),
+						)
 					: json(result, 201);
 			} catch {
 				return draft
-					? portfolioPage(
-							snapshot,
-							Boolean(services.applyRelease),
-							services.actorId,
-							draft,
-						)
+					? newTaskPage({ ...context, projectId: selected }, draft)
 					: new Response("Invalid task", { status: 400 });
 			}
 		}
@@ -1010,16 +866,26 @@ export function createDashboardHandler(
 					: await request.json().catch(() => null)
 			) as Record<string, unknown> | null;
 			if (!input) return new Response("Invalid request", { status: 400 });
+			const projectId = validProject(snapshot, input.returnProject);
 			try {
 				const result = services.requestQuestion(input);
 				return form
-					? redirect(taskPath(result.scope.taskId))
+					? redirect(
+							`${scopedPath(taskPath(result.scope.taskId), projectId === result.scope.projectId ? projectId : undefined)}${requestFragment(result.requestId)}`,
+						)
 					: json(result, 201);
 			} catch {
 				const task =
 					form && snapshot.tasks.find(({ id }) => id === input.taskId);
 				return task
-					? taskDetail(snapshot, task, services, input, true)
+					? taskDetail(
+							{
+								...context,
+								projectId: projectId === task.projectId ? projectId : undefined,
+							},
+							task,
+							input,
+						)
 					: new Response("Invalid request", { status: 400 });
 			}
 		}
@@ -1056,24 +922,52 @@ export function createDashboardHandler(
 				!input.decision
 			)
 				return new Response("Invalid resolution", { status: 400 });
+			const current = form
+				? snapshot.requests?.find(
+						({ requestId }) => encodeURIComponent(requestId) === resolution[1],
+					)
+				: undefined;
+			const destination = (record?: DecisionRequest) =>
+				decisionDestination(snapshot, fields, record);
+			const fromDashboard =
+				fields?.get("returnToTask") === "yes" ||
+				fields?.get("returnToInbox") === "yes";
 			try {
+				// Keep the existing idempotent API and unmarked form contract. The
+				// new UI never presents a replay of a closed card as a new success.
+				if (
+					fromDashboard &&
+					(!current ||
+						current.version !== version ||
+						!isOperatorDecision(current, context.now, services.actorId))
+				)
+					throw new Error("Stale decision version");
 				const result = await services.resolveRequest(
-					resolution[1],
+					current?.requestId ?? resolution[1],
 					version,
 					input.decision,
 				);
 				return form
-					? redirect(
-							fields?.get("returnToTask") === "yes"
-								? taskPath((result as DecisionRequest).scope.taskId)
-								: "/",
-						)
+					? redirect(fromDashboard ? destination(current) : "/")
 					: json(result);
 			} catch (error) {
-				return new Response("Conflict", {
-					status:
-						error instanceof Error && /stale/i.test(error.message) ? 409 : 400,
-				});
+				const status =
+					error instanceof Error && /stale/i.test(error.message) ? 409 : 400;
+				if (!form) return new Response("Conflict", { status });
+				const draft = [...(fields ?? [])]
+					.filter(
+						([key, value]) =>
+							(key.startsWith("answer.") || key === "feedback") &&
+							typeof value === "string" &&
+							value.trim(),
+					)
+					.map(([, value]) => String(value).slice(0, 8192))
+					.join("\n")
+					.slice(0, 32768);
+				return renderDashboardPage(
+					`<h1>Decision not submitted</h1><p class="alert" role="alert">The request may have changed or the response was not accepted. Reopen the current request and review it before responding again.</p>${draft ? `<h2>Unsent draft</h2><pre>${escapeHtml(draft)}</pre>` : ""}<p><a href="${destination(current)}">Reopen the decision</a></p>`,
+					{ status, currentPath: "/decisions" },
+				);
 			}
 		}
 		const artifactRoute =
@@ -1127,12 +1021,17 @@ export function createDashboardHandler(
 			if (!services.applyRelease)
 				return new Response("Not implemented", { status: 501 });
 			try {
-				const result = await services.applyRelease(release[1]);
+				const fields = form ? await request.formData().catch(() => null) : null;
+				const current = form
+					? snapshot.requests?.find(
+							({ requestId }) => encodeURIComponent(requestId) === release[1],
+						)
+					: undefined;
+				const result = await services.applyRelease(
+					current?.requestId ?? release[1],
+				);
 				return form
-					? new Response(null, {
-							status: 303,
-							headers: { location: "/", "cache-control": "no-store" },
-						})
+					? redirect(decisionDestination(snapshot, fields, current))
 					: json(result);
 			} catch {
 				return new Response("Release not authorized or not current", {
@@ -1147,21 +1046,6 @@ export function createDashboardHandler(
 					.filter((event) => Number(event.cursor) > after)
 					.sort((a, b) => Number(a.cursor) - Number(b.cursor)),
 			});
-		}
-		if (url.pathname === "/" && request.method === "GET") {
-			const projectId = url.searchParams.get("project") ?? undefined;
-			if (
-				projectId !== undefined &&
-				!snapshot.projects?.some((project) => project.id === projectId)
-			)
-				return new Response("Unknown project", { status: 404 });
-			return portfolioPage(
-				snapshot,
-				Boolean(services.applyRelease),
-				services.actorId,
-				undefined,
-				projectId,
-			);
 		}
 		return new Response("Not found", { status: 404 });
 	};

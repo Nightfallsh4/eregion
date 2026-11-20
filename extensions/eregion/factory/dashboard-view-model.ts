@@ -17,6 +17,7 @@ export interface DashboardRequestView {
 	request: DecisionRequest;
 	projectId: string;
 	taskId?: string;
+	taskTitle?: string;
 	origin: string;
 	currentAssignee: string;
 	scope: string;
@@ -30,6 +31,8 @@ export interface DashboardView {
 	recentActivityLabel: string;
 	actionableRequests: DashboardRequestView[];
 	nonActionableRequests: DashboardRequestView[];
+	waitingRequests: DashboardRequestView[];
+	historyRequests: DashboardRequestView[];
 	approvedReleaseRequests: DashboardRequestView[];
 	counts: {
 		running: number;
@@ -43,7 +46,7 @@ const statusPresentations: Record<string, StatusPresentation> = {
 	queued: { label: "Queued", tone: "neutral" },
 	triage: { label: "Triaging", tone: "neutral" },
 	running: { label: "Running", tone: "live" },
-	waiting: { label: "Waiting", tone: "warning" },
+	waiting: { label: "Waiting", tone: "neutral" },
 	blocked: { label: "Blocked", tone: "danger" },
 	"review-ready": { label: "Ready for review", tone: "warning" },
 	releasing: { label: "Releasing", tone: "live" },
@@ -55,12 +58,9 @@ const statusPresentations: Record<string, StatusPresentation> = {
 };
 
 export function describeStatus(state: unknown): StatusPresentation {
-	return (
-		statusPresentations[typeof state === "string" ? state : ""] ?? {
-			label: "Unknown status",
-			tone: "neutral",
-		}
-	);
+	return typeof state === "string" && Object.hasOwn(statusPresentations, state)
+		? statusPresentations[state]
+		: { label: "Unknown status", tone: "neutral" };
 }
 
 export function isOperatorDecision(
@@ -71,7 +71,8 @@ export function isOperatorDecision(
 	return (
 		request.status === "pending" &&
 		request.expiresAt > now &&
-		(actorId === undefined || request.assignee === actorId) &&
+		actorId !== undefined &&
+		request.assignee === actorId &&
 		(request.thread === undefined || request.thread.stage === "operator")
 	);
 }
@@ -103,7 +104,11 @@ function scopeSummary(request: DecisionRequest): string {
 		case "local_review":
 			return `packet ${request.payload.packetId}`;
 		case "permission":
-			return request.payload.operation;
+			return {
+				"dependency-access": "Dependency access",
+				add_one_retry: "One retry",
+				design_signoff: "Design sign-off",
+			}[request.payload.operation];
 		case "clarification":
 			return `${request.payload.questions.length} question${request.payload.questions.length === 1 ? "" : "s"}`;
 	}
@@ -111,14 +116,19 @@ function scopeSummary(request: DecisionRequest): string {
 
 function requestView(
 	request: DecisionRequest,
-	taskIds: Set<string>,
+	tasks: Map<string, DashboardTaskView["task"]>,
 ): DashboardRequestView {
+	const task =
+		request.kind === "improvement"
+			? undefined
+			: tasks.get(
+					JSON.stringify([request.scope.projectId, request.scope.taskId]),
+				);
 	return {
 		request,
 		projectId: request.scope.projectId,
-		taskId: taskIds.has(request.scope.taskId)
-			? request.scope.taskId
-			: undefined,
+		taskId: typeof task?.id === "string" ? task.id : undefined,
+		taskTitle: typeof task?.title === "string" ? task.title : undefined,
 		origin: requestOrigin(request),
 		currentAssignee: request.assignee,
 		scope: scopeSummary(request),
@@ -135,13 +145,8 @@ function taskIsRunning(task: DashboardSnapshot["tasks"][number]): boolean {
 function taskIsBlockedOrFailed(
 	task: DashboardSnapshot["tasks"][number],
 ): boolean {
-	return (
-		task.state === "blocked" ||
-		task.state === "failed" ||
-		task.jobs?.some(
-			(job) => job.state === "blocked" || job.state === "failed",
-		) === true
-	);
+	// Failed jobs can be historical attempts after a successful retry.
+	return task.state === "blocked" || task.state === "failed";
 }
 
 export function buildDashboardView(
@@ -151,9 +156,11 @@ export function buildDashboardView(
 	const inScope = <T extends { projectId?: string }>(item: T) =>
 		options.projectId === undefined || item.projectId === options.projectId;
 	const tasks = snapshot.tasks.filter(inScope);
-	const taskIds = new Set(
-		tasks.flatMap((task) => (typeof task.id === "string" ? [task.id] : [])),
+	const byTask = new Map(
+		tasks.map((task) => [JSON.stringify([task.projectId, task.id]), task]),
 	);
+	const toRequestView = (request: DecisionRequest) =>
+		requestView(request, byTask);
 	const taskView = (
 		task: DashboardSnapshot["tasks"][number],
 	): DashboardTaskView => ({
@@ -161,15 +168,19 @@ export function buildDashboardView(
 		status: describeStatus(task.state),
 	});
 	const running = tasks.filter(taskIsRunning);
-	const projectIds = [
-		...new Set(
-			running
-				.map((task) => task.projectId)
-				.filter((projectId): projectId is string => Boolean(projectId)),
-		),
-	].sort();
+	const grouped = new Map<string, DashboardTaskView[]>();
+	for (const task of running) {
+		const project = task.projectId ?? "";
+		const rows = grouped.get(project) ?? [];
+		rows.push(taskView(task));
+		grouped.set(project, rows);
+	}
 	const queue = tasks
-		.filter((task) => task.state === "queued" || task.state === "triage")
+		.filter(
+			(task) =>
+				!taskIsRunning(task) &&
+				(task.state === "queued" || task.state === "triage"),
+		)
 		.map(taskView);
 	const highlights = tasks.filter(taskIsBlockedOrFailed).map(taskView);
 	const requests = (snapshot.requests ?? []).filter(
@@ -185,14 +196,25 @@ export function buildDashboardView(
 			(a, b) =>
 				a.expiresAt - b.expiresAt || a.requestId.localeCompare(b.requestId),
 		)
-		.map((request) => requestView(request, taskIds));
+		.map(toRequestView);
+	const approvedRelease = (request: DecisionRequest) =>
+		request.kind === "release" &&
+		request.status === "resolved" &&
+		request.resolution?.decision.action === "approve" &&
+		options.actorId !== undefined &&
+		request.assignee === options.actorId;
 	const approvedReleaseRequests = requests
+		.filter(approvedRelease)
+		.map(toRequestView);
+	const nonActionableRequests = requests
 		.filter(
 			(request) =>
-				request.kind === "release" &&
-				request.resolution?.decision.action === "approve",
+				!isOperatorDecision(request, options.now, options.actorId) &&
+				!approvedRelease(request),
 		)
-		.map((request) => requestView(request, taskIds));
+		.map(toRequestView);
+	const waitingElsewhere = ({ request }: DashboardRequestView) =>
+		request.status === "pending" && request.expiresAt > options.now;
 	const recentActivity = (snapshot.recentActivity ?? [])
 		.filter(
 			(event) =>
@@ -202,12 +224,9 @@ export function buildDashboardView(
 		.slice(0, 20);
 
 	return {
-		runningProjects: projectIds.map((projectId) => ({
-			projectId,
-			tasks: running
-				.filter((task) => task.projectId === projectId)
-				.map(taskView),
-		})),
+		runningProjects: [...grouped.entries()]
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([projectId, tasks]) => ({ projectId, tasks })),
 		queue,
 		highlights,
 		recentActivity,
@@ -215,16 +234,11 @@ export function buildDashboardView(
 			? "Recent recorded activity"
 			: "No recent recorded activity",
 		actionableRequests,
-		nonActionableRequests: requests
-			.filter(
-				(request) =>
-					!isOperatorDecision(request, options.now, options.actorId) &&
-					!(
-						request.kind === "release" &&
-						request.resolution?.decision.action === "approve"
-					),
-			)
-			.map((request) => requestView(request, taskIds)),
+		nonActionableRequests,
+		waitingRequests: nonActionableRequests.filter(waitingElsewhere),
+		historyRequests: nonActionableRequests.filter(
+			(item) => !waitingElsewhere(item),
+		),
 		approvedReleaseRequests,
 		counts: {
 			running: running.length,

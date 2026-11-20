@@ -1,0 +1,297 @@
+import { randomUUID } from "node:crypto";
+import { renderDecisionInbox } from "./dashboard-decisions.js";
+import {
+	escapeHtml,
+	renderDashboardPage,
+	renderTaskRow,
+	renderWorkboard,
+	requestFragment,
+	scopedPath,
+	taskPath,
+	type DashboardPageOptions,
+} from "./dashboard-layout.js";
+import {
+	buildDashboardView,
+	describeStatus,
+	isOperatorDecision,
+} from "./dashboard-view-model.js";
+import type { DashboardServices, DashboardSnapshot } from "./dashboard.js";
+import { isFactoryWorkflow } from "./workflow-policy.js";
+
+type TaskSummary = DashboardSnapshot["tasks"][number];
+type DashboardViewEvent = NonNullable<
+	DashboardSnapshot["recentActivity"]
+>[number];
+interface Context {
+	snapshot: DashboardSnapshot;
+	services: DashboardServices;
+	now: number;
+	projectId?: string;
+}
+
+function projectFilter({ snapshot, projectId }: Context, path: string): string {
+	if (!snapshot.projects?.length) return "";
+	return `<form class="project-filter" method="get" action="${path}"><label>Project <select name="project"><option value="">All projects</option>${snapshot.projects.map(({ id }) => `<option${id === projectId ? " selected" : ""}>${escapeHtml(id)}</option>`).join("")}</select></label><button>Filter</button></form>`;
+}
+
+function page(
+	markup: string,
+	context: Context,
+	currentPath: DashboardPageOptions["currentPath"],
+	status = 200,
+): Response {
+	const { snapshot, services, now, projectId } = context;
+	const eligible = (snapshot.requests ?? []).filter((request) =>
+		isOperatorDecision(request, now, services.actorId),
+	);
+	const nextExpiry = eligible.reduce(
+		(earliest, request) => Math.min(earliest, request.expiresAt),
+		Infinity,
+	);
+	return renderDashboardPage(markup, {
+		currentPath,
+		status,
+		projectId,
+		now,
+		cursor:
+			status === 200 && services.eventsAfter ? snapshot.cursor : undefined,
+		globalNeedsYou: eligible.length,
+		nextExpiry: Number.isFinite(nextExpiry) ? nextExpiry : undefined,
+	});
+}
+
+export function signInPage(invalid = false): Response {
+	return renderDashboardPage(
+		`<section class="sign-in"><p class="eyebrow">Local operations</p><h1>Sign in to Eregion Factory</h1><p>Use the operator secret configured for this factory.</p>${invalid ? '<p class="alert" role="alert">The operator secret was not accepted. Check it and try again.</p>' : ""}<form method="post" action="/session"><label>Operator secret <input type="password" name="secret" required></label><button>Sign in</button></form></section>`,
+		{ status: 401, signIn: true },
+	);
+}
+
+export function overviewPage(context: Context): Response {
+	const { snapshot, projectId, now, services } = context;
+	const view = buildDashboardView(snapshot, {
+		projectId,
+		now,
+		actorId: services.actorId,
+	});
+	const onBoard = new Set(
+		[
+			...view.runningProjects.flatMap((group) => group.tasks),
+			...view.queue,
+			...view.highlights,
+		].map(({ task }) => task),
+	);
+	const other = snapshot.tasks.filter(
+		(task) =>
+			(projectId === undefined || task.projectId === projectId) &&
+			!onBoard.has(task),
+	);
+	const activityTasks = new Map(
+		snapshot.tasks.map((task) => [
+			JSON.stringify([task.projectId, task.id]),
+			task,
+		]),
+	);
+	const eventRow = (event: DashboardViewEvent) => {
+		const task = activityTasks.get(
+			JSON.stringify([event.scope.projectId, event.scope.taskId]),
+		);
+		return `<li>${timestamp(event.timestamp)} · ${escapeHtml(event.scope.projectId || "Factory")} · ${task ? `<a href="${scopedPath(taskPath(task.id), projectId)}">${escapeHtml(task.title)}</a> · ` : ""}${escapeHtml(event.summary)}</li>`;
+	};
+	const items = (tasks: typeof view.queue, empty: string, placement: string) =>
+		tasks.map((item) => renderTaskRow(item, projectId, placement)).join("") ||
+		`<p class="empty">${empty}</p>`;
+	return page(
+		`<div class="page-heading"><div><p class="eyebrow">Portfolio</p><h1>Operations board</h1></div>${projectFilter(context, "/")}</div>${renderWorkboard(view, projectId)}<section class="activity" id="queue"><h2>Queue and recent activity</h2><section><h3>Queued and triaging</h3><div data-live-list="queued">${items(view.queue, "No queued tasks.", "queued")}</div></section><section id="highlights"><h3>Blocked and failed</h3><div data-live-list="highlights">${items(view.highlights, "No blocked or failed tasks.", "highlights")}</div></section><section><h3>Other tasks</h3><details><summary>Waiting, review and finished work</summary><div data-live-list="other-tasks">${items(
+			other.map((task) => ({ task, status: describeStatus(task.state) })),
+			"No other tasks.",
+			"other",
+		)}</div></details></section><section><h3>Recent recorded activity</h3><div data-live-key="recent-activity">${view.recentActivity.length ? `<ol>${view.recentActivity.map(eventRow).join("")}</ol><p class="meta">Up to 20 events from the recent scan, not a complete history.</p>` : `<p class="empty">${view.recentActivityLabel}</p>`}</div></section></section>`,
+		context,
+		"/",
+	);
+}
+
+export function decisionsPage(context: Context): Response {
+	const view = buildDashboardView(context.snapshot, {
+		now: context.now,
+		actorId: context.services.actorId,
+		projectId: context.projectId,
+	});
+	return page(
+		`<div class="page-heading"><div><p class="eyebrow">Operator inbox</p><h1>Decisions</h1></div>${projectFilter(context, "/decisions")}</div>${renderDecisionInbox(view, context.services, context.projectId)}`,
+		context,
+		"/decisions",
+	);
+}
+
+export function newTaskPage(
+	context: Context,
+	draft?: Record<string, unknown>,
+): Response {
+	const { snapshot, projectId, services } = context;
+	const selected = draft?.projectId ?? projectId;
+	const projects = snapshot.projects ?? [];
+	const selectedIsKnown = projects.some(({ id }) => id === selected);
+	const projectOptions = `<option value=""${selectedIsKnown ? "" : " selected"}>Choose an enrolled project</option>${projects.map(({ id }) => `<option${id === selected ? " selected" : ""}>${escapeHtml(id)}</option>`).join("")}`;
+	const workflows = [
+		...new Set(
+			projects.flatMap((project) =>
+				project.workflows
+					.map((w) => (w === "pbt" ? "pbt-interactive" : w))
+					.filter(isFactoryWorkflow),
+			),
+		),
+	];
+	const workflowOptions = workflows
+		.map(
+			(w) =>
+				`<option${w === draft?.workflow ? " selected" : ""}>${escapeHtml(w)}</option>`,
+		)
+		.join("");
+	const invalidWorkflow =
+		typeof draft?.workflow === "string" &&
+		draft.workflow &&
+		!workflows.some((w) => w === draft.workflow);
+	const form =
+		projects.length && services.submitTask
+			? `<form method="post" action="/api/tasks"><input type="hidden" name="submissionId" value="${escapeHtml(draft?.submissionId ?? randomUUID())}">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<p><label>Project (required) <select name="projectId" required>${projectOptions}</select></label></p><p><label>Title (required) <input name="title" maxlength="256" required value="${escapeHtml(draft?.title)}"></label></p><p><label>Request (required) <textarea name="request" maxlength="24000" required>${escapeHtml(draft?.request)}</textarea></label></p><details${draft && (draft.repoIds || draft.workflow) ? " open" : ""}><summary>Advanced options</summary><p><label>Repository hints (optional, comma-separated) <input name="repoIds" value="${escapeHtml(draft?.repoIds)}"></label></p><p><label>Workflow hint (optional) <select name="workflow"><option value="">Manager selects</option>${invalidWorkflow ? `<option selected value="${escapeHtml(draft?.workflow)}">${escapeHtml(draft?.workflow)} (unavailable)</option>` : ""}${workflowOptions}</select></label></p></details><button>Create task</button></form>`
+			: '<p class="empty">Browser task intake requires an enrolled project and enabled task intake.</p>';
+	return page(
+		`<section class="task-intake"><p class="eyebrow">Task intake</p><h1>New task</h1>${draft ? '<p class="alert" role="alert">Task could not be submitted. Check the required fields, project, repository hints and workflow.</p>' : ""}${draft?.projectId && !selectedIsKnown ? `<p>Project <code>${escapeHtml(draft.projectId)}</code> is unavailable. Choose an enrolled project.</p>` : ""}${form}</section>`,
+		context,
+		"/tasks/new",
+		draft ? 400 : 200,
+	);
+}
+
+function timestamp(value: number): string {
+	const iso = new Date(value).toISOString();
+	return `<time datetime="${iso}">${iso.replace("T", " ").slice(0, 16)} UTC</time>`;
+}
+
+function webLink(value: string): string {
+	try {
+		const url = new URL(value);
+		if (url.protocol === "https:" || url.protocol === "http:")
+			return `<a href="${escapeHtml(url.href)}" rel="noreferrer">${escapeHtml(value)}</a>`;
+	} catch {
+		/* Plain text for invalid links. */
+	}
+	return escapeHtml(value);
+}
+
+function evidence(task: TaskSummary): string {
+	const packet = task.packet;
+	const review = packet
+		? `<p>Packet <code>${escapeHtml(packet.packetId)}</code> v${packet.version}${packet.stale ? " (stale)" : ""} · ${escapeHtml(packet.evidence.result)}</p><p>${escapeHtml(packet.acceptance.scenario)}</p>${packet.recipe ? `<p>Recipe ${escapeHtml(packet.recipe.id)} v${packet.recipe.version} · exit ${escapeHtml(packet.evidence.exitCode)} (local inspection only)</p><ul>${packet.evidence.artifactIds.map((id) => `<li><a href="/api/packets/${encodeURIComponent(packet.packetId)}/artifacts/${id}">Integration output ${id}</a></li>`).join("")}</ul>` : ""}${packet.linkedPrs.length ? `<ul>${packet.linkedPrs.map((pr) => `<li>${escapeHtml(pr.repoId)}: ${webLink(pr.url)}</li>`).join("")}</ul>` : ""}<details><summary>Candidate refs and evidence details</summary><ul>${packet.candidateSet.map(({ repoId, headSha, baseSha }) => `<li>${escapeHtml(repoId)}: head <code>${escapeHtml(headSha)}</code> · base <code>${escapeHtml(baseSha)}</code></li>`).join("")}</ul><pre>${escapeHtml(JSON.stringify({ evidence: packet.evidence, rollout: packet.rolloutNotes, recovery: packet.recoveryNotes }, null, 2))}</pre></details>`
+		: '<p class="empty">No integration packet recorded.</p>';
+	return `${review}${task.releases?.map((release) => `<details><summary>${escapeHtml(release.status)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}</summary><p>${escapeHtml(release.reason)}</p><pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></details>`).join("") ?? ""}`;
+}
+
+export function taskDetail(
+	context: Context,
+	task: TaskSummary,
+	draft?: Record<string, unknown>,
+): Response {
+	const { snapshot, services, projectId, now } = context;
+	const scoped = {
+		...snapshot,
+		tasks: [task],
+		requests: snapshot.requests?.filter(
+			(request) =>
+				request.kind !== "improvement" &&
+				request.scope.taskId === task.id &&
+				request.scope.projectId === task.projectId,
+		),
+		recentActivity: snapshot.recentActivity?.filter(
+			({ scope }) =>
+				scope.projectId === task.projectId && scope.taskId === task.id,
+		),
+	};
+	const view = buildDashboardView(scoped, { now, actorId: services.actorId });
+	const event = view.recentActivity[0];
+	const status = describeStatus(task.state);
+	const ask = services.requestQuestion
+		? `<form method="post" action="/api/requests"><input type="hidden" name="taskId" value="${escapeHtml(task.id)}"><input type="hidden" name="submissionId" value="${escapeHtml(draft?.submissionId ?? randomUUID())}">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<label>Question <textarea name="question" required maxlength="4096">${escapeHtml(draft?.question)}</textarea></label><p><button name="target" value="first-mate">Ask First Mate</button> <button name="target" value="project-manager">Ask Project Manager</button></p></form>`
+		: '<p class="empty">Manager questions require model-backed management.</p>';
+	return page(
+		`<nav aria-label="Breadcrumb"><a href="${scopedPath("/", projectId ?? task.projectId)}">${escapeHtml(task.projectId || "Overview")}</a></nav><h1>${escapeHtml(task.title)}</h1>${draft ? '<p class="alert" role="alert">Question could not be submitted. Check the question and enrollment.</p>' : ""}<div data-live-key="task-headline" data-state="${status.label === "Unknown status" ? "unknown" : escapeHtml(task.state)}"><p><span class="status status--${status.tone}">${status.label}</span> · source ${escapeHtml(task.source || "not recorded")}${task.workflow ? ` · workflow ${escapeHtml(task.workflow)}` : ""}</p>${task.waitingReason || task.blocker ? `<p><strong>${task.blocker ? "Blocker" : "Waiting for"}:</strong> ${escapeHtml(task.blocker ?? task.waitingReason)}</p>` : ""}${view.actionableRequests[0] ? `<p><a href="${requestFragment(view.actionableRequests[0].request.requestId)}">Review current decision</a></p>` : ""}</div><section><h2>Repository jobs</h2><div data-live-list="detail-jobs">${
+			task.jobs
+				?.map((job) => {
+					const presentation = describeStatus(job.state);
+					return `<article class="work-row" data-live-key="job-${escapeHtml(job.jobId)}" data-state="${escapeHtml(job.state)}"><strong>${escapeHtml(job.repoId)}</strong><span class="status status--${presentation.tone}">${presentation.label}</span><span class="meta">Workflow ${escapeHtml(job.workflow || "not recorded")}</span><details><summary>Repository refs</summary><p>Run <code>${escapeHtml(job.runId)}</code>${job.branch ? ` · branch <code>${escapeHtml(job.branch)}</code>` : ""}${job.baseSha ? ` · base <code>${escapeHtml(job.baseSha)}</code>` : ""}${job.reviewCommitSha ? ` · candidate <code>${escapeHtml(job.reviewCommitSha)}</code>` : ""}</p></details></article>`;
+				})
+				.join("") || '<p class="empty">No jobs started.</p>'
+		}</div></section><section><h2>Latest recorded activity</h2><div data-live-key="task-activity">${event ? `<p>${timestamp(event.timestamp)} · ${escapeHtml(event.summary)}</p><details><summary>Recent event history</summary><ol>${view.recentActivity.map((item) => `<li>${timestamp(item.timestamp)} · ${escapeHtml(item.summary)}</li>`).join("")}</ol></details>` : '<p class="empty">No recent recorded activity</p>'}</div></section><section><h2>Integration evidence</h2><div data-live-key="task-evidence">${evidence(task)}</div></section><details><summary>Task request${task.sourceContext ? " and source context" : ""}</summary><pre>${escapeHtml(task.request)}</pre>${task.sourceContext ? `<p>Untrusted source context:</p><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p>` : ""}</details><section><h2>Ask a manager</h2>${ask}</section>${renderDecisionInbox(view, services, projectId, true)}`,
+		context,
+		"detail",
+		draft ? 400 : 200,
+	);
+}
+
+export function operationsPage(context: Context): Response {
+	const { snapshot, projectId, services } = context;
+	const scoped = (id: string) => projectId === undefined || id === projectId;
+	const section = (id: string, title: string, body: string) =>
+		`<section class="operations-section" id="${id}"><h2>${title}</h2><div data-live-key="operations-${id}">${body || '<p class="empty">Nothing recorded.</p>'}</div></section>`;
+	const list = (items?: string[]) =>
+		items?.length
+			? `<ul>${items.map((item) => `<li>${item}</li>`).join("")}</ul>`
+			: "";
+	const capabilities = list(
+		Object.entries(snapshot.capabilities ?? {}).map(
+			([key, value]) => `${escapeHtml(key)}: ${escapeHtml(value)}`,
+		),
+	);
+	const projects = list(
+		snapshot.projects
+			?.filter(({ id }) => scoped(id))
+			.map(
+				({ id, waiting, repoIds }) =>
+					`${escapeHtml(id)} · ${waiting} waiting · repos ${repoIds.map(escapeHtml).join(", ")}`,
+			),
+	);
+	const sources = list(
+		snapshot.sources
+			?.filter((source) => scoped(source.projectId))
+			.map(
+				(source) =>
+					`${escapeHtml(source.projectId)} / ${escapeHtml(source.sourceId)} (${escapeHtml(source.kind)}) — ${source.paused ? "paused" : "active"}; ignored ${source.ignored}, paused drops ${source.discardedPaused}, rate-limited ${source.rateLimited}, backlog-full ${source.backlogFull}, archived receipts ${source.archivedReceipts}. ${escapeHtml(source.lastReason)}${services.setSourcePaused ? ` <form method="post" action="/api/sources/${encodeURIComponent(source.sourceId)}/pause">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<button name="paused" value="${!source.paused}">${source.paused ? "Resume" : "Pause"}</button></form>` : ""}`,
+			),
+	);
+	const cadence = snapshot.improvementReview;
+	const improvement =
+		(cadence
+			? `<p>${escapeHtml(cadence.status)} · last ${cadence.last ? timestamp(cadence.last) : "not yet"} · next ${timestamp(cadence.next)}</p>`
+			: "") +
+		list(
+			snapshot.proposals
+				?.filter((proposal) => scoped(proposal.projectId))
+				.map(
+					({ projectId, targetResource, observedPattern, canaryTargets }) =>
+						`${escapeHtml(projectId)} / ${escapeHtml(targetResource)} · ${canaryTargets.length ? `Local canary enrollment: ${canaryTargets.map(escapeHtml).join(", ")}` : "Manual-only (not locally activatable)"} · ${escapeHtml(observedPattern)}`,
+				),
+		);
+	const resources = list(
+		snapshot.resources
+			?.filter(({ active }) => scoped(active.targetProjectId))
+			.map(
+				({ active, knownGood, canaryId }) =>
+					`${escapeHtml(active.targetProjectId)} / ${escapeHtml(active.resourceId)} · ${canaryId ? "Canary" : "Known-good"} ${escapeHtml(active.revision)} · restore ${escapeHtml(knownGood.revision)}`,
+			),
+	);
+	const canaries = list(
+		snapshot.canaries
+			?.filter((canary) => scoped(canary.projectId))
+			.map(
+				(canary) =>
+					`${escapeHtml(canary.projectId)} / ${escapeHtml(canary.resourceId)} @ ${escapeHtml(canary.revision)} — ${escapeHtml(canary.state)}; ${canary.samples.passed + canary.samples.failed}/${canary.minimumSample} samples · required gates ${canary.samples.passed} passed, ${canary.samples.failed} failed (baseline ${canary.baseline.passed} passed, ${canary.baseline.failed} failed) · known-good ${escapeHtml(canary.knownGoodRevision)}${canary.medianDurationMs !== undefined ? ` · median ${canary.medianDurationMs} ms (baseline ${canary.baselineMedianDurationMs ?? "unknown"} ms) · escalations ${canary.escalations ?? 0} (baseline ${canary.baselineEscalations ?? "unknown"})` : ""}`,
+			),
+	);
+	return page(
+		`<div class="page-heading"><h1>Operations</h1>${projectFilter(context, "/operations")}</div>${section("capabilities", "Capabilities", capabilities)}${section("projects", "Projects", projects)}${section("sources", "External sources", sources)}${section("improvement-review", "Improvement review", improvement)}${section("canaries", "Canaries", canaries)}${section("resources", "Planner resources", resources)}`,
+		context,
+		"/operations",
+	);
+}

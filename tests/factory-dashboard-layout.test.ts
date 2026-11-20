@@ -1,11 +1,17 @@
 import { expect, test } from "bun:test";
-import { createDashboardHandler } from "../extensions/eregion/factory/dashboard.js";
+import {
+	createDashboardHandler,
+	type DashboardSnapshot,
+} from "../extensions/eregion/factory/dashboard.js";
 
 const origin = "http://127.0.0.1:4318";
 
-async function dashboard(snapshot = { tasks: [], events: [] }) {
+async function dashboard(
+	snapshot: DashboardSnapshot = { tasks: [], events: [] },
+) {
 	const handler = createDashboardHandler({
 		secret: "secret",
+		actorId: "owner",
 		snapshot: () => snapshot,
 	});
 	const session = await handler(

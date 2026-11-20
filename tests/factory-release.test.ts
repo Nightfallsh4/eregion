@@ -496,7 +496,7 @@ test("dashboard lists the exact release scope and requires separate authenticate
 		requestId: string;
 		version: number;
 	};
-	const page = await handler(new Request(`${origin}/`, { headers }));
+	const page = await handler(new Request(`${origin}/decisions`, { headers }));
 	const html = await page.text();
 	expect(html).toContain("staging");
 	expect(html).toContain(revisions[0].headSha);
