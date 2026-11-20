@@ -33,6 +33,13 @@ import {
 	type FactoryWorkflowId,
 } from "./workflow-policy.js";
 import { DASHBOARD_CLIENT } from "./dashboard-client.js";
+import { DASHBOARD_STYLE } from "./dashboard-style.js";
+import {
+	renderDashboardPage,
+	renderWorkboard,
+	type DashboardPageOptions,
+} from "./dashboard-layout.js";
+import { buildDashboardView } from "./dashboard-view-model.js";
 import { readIntegrationLog } from "./retention.js";
 
 function jobSummary(job: FactoryJob) {
@@ -549,20 +556,13 @@ export function getDashboardSnapshot(
 ): DashboardSnapshot {
 	return services.snapshot();
 }
-function page(markup: string, status = 200, cursor?: number): Response {
-	return new Response(
-		`<!doctype html><html lang="en"><meta charset=utf-8><meta name="viewport" content="width=device-width, initial-scale=1"><title>Eregion Factory</title>${cursor === undefined ? "" : '<script src="/assets/dashboard.js" defer></script>'}<main${cursor === undefined ? "" : ` data-cursor="${cursor}"`}>${markup}</main></html>`,
-		{
-			status,
-			headers: {
-				"content-type": "text/html; charset=utf-8",
-				"cache-control": "no-store",
-				"content-security-policy":
-					"default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-				"x-content-type-options": "nosniff",
-			},
-		},
-	);
+function page(
+	markup: string,
+	status = 200,
+	cursor?: number,
+	options: DashboardPageOptions = {},
+): Response {
+	return renderDashboardPage(markup, { ...options, status, cursor });
 }
 
 const previewElements = new Set(
@@ -736,8 +736,15 @@ function portfolioPage(
 	canApply: boolean,
 	actorId?: string,
 	draft?: Record<string, unknown>,
+	projectId?: string,
 ): Response {
+	const view = buildDashboardView(snapshot, {
+		now: Date.now(),
+		actorId,
+		projectId,
+	});
 	const tasks = snapshot.tasks
+		.filter((task) => projectId === undefined || task.projectId === projectId)
 		.map(
 			(task) =>
 				`<li>${task.id ? `<a href="${taskPath(task.id)}">${escapeHtml(task.title)}</a>` : escapeHtml(task.title)}${task.projectId ? ` (${escapeHtml(task.projectId)})` : ""}${task.waitingReason || task.blocker ? ` · ${escapeHtml(task.blocker ?? task.waitingReason)}` : ""}${task.state ? ` — ${escapeHtml(task.state)}` : ""}${task.jobs?.length ? `<ul>${task.jobs.map((job) => `<li>${escapeHtml(job.repoId)}: ${escapeHtml(job.state)}${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}</li>`).join("")}</ul>` : ""}${task.sourceContext ? `<details><summary>Untrusted source context</summary><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p></details>` : ""}${releaseSummary(task)}</li>`,
@@ -746,10 +753,11 @@ function portfolioPage(
 	const requests = snapshot.requests
 		?.filter(
 			(request) =>
-				(request.status === "pending" && request.expiresAt > Date.now()) ||
-				(canApply &&
-					request.kind === "release" &&
-					request.resolution?.decision.action === "approve"),
+				(projectId === undefined || request.scope.projectId === projectId) &&
+				((request.status === "pending" && request.expiresAt > Date.now()) ||
+					(canApply &&
+						request.kind === "release" &&
+						request.resolution?.decision.action === "approve")),
 		)
 		.map(
 			(request) =>
@@ -795,9 +803,10 @@ function portfolioPage(
 		)
 		.join("");
 	return page(
-		`<h1>Portfolio</h1>${draft ? '<p role="alert">Task could not be submitted. Check the project, repository hints and workflow.</p>' : ""}${newTaskForm(snapshot, draft)}<section id="portfolio-status" data-live aria-live="polite">${capabilities ? `<h2>Capabilities</h2><ul>${capabilities}</ul>` : ""}${projects ? `<h2>Projects</h2><ul>${projects}</ul>` : ""}<h2>Tasks</h2><ul>${tasks}</ul>${improvement}${resources ? `<h2>Planner resources</h2><ul>${resources}</ul>` : ""}${canaries ? `<h2>Canaries</h2><ul>${canaries}</ul>` : ""}${sources ? `<h2>External sources</h2><ul>${sources}</ul>` : ""}</section><section id="portfolio-inbox" data-live><h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul></section>`,
+		`<h1>Operations board</h1>${draft ? '<p class="alert" role="alert">Task could not be submitted. Check the project, repository hints and workflow.</p>' : ""}${renderWorkboard(view)}<section class="activity" id="queue"><h2>Queue and recent activity</h2>${view.queue.length ? view.queue.map((item) => `<p>${escapeHtml(item.task.title)} · ${escapeHtml(item.status.label)}</p>`).join("") : '<p class="empty">No queued tasks.</p>'}<p class="meta">${escapeHtml(view.recentActivityLabel)}</p></section>${newTaskForm(snapshot, draft)}<section id="portfolio-status" data-live aria-live="polite">${capabilities ? `<h2>Capabilities</h2><ul>${capabilities}</ul>` : ""}${projects ? `<h2>Projects</h2><ul>${projects}</ul>` : ""}<h2>Tasks</h2><ul>${tasks}</ul>${improvement}${resources ? `<h2>Planner resources</h2><ul>${resources}</ul>` : ""}${canaries ? `<h2>Canaries</h2><ul>${canaries}</ul>` : ""}${sources ? `<h2>External sources</h2><ul>${sources}</ul>` : ""}</section><section id="portfolio-inbox" data-live><h2>Decision inbox</h2><ul>${requests || "<li>No pending decisions.</li>"}</ul></section>`,
 		draft ? 400 : 200,
 		snapshot.cursor,
+		{ projectId },
 	);
 }
 
@@ -852,7 +861,12 @@ export function createDashboardHandler(
 				expected.length !== actual.length ||
 				!timingSafeEqual(expected, actual)
 			)
-				return new Response("Unauthorized", { status: 401 });
+				return form
+					? page(
+							'<h1>Sign in</h1><p class="alert" role="alert">The operator secret was not accepted.</p><form method="post" action="/session"><label>Operator secret <input type="password" name="secret" required></label> <button>Sign in</button></form>',
+							401,
+						)
+					: new Response("Unauthorized", { status: 401 });
 			const token = randomUUID();
 			sessions.add(token);
 			return new Response(null, {
@@ -864,6 +878,14 @@ export function createDashboardHandler(
 				},
 			});
 		}
+		if (url.pathname === "/assets/dashboard.css" && request.method === "GET")
+			return new Response(DASHBOARD_STYLE, {
+				headers: {
+					"content-type": "text/css; charset=utf-8",
+					"x-content-type-options": "nosniff",
+					"cache-control": "public, max-age=3600",
+				},
+			});
 		if (!authenticated(request)) {
 			if (url.pathname === "/" && request.method === "GET")
 				return page(
@@ -1126,12 +1148,21 @@ export function createDashboardHandler(
 					.sort((a, b) => Number(a.cursor) - Number(b.cursor)),
 			});
 		}
-		if (url.pathname === "/" && request.method === "GET")
+		if (url.pathname === "/" && request.method === "GET") {
+			const projectId = url.searchParams.get("project") ?? undefined;
+			if (
+				projectId !== undefined &&
+				!snapshot.projects?.some((project) => project.id === projectId)
+			)
+				return new Response("Unknown project", { status: 404 });
 			return portfolioPage(
 				snapshot,
 				Boolean(services.applyRelease),
 				services.actorId,
+				undefined,
+				projectId,
 			);
+		}
 		return new Response("Not found", { status: 404 });
 	};
 }
