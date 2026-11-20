@@ -13,5 +13,6 @@
 acache/
 **/acache/
 node_modules/
+.worktrees/
 .DS_Store
 *.swp
