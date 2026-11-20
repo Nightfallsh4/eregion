@@ -1,4 +1,8 @@
 import { describeStatus, type DashboardView } from "./dashboard-view-model.js";
+import {
+	recordedTime,
+	renderProductionLine,
+} from "./dashboard-production-line.js";
 
 export interface DashboardPageOptions {
 	status?: number;
@@ -58,7 +62,7 @@ export function renderDashboardPage(
 			? `<p class="freshness"><strong id="factory-connection-label">Snapshot</strong> · Confirmed <time id="factory-confirmed" datetime="${recorded}">${recorded.slice(11, 19)} UTC</time> <a id="factory-sign-in-again" href="/" target="_blank" rel="noopener noreferrer" hidden>Sign in again (new tab)</a></p>`
 			: "";
 	return new Response(
-		`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Eregion Factory</title><link rel="stylesheet" href="/assets/dashboard.css">${cursor === undefined ? "" : '<script src="/assets/dashboard.js" defer></script>'}</head><body><a class="skip-link" href="#main-content">Skip to main content</a><header class="masthead"><div class="masthead__inner"><a class="brand" href="/">Eregion Factory</a>${options.signIn ? "" : `<nav class="primary-nav" aria-label="Primary navigation">${navLink("/", "Overview", currentPath, options.projectId)}${navLink("/decisions", options.globalNeedsYou === undefined ? "Decisions" : `Decisions <span class="nav-count" data-live-key="global-decision-count" title="Portfolio-wide decision count">(${options.globalNeedsYou})</span>`, currentPath, options.projectId)}${navLink("/operations", "Operations", currentPath, options.projectId)}${navLink("/tasks/new", "New task", currentPath, options.projectId)}</nav>`}${freshness}</div></header>${cursor === undefined ? "" : '<p id="factory-update" role="status" class="sr-only"></p>'}<main id="main-content" tabindex="-1"${cursor === undefined ? "" : ` data-cursor="${cursor}" data-rendered-at="${options.now ?? Date.now()}"${options.nextExpiry === undefined ? "" : ` data-next-expiry="${options.nextExpiry}"`}`}>${markup}</main></body></html>`,
+		`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>Eregion Factory</title><link rel="stylesheet" href="/assets/dashboard.css">${cursor === undefined ? "" : '<script src="/assets/dashboard.js" defer></script>'}</head><body><a class="skip-link" href="#main-content">Skip to main content</a><header class="masthead"><div class="masthead__inner"><a class="brand" href="/">Eregion Factory</a>${options.signIn ? "" : `<nav class="primary-nav" aria-label="Primary navigation">${navLink("/", "Overview", currentPath, options.projectId)}${navLink("/decisions", options.globalNeedsYou === undefined ? "Decisions" : `Decisions <span class="nav-count" data-live-key="global-decision-count" title="Portfolio-wide decision count">(${options.globalNeedsYou})</span>`, currentPath, options.projectId)}${navLink("/operations", "Operations", currentPath, options.projectId)}${navLink("/tasks/new", "New task", currentPath, options.projectId)}</nav>`}${freshness}</div></header>${cursor === undefined ? "" : '<p id="factory-update" role="status" class="sr-only"></p>'}<main id="main-content" tabindex="-1"${cursor === undefined ? "" : ` data-cursor="${cursor}" data-rendered-at="${options.now ?? Date.now()}"${options.nextExpiry === undefined ? "" : ` data-next-expiry="${options.nextExpiry}"`}`}>${markup}</main></body></html>`,
 		{
 			status: options.status ?? 200,
 			headers: {
@@ -79,39 +83,55 @@ export function renderTaskRow(
 ): string {
 	const task = item.task;
 	const identity = escapeHtml(JSON.stringify([task.projectId, task.id]));
-	const jobs = task.jobs
-		?.map((job) => {
+	const taskLink = task.id
+		? `<a href="${scopedPath(taskPath(task.id), projectId)}">${escapeHtml(task.title)}</a>`
+		: escapeHtml(task.title);
+	const jobs = item.progress.jobs
+		.map((job) => {
 			const status = describeStatus(job.state);
 			const jobIdentity = escapeHtml(
 				JSON.stringify([task.projectId, task.id, job.jobId]),
 			);
-			return `<li data-live-key="${placement}-job-${jobIdentity}" data-identity="job-${jobIdentity}" data-state="${escapeHtml(job.state)}"><strong>${escapeHtml(job.repoId)}</strong> <span class="status status--${status.tone}">${status.label}</span>${job.workflow ? ` <span class="meta">${escapeHtml(job.workflow)}</span>` : ""}</li>`;
+			return `<li data-live-key="${placement}-job-${jobIdentity}" data-progress-job="${jobIdentity}" data-event-cursor="${item.progress.lastObserved?.cursor ?? ""}" data-job-state="${escapeHtml(job.state)}"><strong>${escapeHtml(job.repoId)}</strong> <span class="status status--${job.label === "Running" ? "live" : job.state === "running" ? "neutral" : status.tone}">${escapeHtml(job.label)}</span></li>`;
 		})
 		.join("");
-	return `<article class="work-row"${task.id ? ` data-live-key="${placement}-task-${identity}" data-identity="task-${identity}" data-state="${item.status.label === "Unknown status" ? "unknown" : escapeHtml(task.state)}"` : ""}><div data-live-part><div class="work-row__title"><strong>${task.id ? `<a href="${scopedPath(taskPath(task.id), projectId)}">${escapeHtml(task.title)}</a>` : escapeHtml(task.title)}</strong><span class="status status--${item.status.tone}">${item.status.label}</span></div><p class="work-row__meta">${escapeHtml(task.projectId)} · source ${escapeHtml(task.source || "not recorded")}${task.workflow ? ` · workflow ${escapeHtml(task.workflow)}` : ""}</p>${task.waitingReason || task.blocker ? `<p class="meta">${escapeHtml(task.blocker ?? task.waitingReason)}</p>` : ""}</div><ul class="job-rows" aria-label="Repository jobs" data-live-list="${placement}-jobs-${identity}">${jobs ?? ""}</ul></article>`;
+	return `<article class="work-row" data-live-key="${placement}-task-${identity}"><div class="work-row__title"><strong data-live-key="${placement}-title-${identity}">${taskLink}</strong><span class="status status--${item.status.tone}" data-live-key="${placement}-status-${identity}">${item.status.label}</span></div>${placement === "running" ? `<ul class="job-rows" aria-label="Repository jobs" data-live-list="${placement}-jobs-${identity}">${jobs}</ul>${renderProductionLine(item.progress, placement)}` : `<p class="work-row__meta" data-live-key="${placement}-meta-${identity}">${escapeHtml(task.projectId)}${task.blocker ? ` · ${escapeHtml(task.blocker)}` : ""}</p>`}</article>`;
 }
 
 export function renderWorkboard(
 	view: DashboardView,
 	projectId?: string,
+	activity = "",
 ): string {
 	const inbox = scopedPath("/decisions", projectId);
-	const decisionLink = (id: string) => `${inbox}${requestFragment(id)}`;
 	const top = view.actionableRequests[0];
+	const firstQuestion =
+		top?.request.kind === "clarification"
+			? top.request.payload.questions[0]?.text
+			: undefined;
+	const short = (value: string) =>
+		value.length > 160 ? `${value.slice(0, 157).trimEnd()}…` : value;
+	const attention =
+		top &&
+		`<div class="attention-band" data-owed-id="${escapeHtml(top.request.requestId)}"><div><h2 id="attention-heading" class="instrument-label">Operator attention <span>${view.counts.needsYou} ${view.counts.needsYou === 1 ? "decision" : "decisions"} owed</span></h2><p class="attention-task">${escapeHtml(top.taskTitle ?? top.scope)}</p><p class="attention-reason">${escapeHtml(short(top.request.reason))}</p>${firstQuestion && firstQuestion !== top.request.reason ? `<p class="attention-question">${escapeHtml(short(firstQuestion))}</p>` : ""}<p class="meta">${escapeHtml(top.projectId)} · From <strong>${escapeHtml(top.request.requester.id)}</strong> (${escapeHtml(top.request.requester.role)})${top.request.thread ? `<br>Via ${escapeHtml(top.origin)} · Origin: ${escapeHtml(top.request.thread.origin.requester.id)}` : ""} <span class="attention-expiry">· Expires ${recordedTime(top.request.expiresAt)}</span></p></div><a class="button button--attention" href="${inbox}${requestFragment(top.request.requestId)}">Review decision</a></div>`;
+	const latest = view.latestCompleted?.task;
 	const running = view.runningProjects.length
 		? view.runningProjects
 				.map(
 					(group) =>
-						`<section class="project-group" data-live-key="project-${escapeHtml(group.projectId)}"><h3>${escapeHtml(group.projectId || "Project not recorded")}</h3><div data-live-list="running-${escapeHtml(group.projectId)}">${group.tasks.map((item) => renderTaskRow(item, projectId)).join("")}</div></section>`,
+						`<section class="project-group" data-live-key="project-${escapeHtml(group.projectId)}"><h3 class="instrument-label">Project <strong>${escapeHtml(group.projectId || "Not recorded")}</strong></h3><div data-live-list="running-${escapeHtml(group.projectId)}">${group.tasks.map((item) => renderTaskRow(item, projectId)).join("")}</div></section>`,
 				)
 				.join("")
-		: `<p class="empty">No tasks are running. Review the <a href="#queue">Queue</a> or <a href="${scopedPath("/tasks/new", projectId)}">create a new task</a>.</p>`;
-	const attention =
-		view.actionableRequests
-			.map(
-				({ request, origin, scope, taskTitle }) =>
-					`<article class="work-row" data-live-key="${escapeHtml(requestAnchor(request.requestId))}" data-state="actionable"><strong><a href="${decisionLink(request.requestId)}">${escapeHtml(request.reason)}</a></strong>${request.kind === "clarification" && request.payload.questions[0]?.text !== request.reason ? `<p>${escapeHtml(request.payload.questions[0]?.text)}</p>` : ""}<p class="work-row__meta">${escapeHtml(request.scope.projectId)}${taskTitle ? ` · ${escapeHtml(taskTitle)}` : ""} · ${escapeHtml(scope)}</p><p class="work-row__meta">From ${escapeHtml(request.requester.id)}${request.thread ? ` · Via ${escapeHtml(origin)}` : ""}</p></article>`,
-			)
-			.join("") || '<p class="empty">You’re caught up.</p>';
-	return `<ul class="counts" aria-label="${projectId === undefined ? "Portfolio" : "Selected project"} counts"><li><a href="#running"><span data-live-key="running-count">${view.counts.running}</span> running</a></li><li><a href="#queue"><span data-live-key="queued-count">${view.counts.queued}</span> queued</a></li><li><a href="#highlights" title="Blocked or failed tasks"><span data-live-key="blocked-count">${view.counts.blocked}</span> blocked / failed</a></li><li><a href="${inbox}"><span data-live-key="inbox-count">${view.counts.needsYou}</span> needs you</a></li></ul><div class="narrow-summary" data-live-key="top-decision">${top ? `<p><span class="status status--warning">Next decision</span> <a href="${decisionLink(top.request.requestId)}">${escapeHtml(top.request.reason)}</a> · From ${escapeHtml(top.request.requester.id)}</p>` : ""}</div><div class="workboard"><section class="workboard__work" id="running"><h2>Running now</h2><div data-live-list="running-projects">${running}</div></section><aside class="attention-panel" id="attention" aria-labelledby="attention-heading"><h2 id="attention-heading">Needs your decision</h2><div data-live-list="overview-decisions">${attention}</div></aside></div>`;
+		: `<div class="factory-idle" data-live-key="idle-summary"><h3>Factory idle</h3><p>${view.counts.queued} queued${view.counts.blocked ? ` · ${view.counts.blocked} blocked or failed` : ""}${view.counts.needsYou ? ` · ${view.counts.needsYou} awaiting your decision` : ""}</p>${latest ? `<p>Latest completed: <a href="${scopedPath(taskPath(latest.id), projectId)}">${escapeHtml(latest.title)}</a> · ${escapeHtml(latest.projectId)}</p>` : `<p>${view.anyRecorded ? "No completed work recorded." : "No work has been recorded."}</p>`}<a class="button" href="${scopedPath("/tasks/new", projectId)}">New task</a></div>`;
+	const summary = view.counts.blocked
+		? `<a class="blocker-link" href="#highlights">${view.counts.blocked} blocked or failed</a>`
+		: "";
+	const queueItems = (
+		items: DashboardView["queue"],
+		placement: string,
+		empty: string,
+	) =>
+		items.map((item) => renderTaskRow(item, projectId, placement)).join("") ||
+		`<p class="empty">${empty}</p>`;
+	return `<section id="attention" data-live-key="operator-attention" data-owed-ids="${escapeHtml(JSON.stringify(view.actionableRequests.map(({ request }) => request.requestId)))}">${attention || '<p class="attention-quiet">No decisions owed.</p>'}${summary}</section><div class="workboard"><section class="workboard__work" id="running"><header class="production-heading"><p class="instrument-label">Workboard</p><h2>Production line</h2><p class="meta" data-live-key="production-summary">${view.counts.running ? `${view.counts.running} ${view.counts.running === 1 ? "task with an active worker" : "tasks with active workers"}` : "No confirmed worker activity"}</p></header><div data-live-list="running-projects">${running}</div><section class="queue-preview" id="queue"><h3>Queue</h3><div data-live-list="queued">${queueItems(view.queue.slice(0, 3), "queued", "No queued or triaging tasks.")}</div><details class="queue-more"><summary data-live-key="queue-count">${view.counts.queued > 3 ? `More queued tasks (${view.counts.queued - 3})` : ""}</summary><div data-live-list="queued-rest">${queueItems(view.queue.slice(3), "queued-rest", "No additional queued tasks.")}</div></details></section><section class="queue-preview" id="highlights"><details><summary data-live-key="blocker-count">Blocked and failed (${view.counts.blocked})</summary><div data-live-list="highlights">${queueItems(view.highlights, "highlights", "No blocked or failed tasks.")}</div></details><details><summary data-live-key="finished-count">Finished tasks (${view.finished.length})</summary><div data-live-list="finished">${queueItems(view.finished, "finished", "No finished tasks.")}</div></details><details class="queue-more"><summary data-live-key="other-count">${view.other.length ? `Other recorded tasks (${view.other.length})` : ""}</summary><div data-live-list="other-tasks">${queueItems(view.other, "other", "No other tasks.")}</div></details></section></section>${activity}</div>`;
 }

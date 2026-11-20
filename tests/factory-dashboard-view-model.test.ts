@@ -72,6 +72,7 @@ test("running_is_actual_work_and_all_projects_are_visible", () => {
 							repoId: "app",
 							runId: "run-2",
 							state: "running",
+							workerStartedAt: now,
 							branch: undefined,
 							baseSha: undefined,
 							cancelRequested: undefined,
@@ -114,14 +115,14 @@ test("running_is_actual_work_and_all_projects_are_visible", () => {
 	);
 
 	expect(view.counts).toEqual({
-		running: 2,
+		running: 1,
 		queued: 2,
 		blocked: 2,
 		needsYou: 0,
 	});
 	expect(view.runningProjects.map((group) => group.projectId)).toEqual([
-		"alpha",
 		"beta",
+		"alpha",
 	]);
 	expect(view.queue.map((item) => item.status.label)).toEqual([
 		"Queued",
@@ -246,7 +247,8 @@ test("project_filter_is_strict", () => {
 	expect(view.actionableRequests.map((item) => item.request.requestId)).toEqual(
 		["beta-request"],
 	);
-	expect(view.counts.running).toBe(1);
+	// A parent with no confirmed launch is not actively running.
+	expect(view.counts.running).toBe(0);
 });
 
 test("activity_is_recent_bounded_and_scope_filtered", () => {

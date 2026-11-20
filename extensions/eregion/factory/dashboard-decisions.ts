@@ -76,8 +76,8 @@ function decisionForm(
 					.join("")}<button name="action" value="answer">Answer</button>`
 			: request.kind === "permission" &&
 					request.payload.operation === "design_signoff"
-				? `<p><a href="/api/requests/${encodeURIComponent(request.requestId)}/preview" target="_blank" rel="noopener noreferrer">View static preview</a></p><button name="action" value="approve">Approve this preview</button> ${deny("Reject design")} <label>Revision feedback <input name="feedback" maxlength="4096"></label> <button name="action" value="revise">Request revision</button>`
-				: `<button name="action" value="approve">${request.kind === "local_review" ? "Accept exact packet" : request.kind === "canary" ? canaryAction(request.payload.operation) : "Approve"}</button> ${deny(request.kind === "local_review" ? "Needs work" : "Deny")}`;
+				? `<p><a href="/api/requests/${encodeURIComponent(request.requestId)}/preview" target="_blank" rel="noopener noreferrer">View static preview</a></p><button name="action" value="approve">Approve this preview</button> ${deny("Reject design")} <label>Revision feedback <input name="feedback" maxlength="4096"></label> <button class="button--secondary" name="action" value="revise">Request revision</button>`
+				: `<button name="action" value="approve">${request.kind === "local_review" ? "Accept exact packet" : request.kind === "canary" ? canaryAction(request.payload.operation) : request.kind === "release" ? "Approve exact release actions" : request.kind === "improvement" ? "Approve proposal" : request.payload.operation === "add_one_retry" ? "Allow one retry" : "Allow registry access"}</button> ${deny(request.kind === "local_review" ? "Needs work" : "Deny")}`;
 	return `<form method="post" action="${action}"><input type="hidden" name="version" value="${request.version}"><input type="hidden" name="${destination === "task" ? "returnToTask" : "returnToInbox"}" value="yes">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}${controls}</form>`;
 }
 
@@ -129,7 +129,7 @@ function renderDecisionCard(
 			]),
 		)
 		.digest("hex");
-	return `<article class="decision-card" id="${escapeHtml(requestAnchor(request.requestId))}" data-live-key="${escapeHtml(requestAnchor(request.requestId))}" data-state="${state}" data-binding="${binding}"><p class="status status--${state === "actionable" ? "warning" : "neutral"}">${label}</p><h3>${kindLabel[request.kind]}</h3><p>${escapeHtml(request.reason)}</p><p class="meta">From ${escapeHtml(request.requester.id)} (${escapeHtml(request.requester.role)})${request.thread ? ` · Via ${escapeHtml(item.origin)} · Origin: ${escapeHtml(request.thread.origin.requester.id)}` : ""}<br>Assigned to ${escapeHtml(item.currentAssignee)}${request.thread ? ` · ${escapeHtml(request.thread.stage)}` : ""}</p><p><strong>${escapeHtml(item.projectId)}</strong>${location ? ` · ${location}` : ""} · exact scope: ${escapeHtml(item.scope)}${request.scope.repoId ? ` · ${escapeHtml(request.scope.repoId)}` : ""}${request.scope.jobId ? ` · job <code>${escapeHtml(request.scope.jobId)}</code>` : ""}</p><p class="meta">Request version ${request.version} · Expires <time datetime="${expiry}">${expiry.replace("T", " ").slice(0, 16)} UTC</time></p>${renderOperation(request)}${state === "actionable" ? decisionForm(request, section, projectId) : operation}<details><summary>Request details${request.thread ? " and routing history" : ""}</summary><p>Scope: <code>${escapeHtml(JSON.stringify(request.scope))}</code></p><pre>${escapeHtml(JSON.stringify(request.payload, null, 2))}</pre>${request.thread?.turns.map(({ role, reason }) => `<p>${escapeHtml(role)}: ${escapeHtml(reason)}</p>`).join("") ?? ""}${request.thread?.escalation ? `<pre>${escapeHtml(JSON.stringify(request.thread.escalation, null, 2))}</pre>` : ""}${request.resolution ? `<p>Resolved by ${escapeHtml(request.resolution.actor.id)} (${escapeHtml(request.resolution.actor.role)})</p><pre>${escapeHtml(JSON.stringify(request.resolution.decision, null, 2))}</pre>` : ""}</details></article>`;
+	return `<article class="decision-card" id="${escapeHtml(requestAnchor(request.requestId))}" data-live-key="${escapeHtml(requestAnchor(request.requestId))}" data-progress-decision="${escapeHtml(request.requestId)}" data-state="${state}" data-binding="${binding}"><p class="decision-kicker"><span class="status status--${state === "actionable" ? "warning" : "neutral"}">${label}</span> · ${kindLabel[request.kind]}</p><h3>${escapeHtml(request.reason)}</h3><p><strong>${escapeHtml(item.projectId)}</strong>${location ? ` · ${location}` : ""} · ${escapeHtml(item.scope)}${request.scope.repoId ? ` · ${escapeHtml(request.scope.repoId)}` : ""}</p><p class="decision-routing">From ${escapeHtml(request.requester.id)} <span class="meta">(${escapeHtml(request.requester.role)})</span>${request.thread ? `<br>Via ${escapeHtml(item.origin)} <span class="meta">(origin: ${escapeHtml(request.thread.origin.requester.id)})</span>` : ""}<br>Assigned to ${escapeHtml(item.currentAssignee)}${request.thread ? ` <span class="meta">(${escapeHtml(request.thread.stage)})</span>` : ""}</p><div class="decision-confirmation">${renderOperation(request)}<p class="meta">Request version ${request.version} · Expires <time datetime="${expiry}">${expiry.replace("T", " ").slice(0, 19)} UTC</time></p>${state === "actionable" ? decisionForm(request, section, projectId) : operation}</div><details><summary>Request details${request.thread ? " and routing history" : ""}</summary><p>Scope: <code>${escapeHtml(JSON.stringify(request.scope))}</code></p><pre>${escapeHtml(JSON.stringify(request.payload, null, 2))}</pre>${request.thread?.turns.map(({ role, reason }) => `<p>${escapeHtml(role)}: ${escapeHtml(reason)}</p>`).join("") ?? ""}${request.thread?.escalation ? `<pre>${escapeHtml(JSON.stringify(request.thread.escalation, null, 2))}</pre>` : ""}${request.resolution ? `<p>Resolved by ${escapeHtml(request.resolution.actor.id)} (${escapeHtml(request.resolution.actor.role)})</p><pre>${escapeHtml(JSON.stringify(request.resolution.decision, null, 2))}</pre>` : ""}</details></article>`;
 }
 
 export function renderDecisionInbox(
@@ -137,6 +137,7 @@ export function renderDecisionInbox(
 	services: DashboardServices,
 	projectId?: string,
 	task = false,
+	portion: "all" | "current" | "history" = "all",
 ): string {
 	const section = task ? "task" : "inbox";
 	const group = (
@@ -145,7 +146,25 @@ export function renderDecisionInbox(
 		items: DashboardRequestView[],
 		state: Parameters<typeof renderDecisionCard>[1]["state"],
 		empty: string,
-	) =>
-		`<section id="${id}"><h2>${title}</h2><div data-live-list="${id}">${items.map((item) => renderDecisionCard(item, { state, section, projectId, apply: Boolean(services.applyRelease) })).join("") || `<p class="empty">${empty}</p>`}</div></section>`;
-	return `${group("actionable", "Needs your decision", view.actionableRequests, "actionable", "You’re caught up.")}${group("waiting-decisions", "Pending with someone else", view.waitingRequests, "waiting", "No requests are with someone else.")}${group("approved-releases", "Approved release operations", services.applyRelease ? view.approvedReleaseRequests : [], "approved", "No release operations to apply.")}${group("decision-history", "Decision history", services.applyRelease ? view.historyRequests : [...view.historyRequests, ...view.approvedReleaseRequests], "history", "No expired or resolved decisions.")}`;
+	) => {
+		const cards = `<div data-live-list="${id}">${items.map((item) => renderDecisionCard(item, { state, section, projectId, apply: Boolean(services.applyRelease) })).join("") || `<p class="empty">${empty}</p>`}</div>`;
+		return state === "history" || state === "waiting"
+			? `<details class="decision-secondary" id="${id}"><summary data-live-key="${id}-count">${title} (${items.length})</summary>${cards}</details>`
+			: `<section class="decision-queue" id="${id}"><div data-live-key="${id}-heading">${(!task && state === "actionable") || items.length ? `<h2>${title} <span class="meta">· ${items.length}</span></h2>` : ""}</div>${cards}</section>`;
+	};
+	const current =
+		portion === "history"
+			? ""
+			: group(
+					"actionable",
+					"Needs your decision",
+					view.actionableRequests,
+					"actionable",
+					task ? "" : "No decisions owed.",
+				);
+	const secondary =
+		portion === "current"
+			? ""
+			: `${services.applyRelease ? group("approved-releases", "Approved release operations", view.approvedReleaseRequests, "approved", "No release operations to apply.") : ""}${group("waiting-decisions", "Pending with someone else", view.waitingRequests, "waiting", "No requests are with someone else.")}${group("decision-history", "Decision history", services.applyRelease ? view.historyRequests : [...view.historyRequests, ...view.approvedReleaseRequests], "history", "No expired or resolved decisions.")}`;
+	return current + secondary;
 }

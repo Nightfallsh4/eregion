@@ -1677,6 +1677,40 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	/** Dashboard-only projection for already authorized, current recipe bindings. */
+	observeVerification(
+		bindings: readonly { taskId: string; recipe: string; revisions?: string }[],
+	): Map<string, "claimed" | "fenced" | "unknown"> {
+		const result = new Map<string, "claimed" | "fenced" | "unknown">();
+		if (!bindings.length) return result;
+		const query = this.db.query<
+			{ task: string; statuses: string | null },
+			[string]
+		>(`
+			SELECT json_extract(b.value,'$.taskId') AS task, (
+				SELECT group_concat(status) FROM (
+					SELECT v.status FROM local_verifications AS v
+					WHERE v.task = json_extract(b.value,'$.taskId') AND v.recipe = json_extract(b.value,'$.recipe')
+					AND (json_extract(b.value,'$.revisions') IS NULL OR v.revisions = json_extract(b.value,'$.revisions'))
+					AND v.status IN ('running', 'fenced') LIMIT 2
+				)
+			) AS statuses FROM json_each(?) AS b
+		`);
+		for (let i = 0; i < bindings.length; i += 100) {
+			for (const { task, statuses } of query.all(
+				JSON.stringify(bindings.slice(i, i + 100)),
+			))
+				result.set(
+					task,
+					statuses === "running"
+						? "claimed"
+						: statuses === "fenced"
+							? "fenced"
+							: "unknown",
+				);
+		}
+		return result;
+	}
 	verificationPending(taskId: string): boolean {
 		return Boolean(
 			this.db
@@ -2303,6 +2337,7 @@ export class FactoryStore {
 					options,
 					state: "running",
 					startedAt: now,
+					workerStartedAt: undefined,
 					owner,
 					workerId: undefined,
 				});
@@ -2419,6 +2454,18 @@ export class FactoryStore {
 				if (!job.workspace || job.workerId || job.cancelRequested)
 					throw new Error("Cannot register worker for this lease");
 				this.saveJob({ ...job, workerId });
+			})
+			.immediate();
+	}
+	recordWorkerStarted(lease: JobLease, now: number): void {
+		this.db
+			.transaction(() => {
+				const job = this.fenced(lease.key, lease.version);
+				if (job.runId !== lease.runId || !job.workerId || !job.workspace)
+					throw new Error("Cannot confirm worker start for this lease");
+				if (job.workerStartedAt !== undefined || job.cancelRequested) return;
+				this.saveJob({ ...job, workerStartedAt: now });
+				this.event(now, job.key, "job.started", "Repository worker started");
 			})
 			.immediate();
 	}

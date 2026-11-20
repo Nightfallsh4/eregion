@@ -58,12 +58,11 @@ test("overview_leads_with_work_and_attention", async () => {
 		await handler(new Request(`${origin}/`, { headers: { cookie } }))
 	).text();
 
-	expect(html.indexOf("Running now")).toBeLessThan(
-		html.indexOf("Queue and recent activity"),
+	expect(html.indexOf("Operator attention")).toBeLessThan(
+		html.indexOf("Production line"),
 	);
-	expect(html).toContain("Needs your decision");
+	expect(html).toContain("Review decision");
 	expect(html).toContain("Compile release");
-	expect(html).toContain("source manual");
 	expect(html).toContain('aria-current="page"');
 	expect(html).toContain('href="/assets/dashboard.css"');
 });
@@ -91,8 +90,8 @@ test("project_filter_survives_navigation_and_empty_states_help", async () => {
 		new Request(`${origin}/?project=alpha`, { headers: { cookie } }),
 	);
 	const html = await page.text();
-	expect(html).toContain("No tasks are running");
-	expect(html).toContain("You’re caught up");
+	expect(html).toContain("Factory idle");
+	expect(html).toContain("No decisions owed");
 	expect(html).toContain("project=alpha");
 	expect(
 		(

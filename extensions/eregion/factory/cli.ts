@@ -842,6 +842,7 @@ export class FactoryCoordinator {
 			);
 			if (process.identity !== identity)
 				throw new Error("Worker identity mismatch");
+			this.store.recordWorkerStarted(lease, Date.now());
 		} catch (error) {
 			if (!worker || error instanceof BoundaryRejectedError) {
 				if (worker) this.launched.delete(worker);

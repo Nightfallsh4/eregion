@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import {
 	createDashboardPoll,
 	decisionUpdate,
-	stateSignal,
 } from "../extensions/eregion/factory/dashboard-client.js";
 
 function transport() {
@@ -52,15 +51,6 @@ function transport() {
 		},
 	};
 }
-
-test("only_real_state_changes_receive_motion", () => {
-	expect(stateSignal("running", "completed", false)).toBe("completed");
-	expect(stateSignal("running", "waiting", false)).toBe("changed");
-	expect(stateSignal("running", "running", false)).toBeUndefined();
-	expect(stateSignal(undefined, "running", false)).toBeUndefined();
-	expect(stateSignal("waiting", "actionable", true)).toBe("decision");
-	expect(stateSignal("actionable", "actionable", true)).toBeUndefined();
-});
 
 test("unchanged_poll_keeps_nodes_and_focus", async () => {
 	const service = transport();
@@ -128,7 +118,7 @@ test("filtered_cursor_advance_requires_a_successful_refresh", async () => {
 	service.setPage(() => new Response("5"));
 	await service.poll();
 	expect(service.updates).toBe(0);
-	expect(service.states).toEqual([]);
+	expect(service.states).toEqual(["Reconnecting"]);
 	service.setPage(() => new Response("8"));
 	await service.poll();
 	service.setEvents(() => Response.json({ events: [], nextCursor: 8 }));
@@ -148,9 +138,4 @@ test("authorization_failure_is_not_a_connection_failure", async () => {
 	await service.poll();
 	expect(service.states).toEqual(["Session expired"]);
 	expect(service.updates).toBe(0);
-});
-
-test("reduced_motion_leaves_readable_status", () => {
-	expect(stateSignal("running", "completed", false, true)).toBeUndefined();
-	expect(stateSignal("waiting", "actionable", true, true)).toBeUndefined();
 });

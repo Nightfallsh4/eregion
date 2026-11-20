@@ -23,16 +23,23 @@ import {
 } from "./decision-service.js";
 import type { ReleaseOutcome } from "./forge.js";
 import type { ReleaseService } from "./release.js";
-import type { FactoryStore } from "./store.js";
+import { candidateSetDigest, type FactoryStore } from "./store.js";
 import type { TaskService } from "./tasks.js";
-import type { ProjectRegistry, SourceRegistry } from "./projects.js";
+import {
+	recipeBinding,
+	type ProjectRegistry,
+	type SourceRegistry,
+} from "./projects.js";
 import type { ManagementCapability } from "./model-provider.js";
 import { sameDesign } from "./design.js";
-import {
-	isFactoryWorkflow,
-	type FactoryWorkflowId,
-} from "./workflow-policy.js";
+import type { FactoryWorkflowId } from "./workflow-policy.js";
 import { DASHBOARD_CLIENT } from "./dashboard-client.js";
+import {
+	currentRepoJobs,
+	decisionHoldsWork,
+	projectTaskProgress,
+	type TaskProgress,
+} from "./dashboard-progress.js";
 import { DASHBOARD_STYLE } from "./dashboard-style.js";
 import {
 	escapeHtml,
@@ -63,6 +70,10 @@ function jobSummary(job: FactoryJob) {
 		cancelRequested: job.cancelRequested,
 		workflow: job.options?.workflow,
 		reviewCommitSha: job.reviewCommitSha,
+		...(job.workerStartedAt === undefined
+			? {}
+			: { workerStartedAt: job.workerStartedAt }),
+		...(job.retryOf === undefined ? {} : { retryOf: job.retryOf }),
 	};
 }
 
@@ -80,6 +91,8 @@ export interface DashboardSnapshot {
 		improvement?: Task["improvement"];
 		sourceContext?: Task["sourceContext"];
 		jobs?: ReturnType<typeof jobSummary>[];
+		progress?: TaskProgress;
+		recordedAt?: number;
 		packet?: Pick<
 			ReviewPacket,
 			| "packetId"
@@ -267,55 +280,213 @@ export function createFactoryDashboard(options: {
 				entries.push(job);
 				jobs.set(key, entries);
 			}
-			const summaries: DashboardSnapshot["tasks"] = store
+			const taskKey = (scope: DecisionScope) =>
+				JSON.stringify([scope.projectId, scope.taskId]);
+			const scopedTasks = store
 				.tasks()
 				.filter((task) =>
 					allowsScope({ projectId: task.projectId, taskId: task.id }),
+				);
+			const recentActivity = store
+				.recentEvents(200)
+				.filter((event) => allowsScope(event.scope));
+			const latest = new Map<string, FactoryEvent>();
+			const verificationStarted = new Map<string, FactoryEvent>();
+			const completionCursors = new Map<string, number>();
+			const completed = new Map<string, number>();
+			for (const event of recentActivity) {
+				const key = taskKey(event.scope);
+				if (!latest.has(key)) latest.set(key, event);
+				if (
+					event.type === "verification.started" &&
+					!verificationStarted.has(key)
 				)
-				.map((task) => {
-					const key = JSON.stringify([task.projectId, task.id]);
-					const entries = jobs.get(key) ?? [];
-					jobs.delete(key);
-					const { id, projectId, title, state, waitingReason, improvement } =
-						task;
-					const packet = store.latestReviewPacket(task.id);
-					const canViewPacket = packet?.candidateSet.every(({ repoId }) =>
-						allowsScope({ projectId, taskId: id, repoId }),
+					verificationStarted.set(key, event);
+				if (
+					event.type === "job.completed" &&
+					event.scope.jobId &&
+					!completionCursors.has(event.scope.jobId)
+				)
+					completionCursors.set(event.scope.jobId, event.cursor);
+				if (
+					["task.completed", "release.released"].includes(event.type) &&
+					!completed.has(key)
+				)
+					completed.set(key, event.timestamp);
+			}
+			const requests = store
+				.decisions()
+				.filter(
+					(request) =>
+						(request.assignee === actor.id ||
+							(actor.role === "operator" && Boolean(request.thread))) &&
+						allowsDecisionScope(request, allowsScope),
+				);
+			const now = Date.now();
+			const pending = new Set(
+				requests
+					.filter((request) => decisionHoldsWork(request, now))
+					.map((request) => taskKey(request.scope)),
+			);
+			const recipeApplies = (task: Task) =>
+				Boolean(
+					task.recipe &&
+						task.repoPlan?.jobs.every(({ repoId }) =>
+							allowsScope({
+								projectId: task.projectId,
+								taskId: task.id,
+								repoId,
+							}),
+						),
+				);
+			const bindingIsCurrent = (task: Task) => {
+				const recipe =
+					task.recipe &&
+					options.registry?.recipe(task.projectId, task.recipe.id);
+				return (
+					recipe &&
+					task.recipe?.digest === recipeBinding(recipe).digest &&
+					options.registry?.project(task.projectId)?.version ===
+						task.charterVersion
+				);
+			};
+			const verification = store.observeVerification(
+				scopedTasks.flatMap((task) => {
+					if (!task.recipe || !recipeApplies(task) || !bindingIsCurrent(task))
+						return [];
+					const key = taskKey({ projectId: task.projectId, taskId: task.id });
+					const entries = currentRepoJobs(
+						(jobs.get(key) ?? []).map((job) => ({
+							jobId: job.key.jobId,
+							repoId: job.key.repoId,
+							state: job.state,
+							retryOf: job.retryOf,
+							job,
+						})),
+					).map((entry) => entry.job);
+					if (
+						!entries.length ||
+						entries.length !== task.repoPlan?.jobs.length ||
+						!entries.every(
+							(job) =>
+								job.closed &&
+								job.state === "completed" &&
+								task.repoPlan?.jobs.some(
+									({ repoId }) => repoId === job.key.repoId,
+								),
+						)
+					)
+						return [];
+					const candidates = entries.flatMap(
+						({ key, reviewCommitSha, baseSha }) =>
+							reviewCommitSha && baseSha
+								? [{ repoId: key.repoId, headSha: reviewCommitSha, baseSha }]
+								: [],
 					);
-					return {
-						id,
-						projectId,
-						title,
-						state,
-						waitingReason,
-						blocker: task.blocker,
-						workflow: task.workflow,
-						source: task.source.kind,
-						request: task.request,
-						improvement,
-						sourceContext: task.sourceContext,
-						jobs: entries.map(jobSummary),
-						packet:
-							packet && canViewPacket
-								? { ...packet, stale: !store.isCurrentReviewPacket(packet) }
-								: undefined,
-						releases: store
-							.releaseRuns(id)
-							.flatMap(
-								({ requestId, status, applied, reason, uncertainOrder }) => {
-									const request = store.getDecision(requestId);
-									return request?.assignee === actor.id &&
-										allowsDecisionScope(request, allowsScope)
-										? [{ requestId, status, applied, reason, uncertainOrder }]
-										: [];
-								},
-							),
-					};
-				});
+					const exact = candidates.length === entries.length;
+					// Some recipes snapshot working content, so the exact candidate SHA is not stored on the job.
+					// In that case require the bounded observation to postdate *all* current job outcomes.
+					const started = verificationStarted.get(key);
+					if (
+						!exact &&
+						(!started ||
+							!entries.every((job) => {
+								const finished = completionCursors.get(job.key.jobId);
+								return finished !== undefined
+									? finished < started.cursor
+									: job.terminalAt !== undefined &&
+											job.terminalAt < started.timestamp;
+							}))
+					)
+						return [];
+					return [
+						{
+							taskId: task.id,
+							recipe: task.recipe.digest,
+							revisions: exact ? candidateSetDigest(candidates) : undefined,
+						},
+					];
+				}),
+			);
+			const summaries: DashboardSnapshot["tasks"] = scopedTasks.map((task) => {
+				const key = JSON.stringify([task.projectId, task.id]);
+				const entries = jobs.get(key) ?? [];
+				jobs.delete(key);
+				const { id, projectId, title, state, waitingReason, improvement } =
+					task;
+				const packet = store.latestReviewPacket(task.id);
+				const canViewPacket = packet?.candidateSet.every(({ repoId }) =>
+					allowsScope({ projectId, taskId: id, repoId }),
+				);
+				const visiblePacket =
+					packet && canViewPacket
+						? {
+								...packet,
+								stale:
+									!store.isCurrentReviewPacket(packet) ||
+									packet.recipe?.digest !== task.recipe?.digest ||
+									Boolean(
+										packet.recipe &&
+											options.registry &&
+											!bindingIsCurrent(task),
+									),
+							}
+						: undefined;
+				const summary = {
+					id,
+					projectId,
+					title,
+					state,
+					waitingReason,
+					blocker: task.blocker,
+					workflow: task.workflow,
+					source: task.source.kind,
+					request: task.request,
+					improvement,
+					sourceContext: task.sourceContext,
+					jobs: entries.map(jobSummary),
+					recordedAt:
+						completed.get(key) ??
+						entries.reduce(
+							(latest, job) => Math.max(latest, job.terminalAt ?? 0),
+							task.createdAt,
+						),
+					packet: visiblePacket,
+					releases: store
+						.releaseRuns(id)
+						.flatMap(
+							({ requestId, status, applied, reason, uncertainOrder }) => {
+								const request = store.getDecision(requestId);
+								return request?.assignee === actor.id &&
+									allowsDecisionScope(request, allowsScope)
+									? [{ requestId, status, applied, reason, uncertainOrder }]
+									: [];
+							},
+						),
+				};
+				return {
+					...summary,
+					progress: projectTaskProgress(summary, {
+						jobs: summary.jobs,
+						verificationRequired: recipeApplies(task),
+						verification: verification.get(id),
+						evidence:
+							visiblePacket &&
+							(visiblePacket.stale ? "stale" : visiblePacket.evidence.result),
+						decisionPending: pending.has(key),
+						latestEvent: latest.get(key),
+					}),
+				};
+			});
 			// Legacy CLI invocations predate the tasks table.
 			for (const entries of jobs.values()) {
-				const [job] = entries;
-				summaries.push({
+				const job = entries.at(-1);
+				if (
+					!job ||
+					!allowsScope({ projectId: job.key.projectId, taskId: job.key.taskId })
+				)
+					continue;
+				const summary = {
 					id: job.key.taskId,
 					projectId: job.key.projectId,
 					title: job.title ?? job.key.taskId,
@@ -326,6 +497,16 @@ export function createFactoryDashboard(options: {
 					jobs: entries.map(jobSummary),
 					packet: undefined,
 					releases: [],
+					recordedAt: job.terminalAt ?? job.startedAt,
+				};
+				const key = taskKey(job.key);
+				summaries.push({
+					...summary,
+					progress: projectTaskProgress(summary, {
+						jobs: summary.jobs,
+						decisionPending: pending.has(key),
+						latestEvent: latest.get(key),
+					}),
 				});
 			}
 			return {
@@ -403,9 +584,7 @@ export function createFactoryDashboard(options: {
 					projectId,
 					kind,
 				})),
-				recentActivity: store
-					.recentEvents(200)
-					.filter((event) => allowsScope(event.scope)),
+				recentActivity,
 				events: store
 					.eventsAfter(0, 1000)
 					.filter((event) => allowsScope(event.scope)),
@@ -415,14 +594,7 @@ export function createFactoryDashboard(options: {
 						taskId: `canary:${canary.resourceId}`,
 					}),
 				),
-				requests: store
-					.decisions()
-					.filter(
-						(request) =>
-							(request.assignee === actor.id ||
-								(actor.role === "operator" && Boolean(request.thread))) &&
-							allowsDecisionScope(request, allowsScope),
-					),
+				requests,
 			};
 		},
 		setSourcePaused:
@@ -712,8 +884,13 @@ export function createDashboardHandler(
 					"cache-control": "no-cache",
 				},
 			});
+		const dashboardPage =
+			url.pathname === "/" ||
+			url.pathname === "/decisions" ||
+			url.pathname === "/operations" ||
+			url.pathname.startsWith("/tasks/");
 		if (!authenticated(request)) {
-			if (url.pathname === "/" && request.method === "GET") return signInPage();
+			if (dashboardPage && request.method === "GET") return signInPage();
 			return new Response("Unauthorized", { status: 401 });
 		}
 		const pause = /^\/api\/sources\/([a-zA-Z0-9_-]{1,100})\/pause$/.exec(
@@ -739,7 +916,12 @@ export function createDashboardHandler(
 				const state = services.setSourcePaused(pause[1], paused);
 				return form ? redirect(destination) : json(state);
 			} catch {
-				return new Response("Not found", { status: 404 });
+				return form
+					? renderDashboardPage(
+							'<h1>Source not changed</h1><p class="alert" role="alert">This source is no longer available. Reopen Operations to check its enrollment.</p><p><a href="/operations">Return to Operations</a></p>',
+							{ status: 404, currentPath: "/operations" },
+						)
+					: new Response("Not found", { status: 404 });
 			}
 		}
 		const previewRoute = /^\/api\/requests\/([^/]+)\/preview$/.exec(
@@ -779,13 +961,7 @@ export function createDashboardHandler(
 			return task ? json(task) : new Response("Not found", { status: 404 });
 		}
 		const context = { snapshot, services, now: Date.now() };
-		if (
-			request.method === "GET" &&
-			(url.pathname === "/" ||
-				url.pathname === "/decisions" ||
-				url.pathname === "/operations" ||
-				url.pathname.startsWith("/tasks/"))
-		) {
+		if (request.method === "GET" && dashboardPage) {
 			const rawProject = url.searchParams.get("project");
 			const projectId = validProject(snapshot, rawProject);
 			if (
@@ -814,7 +990,10 @@ export function createDashboardHandler(
 					);
 					return task
 						? taskDetail(scoped, task)
-						: new Response("Not found", { status: 404 });
+						: renderDashboardPage(
+								`<h1>Task not found</h1><p class="alert">This task is not available in the selected project.</p><p><a href="${scopedPath("/", projectId)}">Return to Overview</a></p>`,
+								{ status: 404, projectId, currentPath: "detail" },
+							);
 				}
 			}
 		}
@@ -1034,9 +1213,14 @@ export function createDashboardHandler(
 					? redirect(decisionDestination(snapshot, fields, current))
 					: json(result);
 			} catch {
-				return new Response("Release not authorized or not current", {
-					status: 409,
-				});
+				return form
+					? renderDashboardPage(
+							'<h1>Release not confirmed</h1><p class="alert" role="alert">The approved release is no longer current or could not be applied. Check Decisions and the task’s release history before trying again.</p><p><a href="/decisions">Reopen Decisions</a></p>',
+							{ status: 409, currentPath: "/decisions" },
+						)
+					: new Response("Release not authorized or not current", {
+							status: 409,
+						});
 			}
 		}
 		if (url.pathname === "/api/events" && request.method === "GET") {

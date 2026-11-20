@@ -3,9 +3,7 @@ import { renderDecisionInbox } from "./dashboard-decisions.js";
 import {
 	escapeHtml,
 	renderDashboardPage,
-	renderTaskRow,
 	renderWorkboard,
-	requestFragment,
 	scopedPath,
 	taskPath,
 	type DashboardPageOptions,
@@ -14,8 +12,11 @@ import {
 	buildDashboardView,
 	describeStatus,
 	isOperatorDecision,
+	projectDashboardTask,
 } from "./dashboard-view-model.js";
 import type { DashboardServices, DashboardSnapshot } from "./dashboard.js";
+import { renderProductionLine } from "./dashboard-production-line.js";
+import { decisionHoldsWork, describeRepoJob } from "./dashboard-progress.js";
 import { isFactoryWorkflow } from "./workflow-policy.js";
 
 type TaskSummary = DashboardSnapshot["tasks"][number];
@@ -74,18 +75,6 @@ export function overviewPage(context: Context): Response {
 		now,
 		actorId: services.actorId,
 	});
-	const onBoard = new Set(
-		[
-			...view.runningProjects.flatMap((group) => group.tasks),
-			...view.queue,
-			...view.highlights,
-		].map(({ task }) => task),
-	);
-	const other = snapshot.tasks.filter(
-		(task) =>
-			(projectId === undefined || task.projectId === projectId) &&
-			!onBoard.has(task),
-	);
 	const activityTasks = new Map(
 		snapshot.tasks.map((task) => [
 			JSON.stringify([task.projectId, task.id]),
@@ -96,17 +85,16 @@ export function overviewPage(context: Context): Response {
 		const task = activityTasks.get(
 			JSON.stringify([event.scope.projectId, event.scope.taskId]),
 		);
-		return `<li>${timestamp(event.timestamp)} · ${escapeHtml(event.scope.projectId || "Factory")} · ${task ? `<a href="${scopedPath(taskPath(task.id), projectId)}">${escapeHtml(task.title)}</a> · ` : ""}${escapeHtml(event.summary)}</li>`;
+		const completed =
+			task && event.type === "job.completed" && event.scope.jobId;
+		const completionMarker = completed
+			? ` data-activity-completion data-progress-job="${escapeHtml(JSON.stringify([task.projectId, task.id, event.scope.jobId]))}" data-event-cursor="${event.cursor}" data-job-state="completed"`
+			: "";
+		return `<li data-live-key="activity-${event.cursor}"${completionMarker}><p class="meta">${timestamp(event.timestamp)} · ${escapeHtml(event.scope.projectId || "Factory")}</p>${task ? `<a href="${scopedPath(taskPath(task.id), projectId)}">${escapeHtml(task.title)}</a>` : ""}<p${completed ? ' class="status status--success"' : ""}>${escapeHtml(event.summary)}</p></li>`;
 	};
-	const items = (tasks: typeof view.queue, empty: string, placement: string) =>
-		tasks.map((item) => renderTaskRow(item, projectId, placement)).join("") ||
-		`<p class="empty">${empty}</p>`;
+	const activity = `<aside class="activity" aria-labelledby="activity-heading"><p class="instrument-label">Event log</p><h2 id="activity-heading">Activity</h2><ol data-live-list="activity-events">${view.recentActivity.slice(0, 8).map(eventRow).join("") || `<li class="empty">${view.recentActivityLabel}</li>`}</ol></aside>`;
 	return page(
-		`<div class="page-heading"><div><p class="eyebrow">Portfolio</p><h1>Operations board</h1></div>${projectFilter(context, "/")}</div>${renderWorkboard(view, projectId)}<section class="activity" id="queue"><h2>Queue and recent activity</h2><section><h3>Queued and triaging</h3><div data-live-list="queued">${items(view.queue, "No queued tasks.", "queued")}</div></section><section id="highlights"><h3>Blocked and failed</h3><div data-live-list="highlights">${items(view.highlights, "No blocked or failed tasks.", "highlights")}</div></section><section><h3>Other tasks</h3><details><summary>Waiting, review and finished work</summary><div data-live-list="other-tasks">${items(
-			other.map((task) => ({ task, status: describeStatus(task.state) })),
-			"No other tasks.",
-			"other",
-		)}</div></details></section><section><h3>Recent recorded activity</h3><div data-live-key="recent-activity">${view.recentActivity.length ? `<ol>${view.recentActivity.map(eventRow).join("")}</ol><p class="meta">Up to 20 events from the recent scan, not a complete history.</p>` : `<p class="empty">${view.recentActivityLabel}</p>`}</div></section></section>`,
+		`<div class="page-heading"><h1>Control room</h1>${projectFilter(context, "/")}</div>${renderWorkboard(view, projectId, activity)}`,
 		context,
 		"/",
 	);
@@ -211,19 +199,30 @@ export function taskDetail(
 	};
 	const view = buildDashboardView(scoped, { now, actorId: services.actorId });
 	const event = view.recentActivity[0];
-	const status = describeStatus(task.state);
+	const { status, progress } = projectDashboardTask(
+		task,
+		event,
+		scoped.requests?.some((request) => decisionHoldsWork(request, now)),
+	);
 	const ask = services.requestQuestion
-		? `<form method="post" action="/api/requests"><input type="hidden" name="taskId" value="${escapeHtml(task.id)}"><input type="hidden" name="submissionId" value="${escapeHtml(draft?.submissionId ?? randomUUID())}">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<label>Question <textarea name="question" required maxlength="4096">${escapeHtml(draft?.question)}</textarea></label><p><button name="target" value="first-mate">Ask First Mate</button> <button name="target" value="project-manager">Ask Project Manager</button></p></form>`
+		? `<form method="post" action="/api/requests"><input type="hidden" name="taskId" value="${escapeHtml(task.id)}"><input type="hidden" name="submissionId" value="${escapeHtml(draft?.submissionId ?? randomUUID())}">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<label>Question <textarea name="question" required maxlength="4096">${escapeHtml(draft?.question)}</textarea></label><p><button class="button--secondary" name="target" value="first-mate">Ask First Mate</button> <button class="button--secondary" name="target" value="project-manager">Ask Project Manager</button></p></form>`
 		: '<p class="empty">Manager questions require model-backed management.</p>';
 	return page(
-		`<nav aria-label="Breadcrumb"><a href="${scopedPath("/", projectId ?? task.projectId)}">${escapeHtml(task.projectId || "Overview")}</a></nav><h1>${escapeHtml(task.title)}</h1>${draft ? '<p class="alert" role="alert">Question could not be submitted. Check the question and enrollment.</p>' : ""}<div data-live-key="task-headline" data-state="${status.label === "Unknown status" ? "unknown" : escapeHtml(task.state)}"><p><span class="status status--${status.tone}">${status.label}</span> · source ${escapeHtml(task.source || "not recorded")}${task.workflow ? ` · workflow ${escapeHtml(task.workflow)}` : ""}</p>${task.waitingReason || task.blocker ? `<p><strong>${task.blocker ? "Blocker" : "Waiting for"}:</strong> ${escapeHtml(task.blocker ?? task.waitingReason)}</p>` : ""}${view.actionableRequests[0] ? `<p><a href="${requestFragment(view.actionableRequests[0].request.requestId)}">Review current decision</a></p>` : ""}</div><section><h2>Repository jobs</h2><div data-live-list="detail-jobs">${
+		`<header class="task-heading"><nav class="breadcrumb" aria-label="Breadcrumb"><a href="${scopedPath("/", projectId)}">Overview</a>${task.projectId ? ` / <a href="${scopedPath("/", task.projectId)}">${escapeHtml(task.projectId)}</a>` : ""}</nav><h1>${escapeHtml(task.title)}</h1>${draft ? '<p class="alert" role="alert">Question could not be submitted. Check the question and enrollment.</p>' : ""}<div data-live-key="task-headline"><p class="status status--${status.tone}">${status.label}</p>${progress.holdReason && progress.holdReason !== status.label ? `<p>${escapeHtml(progress.holdReason)}</p>` : ""}</div></header>${renderDecisionInbox(view, services, projectId, true, "current")}<section class="task-line" aria-labelledby="task-line-heading"><h2 id="task-line-heading">Production line</h2>${renderProductionLine(progress, "detail")}</section><section class="detail-section"><h2>Repository jobs</h2><div data-live-list="detail-jobs">${
 			task.jobs
 				?.map((job) => {
-					const presentation = describeStatus(job.state);
-					return `<article class="work-row" data-live-key="job-${escapeHtml(job.jobId)}" data-state="${escapeHtml(job.state)}"><strong>${escapeHtml(job.repoId)}</strong><span class="status status--${presentation.tone}">${presentation.label}</span><span class="meta">Workflow ${escapeHtml(job.workflow || "not recorded")}</span><details><summary>Repository refs</summary><p>Run <code>${escapeHtml(job.runId)}</code>${job.branch ? ` · branch <code>${escapeHtml(job.branch)}</code>` : ""}${job.baseSha ? ` · base <code>${escapeHtml(job.baseSha)}</code>` : ""}${job.reviewCommitSha ? ` · candidate <code>${escapeHtml(job.reviewCommitSha)}</code>` : ""}</p></details></article>`;
+					const label = describeRepoJob(job);
+					const tone =
+						job.state === "running" && label !== "Running"
+							? "neutral"
+							: describeStatus(job.state).tone;
+					const identity = escapeHtml(
+						JSON.stringify([task.projectId, task.id, job.jobId]),
+					);
+					return `<article class="work-row" data-live-key="detail-job-${identity}" data-progress-job="${identity}" data-job-state="${escapeHtml(job.state)}" data-event-cursor="${progress.lastObserved?.cursor ?? ""}"><div class="work-row__title"><strong>${escapeHtml(job.repoId)}</strong><span class="status status--${tone}">${label}</span></div><span class="meta">Workflow ${escapeHtml(job.workflow || "not recorded")}</span><details><summary>Repository refs</summary><p>Run <code>${escapeHtml(job.runId)}</code>${job.branch ? ` · branch <code>${escapeHtml(job.branch)}</code>` : ""}${job.baseSha ? ` · base <code>${escapeHtml(job.baseSha)}</code>` : ""}${job.reviewCommitSha ? ` · candidate <code>${escapeHtml(job.reviewCommitSha)}</code>` : ""}</p></details></article>`;
 				})
 				.join("") || '<p class="empty">No jobs started.</p>'
-		}</div></section><section><h2>Latest recorded activity</h2><div data-live-key="task-activity">${event ? `<p>${timestamp(event.timestamp)} · ${escapeHtml(event.summary)}</p><details><summary>Recent event history</summary><ol>${view.recentActivity.map((item) => `<li>${timestamp(item.timestamp)} · ${escapeHtml(item.summary)}</li>`).join("")}</ol></details>` : '<p class="empty">No recent recorded activity</p>'}</div></section><section><h2>Integration evidence</h2><div data-live-key="task-evidence">${evidence(task)}</div></section><details><summary>Task request${task.sourceContext ? " and source context" : ""}</summary><pre>${escapeHtml(task.request)}</pre>${task.sourceContext ? `<p>Untrusted source context:</p><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p>` : ""}</details><section><h2>Ask a manager</h2>${ask}</section>${renderDecisionInbox(view, services, projectId, true)}`,
+		}</div></section><section class="detail-section"><h2>Integration evidence</h2><div data-live-key="task-evidence">${evidence(task)}</div></section><section class="detail-section"><h2>Decision and activity history</h2><div data-live-key="task-activity">${event ? `<p>${timestamp(event.timestamp)} · ${escapeHtml(event.summary)}</p><details><summary>Recent event history (newest first)</summary><ol>${view.recentActivity.map((item) => `<li>${timestamp(item.timestamp)} · ${escapeHtml(item.summary)}</li>`).join("")}</ol></details>` : '<p class="empty">No recent recorded activity</p>'}</div>${renderDecisionInbox(view, services, projectId, true, "history")}</section><details><summary>Task request${task.sourceContext ? " and source context" : ""}</summary><p class="meta">Task <code>${escapeHtml(task.id)}</code> · source ${escapeHtml(task.source || "not recorded")}${task.workflow ? ` · workflow ${escapeHtml(task.workflow)}` : ""}</p><pre>${escapeHtml(task.request)}</pre>${task.sourceContext ? `<p>Untrusted source context:</p><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p>` : ""}</details><section class="detail-section"><h2>Ask a manager</h2>${ask}</section>`,
 		context,
 		"detail",
 		draft ? 400 : 200,
@@ -257,7 +256,7 @@ export function operationsPage(context: Context): Response {
 			?.filter((source) => scoped(source.projectId))
 			.map(
 				(source) =>
-					`${escapeHtml(source.projectId)} / ${escapeHtml(source.sourceId)} (${escapeHtml(source.kind)}) — ${source.paused ? "paused" : "active"}; ignored ${source.ignored}, paused drops ${source.discardedPaused}, rate-limited ${source.rateLimited}, backlog-full ${source.backlogFull}, archived receipts ${source.archivedReceipts}. ${escapeHtml(source.lastReason)}${services.setSourcePaused ? ` <form method="post" action="/api/sources/${encodeURIComponent(source.sourceId)}/pause">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<button name="paused" value="${!source.paused}">${source.paused ? "Resume" : "Pause"}</button></form>` : ""}`,
+					`${escapeHtml(source.projectId)} / ${escapeHtml(source.sourceId)} (${escapeHtml(source.kind)}) — ${source.paused ? "paused" : "active"}; ignored ${source.ignored}, paused drops ${source.discardedPaused}, rate-limited ${source.rateLimited}, backlog-full ${source.backlogFull}, archived receipts ${source.archivedReceipts}. ${escapeHtml(source.lastReason)}${services.setSourcePaused ? ` <form method="post" action="/api/sources/${encodeURIComponent(source.sourceId)}/pause">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}<button class="button--secondary" name="paused" value="${!source.paused}">${source.paused ? "Resume source" : "Pause source"}</button></form>` : ""}`,
 			),
 	);
 	const cadence = snapshot.improvementReview;
@@ -290,7 +289,7 @@ export function operationsPage(context: Context): Response {
 			),
 	);
 	return page(
-		`<div class="page-heading"><h1>Operations</h1>${projectFilter(context, "/operations")}</div>${section("capabilities", "Capabilities", capabilities)}${section("projects", "Projects", projects)}${section("sources", "External sources", sources)}${section("improvement-review", "Improvement review", improvement)}${section("canaries", "Canaries", canaries)}${section("resources", "Planner resources", resources)}`,
+		`<div class="page-heading"><h1>Operations</h1>${projectFilter(context, "/operations")}</div><p class="page-lead">Manage enrolled sources and inspect supervised improvements and coordinator diagnostics.</p><div class="operations-layout"><div>${section("sources", "External sources", sources)}${section("improvement-review", "Improvement review", improvement)}${section("canaries", "Canaries", canaries)}${section("resources", "Planner resources", resources)}</div><aside aria-label="Read-only diagnostics">${section("projects", "Enrolled projects", projects)}${section("capabilities", "Capabilities", capabilities)}</aside></div>`,
 		context,
 		"/operations",
 	);

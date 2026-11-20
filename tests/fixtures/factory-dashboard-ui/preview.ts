@@ -12,6 +12,21 @@ type TaskSummary = DashboardSnapshot["tasks"][number];
 type JobSummary = NonNullable<TaskSummary["jobs"]>[number];
 const secret = `fixture-only-${randomUUID()}`;
 const now = Date.now();
+const scene = Bun.argv[2] ?? "busy";
+if (
+	![
+		"busy",
+		"working",
+		"waiting",
+		"idle",
+		"fresh",
+		"disconnected",
+		"stale",
+	].includes(scene)
+)
+	throw new Error(
+		"Choose a scene: busy, working, waiting, idle, fresh, disconnected, or stale",
+	);
 const owner = { role: "operator", id: "fixture-operator" } as const;
 const projects = [
 	{
@@ -43,73 +58,94 @@ function job(
 		baseSha: "a".repeat(40),
 		reviewCommitSha: undefined,
 		cancelRequested: undefined,
+		workerStartedAt:
+			state === "running"
+				? scene === "stale"
+					? now - 65_000
+					: now
+				: undefined,
 	};
 }
-const tasks: TaskSummary[] = [
-	{
-		id: "invoice-export",
-		title: "Make invoice exports easier to audit",
-		projectId: "atlas",
-		source: "manual",
-		workflow: "dpbr",
-		state: "running",
-		jobs: [
-			job("app", "invoice-web", "running", "dpbr"),
-			job("api", "invoice-api", "running", "b"),
-		],
-		request:
-			"Show the period and currency on each export and compare invoice totals against the ledger.",
-	},
-	{
-		id: "dock-alerts",
-		title: "Group duplicate dock alerts",
-		projectId: "harbour",
-		source: "monitoring",
-		workflow: "pbr-simple",
-		state: "running",
-		jobs: [job("app", "dock-app", "running", "pbr-simple")],
-	},
-	{
-		id: "locale-rules",
-		title: "Check locale rules for statements",
-		projectId: "atlas",
-		source: "manual",
-		state: "triage",
-	},
-	{
-		id: "token-expiry",
-		title: "Document token expiry",
-		projectId: "atlas",
-		source: "support",
-		state: "queued",
-	},
-	{
-		id: "adapter-snapshot",
-		title: "Verify settlement adapter",
-		projectId: "atlas",
-		source: "manual",
-		state: "blocked",
-		blocker:
-			"The enrolled recipe could not find a compatible adapter snapshot.",
-	},
-	{
-		id: "historical-index",
-		title: "Rebuild the incident index",
-		projectId: "harbour",
-		source: "manual",
-		state: "completed",
-		jobs: [
-			job("app", "worker-repository-identifier-".repeat(8), "completed", "b"),
-		],
-	},
-];
+const invoice: TaskSummary = {
+	id: "invoice-export",
+	title: "Make invoice exports easier to audit",
+	projectId: "atlas",
+	source: "manual",
+	workflow: "dpbr",
+	state: "waiting",
+	waitingReason: "decision",
+	jobs: [
+		job("app", "invoice-web", "waiting", "dpbr"),
+		job("api", "invoice-api", "queued", "b"),
+	],
+	request:
+		"Show the period and currency on each export and compare invoice totals against the ledger.",
+};
+const dock: TaskSummary = {
+	id: "dock-alerts",
+	title: "Group duplicate dock alerts",
+	projectId: "harbour",
+	source: "monitoring",
+	workflow: "pbr-simple",
+	state: "running",
+	jobs: [job("app", "dock-app", "running", "pbr-simple")],
+};
+const locales: TaskSummary = {
+	id: "locale-rules",
+	title: "Check locale rules for statements",
+	projectId: "atlas",
+	source: "manual",
+	state: "triage",
+};
+const tokens: TaskSummary = {
+	id: "token-expiry",
+	title: "Document token expiry",
+	projectId: "atlas",
+	source: "support",
+	state: "queued",
+};
+const adapter: TaskSummary = {
+	id: "adapter-snapshot",
+	title: "Verify settlement adapter",
+	projectId: "atlas",
+	source: "manual",
+	state: "blocked",
+	blocker: "The enrolled recipe could not find a compatible adapter snapshot.",
+};
+const history: TaskSummary = {
+	id: "historical-index",
+	title: "Rebuild the incident index",
+	projectId: "harbour",
+	source: "manual",
+	state: "completed",
+	jobs: [
+		job("app", "worker-repository-identifier-".repeat(8), "completed", "b"),
+	],
+};
+const tax: TaskSummary = {
+	id: "tax-labels",
+	title: "Normalize tax labels",
+	projectId: "atlas",
+	state: "running",
+	jobs: [
+		{ ...job("api", "tax-api", "running", "b"), workerStartedAt: undefined },
+	],
+};
+const tasks =
+	scene === "fresh"
+		? []
+		: scene === "idle"
+			? [locales, tokens, history]
+			: scene === "waiting"
+				? [invoice, locales, tokens, adapter, history]
+				: [invoice, dock, locales, tokens, adapter, history, tax];
 
 function question(
 	requestId: string,
 	task: TaskSummary,
 	reason: string,
 	expiresAt: number,
-	stage: NonNullable<DecisionRequest["thread"]>["stage"] = "operator",
+	stage: "operator" | "project-manager" = "operator",
 ): Extract<DecisionRequest, { kind: "clarification" }> {
 	return {
 		requestId,
@@ -126,7 +162,7 @@ function question(
 			repoId: "app",
 		},
 		payload: {
-			questions: [{ id: "choice", text: "What should this task use?" }],
+			questions: [{ id: "choice", text: reason }],
 		},
 		thread: {
 			stage,
@@ -151,57 +187,114 @@ function question(
 		},
 	};
 }
-const requests: DecisionRequest[] = [
-	question(
-		"invoice-period",
-		tasks[0],
-		"Which statement period should exports use?",
-		now + 60 * 60_000,
-	),
-	{
-		requestId: "dock-retry",
-		version: 1,
-		status: "pending",
-		kind: "permission",
-		requester: { role: "project-manager", id: "pm-harbour" },
-		assignee: owner.id,
-		reason:
-			"One retry would distinguish the alert fixture from a transient failure.",
-		scope: {
-			projectId: "harbour",
-			taskId: "dock-alerts",
-			repoId: "app",
-			jobId: "dock-app",
+const requests: DecisionRequest[] = [];
+if (["busy", "waiting", "disconnected"].includes(scene))
+	requests.push(
+		question(
+			"invoice-period",
+			invoice,
+			"Which statement period should exports use?",
+			now + 60 * 60_000,
+		),
+		{
+			requestId: "settlement-retry",
+			version: 1,
+			status: "pending",
+			kind: "permission",
+			requester: { role: "project-manager", id: "pm-atlas" },
+			assignee: owner.id,
+			reason: "Retry the unavailable settlement adapter snapshot.",
+			scope: {
+				projectId: "atlas",
+				taskId: "adapter-snapshot",
+				repoId: "api",
+				jobId: "settlement-api",
+			},
+			payload: {
+				operation: "add_one_retry",
+				scope: { jobId: "settlement-api" },
+			},
+			expiresAt: now + 90 * 60_000,
 		},
-		payload: { operation: "add_one_retry", scope: { jobId: "dock-app" } },
-		expiresAt: now + 90 * 60_000,
-	},
-	question(
-		"manager-locales",
-		tasks[2],
-		"The Project Manager is checking the default locale.",
-		now + 20 * 60_000,
-		"project-manager",
-	),
-];
+		question(
+			"manager-locales",
+			locales,
+			"The Project Manager is checking the default locale.",
+			now + 20 * 60_000,
+			"project-manager",
+		),
+	);
+if (scene === "working" || scene === "stale") {
+	invoice.state = "running";
+	invoice.waitingReason = undefined;
+	invoice.jobs = [
+		job("app", "invoice-web", "completed", "dpbr"),
+		job("api", "invoice-api", "running", "b"),
+	];
+}
 const events: FactoryEvent[] = [];
-function record(task: TaskSummary, type: string, summary: string): void {
+function record(
+	task: TaskSummary,
+	type: string,
+	summary: string,
+	options: { job?: JobSummary; at?: number } = {},
+): void {
 	events.push({
 		cursor: events.length + 1,
-		timestamp: now + events.length,
-		scope: { projectId: String(task.projectId), taskId: String(task.id) },
+		timestamp: options.at ?? Date.now(),
+		scope: {
+			projectId: String(task.projectId),
+			taskId: String(task.id),
+			...(options.job
+				? { jobId: options.job.jobId, repoId: options.job.repoId }
+				: {}),
+		},
 		type,
 		summary,
 	});
 }
-record(tasks[5], "task.completed", "Incident index completed");
-record(tasks[0], "job.running", "Export verification started");
-record(tasks[1], "job.running", "Alert grouping started");
-record(tasks[4], "task.blocked", "Adapter snapshot unavailable");
+if (tasks.includes(history))
+	record(history, "task.completed", "Incident index completed", {
+		at: now - 3_600_000,
+	});
+if (tasks.includes(invoice)) {
+	if (invoice.state === "waiting")
+		record(
+			invoice,
+			"decision.opened",
+			"Export period clarification sent to the operator",
+		);
+	else
+		record(invoice, "job.started", "Export API job started", {
+			job: invoice.jobs?.[1],
+			at: invoice.jobs?.[1]?.workerStartedAt,
+		});
+}
+if (tasks.includes(dock))
+	record(dock, "job.started", "Alert grouping started", {
+		job: dock.jobs?.[0],
+		at: dock.jobs?.[0]?.workerStartedAt,
+	});
+if (tasks.includes(adapter))
+	record(adapter, "task.blocked", "Adapter snapshot unavailable");
+if (tasks.includes(tax))
+	record(tax, "job.reserved", "Tax labels worker slot reserved", {
+		job: tax.jobs?.[0],
+	});
 let nextTask = 1;
-let advanced = false;
-let connection = 200;
+let connection = scene === "disconnected" ? 503 : 200;
 const submissions = new Map<string, TaskSummary>();
+const source = {
+	sourceId: "fixture-monitor",
+	kind: "monitoring",
+	projectId: "harbour",
+	paused: false,
+	ignored: 0,
+	discardedPaused: 0,
+	rateLimited: 0,
+	backlogFull: 0,
+	archivedReceipts: 0,
+};
 const handle = createDashboardHandler(
 	{
 		secret,
@@ -214,12 +307,18 @@ const handle = createDashboardHandler(
 			cursor: events.length,
 			recentActivity: events.slice(-200).reverse(),
 			capabilities: { dashboard: "enabled", management: "model-backed" },
+			sources: [source],
 		}),
 		eventsAfter: (after) => ({
 			events: events.slice(after, after + 200),
 			nextCursor: Math.min(after + 200, events.length),
 			...(after > events.length ? { gap: true } : {}),
 		}),
+		setSourcePaused(id, paused) {
+			if (id !== source.sourceId) throw new Error("Unknown fixture source");
+			source.paused = paused;
+			return { ...source };
+		},
 		submitTask(input) {
 			if (
 				!projects.some(({ id }) => id === input.projectId) ||
@@ -230,10 +329,10 @@ const handle = createDashboardHandler(
 			)
 				throw new Error("Invalid fixture task");
 			const submissionId = String(input.submissionId);
-			const previous = submissions.get(submissionId);
-			if (previous) return previous;
+			const existing = submissions.get(submissionId);
+			if (existing) return existing;
 			const id = `fixture-task-${nextTask++}`;
-			const task = {
+			const task: TaskSummary = {
 				id,
 				title: input.title,
 				request: input.request,
@@ -243,7 +342,7 @@ const handle = createDashboardHandler(
 				source: "manual",
 				workflow: "b",
 				jobs: [job("app", `${id}-app`, "waiting", "b")],
-			} as const satisfies Omit<TaskSummary, "jobs"> & { jobs: JobSummary[] };
+			};
 			tasks.push(task);
 			submissions.set(submissionId, task);
 			requests.push(
@@ -251,7 +350,7 @@ const handle = createDashboardHandler(
 					`${id}-question`,
 					task,
 					"The workflow needs an exact fixture choice before continuing.",
-					now + 60 * 60_000,
+					Date.now() + 60 * 60_000,
 				),
 			);
 			record(
@@ -269,9 +368,11 @@ const handle = createDashboardHandler(
 				`question-${nextTask++}`,
 				task,
 				input.question,
-				now + 60 * 60_000,
+				Date.now() + 60 * 60_000,
 				"project-manager",
 			);
+			if (request.thread)
+				request.thread.origin = { kind: "operator", requester: owner };
 			requests.push(request);
 			record(task, "decision.routed", "Operator question routed to a manager");
 			return request;
@@ -310,11 +411,27 @@ const handle = createDashboardHandler(
 			const task = tasks.find(({ id }) => id === request.scope.taskId);
 			if (task) {
 				record(task, "decision.resolved", "Operator response recorded");
-				if (String(task.id).startsWith("fixture-task-")) {
-					task.state = "completed";
+				if (String(task.id).startsWith("fixture-task-")) finish(task);
+				else if (
+					task === invoice &&
+					!requests.some(
+						(r) =>
+							r.scope.taskId === invoice.id &&
+							r.status === "pending" &&
+							r.expiresAt > Date.now() &&
+							r.thread?.stage === "operator",
+					)
+				) {
+					task.state = "running";
 					task.waitingReason = undefined;
-					for (const job of task.jobs ?? []) job.state = "completed";
-					record(task, "task.completed", "Fixture work completed");
+					for (const child of task.jobs ?? []) {
+						if (child.state === "completed") continue;
+						child.state = "running";
+						child.workerStartedAt = Date.now();
+						record(task, "job.started", "Repository worker started", {
+							job: child,
+						});
+					}
 				}
 			}
 			return request;
@@ -322,6 +439,15 @@ const handle = createDashboardHandler(
 	},
 	() => origin,
 );
+function finish(task: TaskSummary) {
+	task.state = "completed";
+	task.waitingReason = undefined;
+	for (const child of task.jobs ?? []) {
+		child.state = "completed";
+		record(task, "job.completed", "Repository job completed", { job: child });
+	}
+	record(task, "task.completed", "Fixture work completed");
+}
 const server = Bun.serve({
 	hostname: "127.0.0.1",
 	port: 0,
@@ -336,34 +462,49 @@ const server = Bun.serve({
 			)
 				return new Response("Not found", { status: 404 });
 			switch (url.pathname) {
-				case "/fixture/advance":
-					if (!advanced) {
-						advanced = true;
-						if (tasks[0].jobs) tasks[0].jobs[0].state = "completed";
-						record(
-							tasks[0],
-							"job.completed",
-							"Export interface verification completed",
-						);
+				case "/fixture/milestone": {
+					const child = tax.jobs?.[0];
+					if (tasks.includes(tax) && child && !child.workerStartedAt) {
+						child.workerStartedAt = Date.now();
+						record(tax, "job.started", "Tax labels worker started", {
+							job: child,
+						});
+					}
+					break;
+				}
+				case "/fixture/decision":
+					if (
+						tasks.includes(invoice) &&
+						!requests.some(({ requestId }) => requestId === "export-rounding")
+					) {
 						requests.push(
 							question(
 								"export-rounding",
-								tasks[0],
+								invoice,
 								"Choose the display rounding for the invoice totals.",
-								now + 45 * 60_000,
+								Date.now() + 45 * 60_000,
 							),
 						);
-						record(tasks[0], "decision.opened", "New export decision opened");
+						record(invoice, "decision.opened", "New export decision opened");
 					}
 					break;
-				case "/fixture/expire":
-					requests[0].expiresAt = Date.now() - 1;
-					record(
-						tasks[0],
-						"decision.expired",
-						"The previous invoice choice expired",
-					);
+				case "/fixture/complete":
+					if (tasks.includes(dock) && dock.state === "running") finish(dock);
 					break;
+				case "/fixture/expire": {
+					const prior = requests.find(
+						({ requestId }) => requestId === "invoice-period",
+					);
+					if (prior && prior.expiresAt > Date.now()) {
+						prior.expiresAt = Date.now() - 1;
+						record(
+							invoice,
+							"decision.expired",
+							"The previous invoice choice expired",
+						);
+					}
+					break;
+				}
 				case "/fixture/offline":
 					connection = 503;
 					break;
@@ -384,4 +525,6 @@ const server = Bun.serve({
 	},
 });
 const origin = `http://127.0.0.1:${server.port}`;
-console.log(`Dashboard fixture: ${origin}\nFixture-only secret: ${secret}`);
+console.log(
+	`Dashboard fixture: ${origin}\nFixture-only secret: ${secret}\nScene: ${scene}`,
+);

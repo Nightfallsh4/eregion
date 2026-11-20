@@ -1,22 +1,34 @@
 type Connection = "Live" | "Reconnecting" | "Session expired";
+interface AppliedFrame {
+	animate: boolean;
+}
+interface DashboardPoll {
+	(): Promise<void>;
+	resync(): void;
+}
 interface PollOptions {
 	cursor: number;
 	nextRefreshAt: number;
 	now(): number;
 	path(): string;
 	fetch(path: string): Promise<Response>;
-	readPage(
-		response: Response,
-	): Promise<{ cursor: number; nextRefreshAt: number; apply(): void }>;
+	readPage(response: Response): Promise<{
+		cursor: number;
+		nextRefreshAt: number;
+		apply(frame: AppliedFrame): void;
+	}>;
 	connection(state: Connection): void;
 }
 
-export function createDashboardPoll(options: PollOptions): () => Promise<void> {
+export function createDashboardPoll(options: PollOptions): DashboardPoll {
 	let { cursor, nextRefreshAt } = options;
+	let appliedPath = options.path();
 	let failures = 0;
 	let expired = false;
 	let polling = false;
-	async function checked(response: Response): Promise<Response> {
+	let refresh = false;
+	let generation = 0;
+	function checked(response: Response): Response {
 		if (response.status === 401) {
 			expired = true;
 			options.connection("Session expired");
@@ -24,14 +36,16 @@ export function createDashboardPoll(options: PollOptions): () => Promise<void> {
 		if (!response.ok) throw new Error("Cannot confirm dashboard update");
 		return response;
 	}
-	return async () => {
+	const poll = async () => {
 		if (polling) return;
 		polling = true;
+		const started = generation;
+		const path = options.path();
+		const replaced = () => started !== generation || path !== options.path();
 		try {
-			const response = await checked(
-				await options.fetch(`/api/events?after=${cursor}`),
-			);
-			const frame = (await response.json()) as {
+			const response = await options.fetch(`/api/events?after=${cursor}`);
+			if (replaced()) return;
+			const frame = (await checked(response).json()) as {
 				events: unknown[];
 				nextCursor: number;
 				gap?: boolean;
@@ -43,47 +57,105 @@ export function createDashboardPoll(options: PollOptions): () => Promise<void> {
 				(!frame.gap && frame.nextCursor < cursor)
 			)
 				throw new Error("Invalid event page");
+			if (replaced()) return;
+			const baseline =
+				path !== appliedPath ||
+				refresh ||
+				Boolean(frame.gap) ||
+				failures > 0 ||
+				expired;
 			if (
+				baseline ||
 				frame.events.length ||
 				frame.nextCursor !== cursor ||
-				frame.gap ||
-				failures > 0 ||
-				expired ||
 				options.now() >= nextRefreshAt
 			) {
-				const page = await options.readPage(
-					await checked(await options.fetch(options.path())),
-				);
+				const html = await options.fetch(path);
+				if (replaced()) return;
+				const page = await options.readPage(checked(html));
+				if (replaced()) return;
 				if (
 					!Number.isSafeInteger(page.cursor) ||
-					page.cursor < frame.nextCursor
+					page.cursor < frame.nextCursor ||
+					(!frame.gap && page.cursor < cursor)
 				)
 					throw new Error("Stale dashboard snapshot");
-				page.apply();
+				page.apply({ animate: !baseline && page.cursor > cursor });
 				cursor = page.cursor;
 				nextRefreshAt = page.nextRefreshAt;
+				appliedPath = path;
+				refresh = false;
 			}
 			failures = 0;
 			expired = false;
 			options.connection("Live");
 		} catch {
-			if (++failures >= 2 && !expired) options.connection("Reconnecting");
+			if (!replaced() && ++failures === 1 && !expired)
+				options.connection("Reconnecting");
 		} finally {
 			polling = false;
 		}
 	};
+	poll.resync = () => {
+		generation++;
+		refresh = true;
+	};
+	return poll;
 }
 
-export function stateSignal(
-	before: string | undefined,
-	after: string | undefined,
-	decision: boolean,
-	reduced = false,
-): "changed" | "completed" | "decision" | undefined {
-	if (reduced || before === after || !after) return;
-	if (decision) return after === "actionable" ? "decision" : undefined;
-	if (before && before !== "unknown" && after !== "unknown")
-		return after === "completed" ? "completed" : "changed";
+export interface ProgressSignalState {
+	kind: "rail" | "job" | "decision";
+	identity: string;
+	state: string;
+	cursor: number;
+}
+
+export function classifyProgressSignal(
+	previous: ProgressSignalState | undefined,
+	next: ProgressSignalState,
+): "milestone" | "completed" | "decision" | null {
+	if (
+		!previous ||
+		previous.kind !== next.kind ||
+		previous.identity !== next.identity ||
+		!Number.isSafeInteger(previous.cursor) ||
+		!Number.isSafeInteger(next.cursor) ||
+		next.cursor <= previous.cursor ||
+		previous.state === next.state
+	)
+		return null;
+	if (next.kind === "decision")
+		return next.state === "actionable" ? "decision" : null;
+	if (next.kind === "job")
+		return next.state === "completed" ? "completed" : null;
+	return "milestone";
+}
+
+export interface ActiveSweepState {
+	workerActive: boolean;
+	connection: Connection | "Snapshot";
+	documentVisible: boolean;
+	reducedMotion: boolean;
+	inViewport: boolean;
+	eventTime?: number;
+	now: number;
+}
+
+export function shouldShowActiveSweep(state: ActiveSweepState): boolean {
+	return (
+		state.workerActive &&
+		state.connection === "Live" &&
+		state.documentVisible &&
+		!state.reducedMotion &&
+		state.inViewport &&
+		typeof state.eventTime === "number" &&
+		state.now >= state.eventTime &&
+		state.now - state.eventTime < 60_000
+	);
+}
+
+export function firstActiveRail(rails: readonly ActiveSweepState[]): number {
+	return rails.findIndex(shouldShowActiveSweep);
 }
 
 interface Binding {
@@ -114,6 +186,199 @@ function initializeDashboard() {
 	const motion = matchMedia("(prefers-reduced-motion: reduce)");
 	const live = "[data-live-key], [data-live-list]";
 	let deferred: Document | undefined;
+	let connection: ActiveSweepState["connection"] = "Snapshot";
+	let resyncing = false;
+	let sweepExpiry = 0;
+	let sweeping: HTMLElement | undefined;
+	const visibleRails = new Map<HTMLElement, boolean>();
+	const rails = () => [
+		...root.querySelectorAll<HTMLElement>('[data-worker-active="true"]'),
+	];
+	function selectSweep() {
+		clearTimeout(sweepExpiry);
+		const now = Date.now();
+		const elements = rails();
+		const states = elements.map(
+			(rail): ActiveSweepState => ({
+				workerActive: true,
+				connection,
+				documentVisible: !document.hidden && !resyncing,
+				reducedMotion: motion.matches,
+				inViewport: visibleRails.get(rail) === true,
+				eventTime:
+					rail.dataset.eventTime === undefined
+						? undefined
+						: Number(rail.dataset.eventTime),
+				now,
+			}),
+		);
+		const index = firstActiveRail(states);
+		const selected = elements[index];
+		if (selected !== sweeping) {
+			sweeping?.removeAttribute("data-sweeping");
+			selected?.setAttribute("data-sweeping", "");
+			sweeping = selected;
+		}
+		const observed = states[index]?.eventTime;
+		if (observed !== undefined)
+			sweepExpiry = window.setTimeout(selectSweep, observed + 60_000 - now);
+	}
+	const observer = new IntersectionObserver((entries) => {
+		for (const { target, isIntersecting, intersectionRatio } of entries) {
+			const rail = target as HTMLElement;
+			if (visibleRails.has(rail))
+				visibleRails.set(rail, isIntersecting && intersectionRatio > 0);
+		}
+		selectSweep();
+	});
+	function observeRails() {
+		const active = new Set(rails());
+		for (const rail of visibleRails.keys()) {
+			if (!active.has(rail)) {
+				observer.unobserve(rail);
+				visibleRails.delete(rail);
+			}
+		}
+		for (const rail of active) {
+			if (!visibleRails.has(rail)) {
+				visibleRails.set(rail, false);
+				observer.observe(rail);
+			}
+		}
+		selectSweep();
+	}
+	motion.addEventListener("change", selectSweep);
+	observeRails();
+
+	type ProgressEntry = { state: ProgressSignalState; node?: HTMLElement };
+	function progressEntries(
+		page: ParentNode,
+		cursor: number,
+	): Map<string, ProgressEntry> {
+		const entries = new Map<string, ProgressEntry>();
+		const add = (
+			kind: ProgressSignalState["kind"],
+			identity: string,
+			state: string,
+			observed: number,
+			node?: HTMLElement,
+		) => {
+			entries.set(`${kind}:${identity}`, {
+				state: { kind, identity, state, cursor: observed },
+				node,
+			});
+		};
+		for (const rail of page.querySelectorAll<HTMLElement>(
+			"[data-progress-id]",
+		)) {
+			for (const step of rail.querySelectorAll<HTMLElement>(
+				"[data-milestone]",
+			)) {
+				add(
+					"rail",
+					JSON.stringify([rail.dataset.progressId, step.dataset.milestone]),
+					step.dataset.checkpointState ?? "",
+					Number(rail.dataset.eventCursor ?? 0),
+					step,
+				);
+			}
+		}
+		for (const job of page.querySelectorAll<HTMLElement>(
+			"[data-progress-job]",
+		)) {
+			const id = job.dataset.progressJob;
+			if (
+				!id ||
+				(job.hasAttribute("data-activity-completion") &&
+					entries.has(`job:${id}`))
+			)
+				continue;
+			add(
+				"job",
+				id,
+				job.dataset.jobState ?? "",
+				Number(job.dataset.eventCursor ?? 0),
+				job,
+			);
+		}
+		for (const card of page.querySelectorAll<HTMLElement>(
+			"[data-progress-decision]:not([data-retained-draft])",
+		)) {
+			const id = card.dataset.progressDecision;
+			if (id) add("decision", id, card.dataset.state ?? "", cursor, card);
+		}
+		const attention = page.querySelector<HTMLElement>("[data-owed-ids]");
+		if (attention?.dataset.owedIds) {
+			for (const id of JSON.parse(attention.dataset.owedIds) as string[])
+				add(
+					"decision",
+					id,
+					"actionable",
+					cursor,
+					attention.querySelector<HTMLElement>(".attention-band") ?? undefined,
+				);
+		}
+		return entries;
+	}
+	let semanticCursor = Number(root.dataset.cursor);
+	let semantic = progressEntries(document, semanticCursor);
+	function signalChanges(
+		next: Document,
+		cursor: number,
+		animate: boolean,
+	): string[] {
+		const fresh = progressEntries(next, cursor);
+		const previous = semantic;
+		const priorCursor = semanticCursor;
+		semantic = fresh;
+		semanticCursor = cursor;
+		if (!animate || document.hidden || resyncing) return [];
+		const applied = progressEntries(document, cursor);
+		const signaled = new Set<HTMLElement>();
+		let milestones = 0;
+		let completions = 0;
+		let decisions = 0;
+		for (const [id, { state }] of fresh) {
+			const before =
+				previous.get(id)?.state ??
+				(state.kind === "decision"
+					? { ...state, state: "", cursor: priorCursor }
+					: undefined);
+			const signal = classifyProgressSignal(before, state);
+			if (!signal) continue;
+			if (signal === "milestone") milestones++;
+			else if (signal === "completed") completions++;
+			else decisions++;
+			const target = applied.get(id);
+			const node = target?.node;
+			if (
+				!node ||
+				target.state.state !== state.state ||
+				signaled.has(node) ||
+				motion.matches
+			)
+				continue;
+			signaled.add(node);
+			node.dataset.progressSignal = signal;
+			setTimeout(
+				() => {
+					delete node.dataset.progressSignal;
+				},
+				signal === "milestone" ? 280 : signal === "completed" ? 220 : 240,
+			);
+		}
+		return [
+			milestones
+				? `${milestones} production ${milestones === 1 ? "checkpoint changed" : "checkpoints changed"}`
+				: "",
+			completions
+				? `${completions} repository ${completions === 1 ? "job" : "jobs"} complete`
+				: "",
+			decisions
+				? `${decisions} new ${decisions === 1 ? "decision" : "decisions"}`
+				: "",
+		].filter(Boolean);
+	}
 
 	function slots(parent: ParentNode): HTMLElement[] {
 		return [...parent.querySelectorAll<HTMLElement>(live)].filter((slot) => {
@@ -179,22 +444,13 @@ function initializeDashboard() {
 		card.prepend(notice);
 	}
 
-	function reconcile(next: Document) {
+	function reconcile(
+		next: Document,
+		frame?: { cursor: number; animate: boolean },
+	) {
 		let postponed = false;
-		let taskChanges = 0;
-		let newDecisions = 0;
 		let invalidated = 0;
-		const candidates = new Set<string>();
-		const previousStates = new Map<string, string>();
-		const identity = (element: HTMLElement) =>
-			element.dataset.identity ?? element.dataset.liveKey;
-		for (const element of root?.querySelectorAll<HTMLElement>(
-			"[data-live-key][data-state]",
-		) ?? []) {
-			const id = identity(element);
-			if (id && element.dataset.state)
-				previousStates.set(id, element.dataset.state);
-		}
+		const identity = (element: HTMLElement) => element.dataset.liveKey;
 		const nextSlots = new Map(slots(next).map((slot) => [key(slot), slot]));
 		const freshRows = new Map(
 			[
@@ -202,32 +458,18 @@ function initializeDashboard() {
 			].map((row) => [identity(row), row]),
 		);
 
-		function changed(element: HTMLElement) {
-			const id = identity(element);
-			if (!id || candidates.has(id)) return;
-			const signal = stateSignal(
-				previousStates.get(id),
-				element.dataset.state,
-				id.startsWith("request-"),
-			);
-			if (!signal) return;
-			candidates.add(id);
-			if (signal === "decision") newDecisions++;
-			else taskChanges++;
-			if (motion.matches) return;
-			element.dataset.signal = signal;
-			setTimeout(() => {
-				delete element.dataset.signal;
-			}, 240);
-		}
-		function copy(fresh: HTMLElement): HTMLElement {
-			const node = document.importNode(fresh, true);
-			changed(node);
-			for (const child of node.querySelectorAll<HTMLElement>(
-				"[data-live-key][data-state]",
-			))
-				changed(child);
-			return node;
+		const copy = (fresh: HTMLElement) => document.importNode(fresh, true);
+		function sameMarkup(current: HTMLElement, fresh: HTMLElement): boolean {
+			if (current.isEqualNode(fresh)) return true;
+			const transient = "[data-sweeping], [data-progress-signal]";
+			if (!current.matches(transient) && !current.querySelector(transient))
+				return false;
+			const copy = current.cloneNode(true) as HTMLElement;
+			for (const node of [copy, ...copy.querySelectorAll(transient)]) {
+				node.removeAttribute("data-sweeping");
+				node.removeAttribute("data-progress-signal");
+			}
+			return copy.isEqualNode(fresh);
 		}
 		function retainIfEditing(
 			current: HTMLElement,
@@ -270,7 +512,7 @@ function initializeDashboard() {
 				patchList(current, fresh);
 				return current;
 			}
-			if (current.isEqualNode(fresh)) return current;
+			if (sameMarkup(current, fresh)) return current;
 			const nested = slots(current);
 			if (nested.length) {
 				const incoming = new Map(slots(fresh).map((slot) => [key(slot), slot]));
@@ -278,20 +520,6 @@ function initializeDashboard() {
 					const candidate = incoming.get(key(slot));
 					if (candidate) patch(slot, candidate);
 				}
-				for (const part of current.querySelectorAll<HTMLElement>(
-					":scope > [data-live-part]",
-				)) {
-					const replacement = fresh.querySelector<HTMLElement>(
-						":scope > [data-live-part]",
-					);
-					if (replacement && !part.isEqualNode(replacement)) {
-						if (protectedNode(part)) postponed = true;
-						else part.replaceWith(document.importNode(replacement, true));
-					}
-				}
-				if (fresh.dataset.state !== undefined)
-					current.dataset.state = fresh.dataset.state;
-				changed(current);
 				return current;
 			}
 			if (retainIfEditing(current, fresh)) {
@@ -308,7 +536,7 @@ function initializeDashboard() {
 				)
 					details.open = oldDetails[index].open;
 			});
-			if (current.isEqualNode(fresh)) return current;
+			if (sameMarkup(current, fresh)) return current;
 			const node = copy(fresh);
 			current.replaceWith(node);
 			return node;
@@ -359,15 +587,11 @@ function initializeDashboard() {
 			if (fresh) patch(current, fresh);
 		}
 		deferred = postponed ? next : undefined;
-		const messages = [
-			taskChanges
-				? `${taskChanges} work status ${taskChanges === 1 ? "change" : "changes"}`
-				: "",
-			newDecisions
-				? `${newDecisions} new ${newDecisions === 1 ? "decision" : "decisions"}`
-				: "",
-			invalidated ? "a saved draft can no longer be submitted" : "",
-		].filter(Boolean);
+		observeRails();
+		const messages = frame
+			? signalChanges(next, frame.cursor, frame.animate)
+			: [];
+		if (invalidated) messages.push("A saved draft can no longer be submitted");
 		if (messages.length && announcer)
 			announcer.textContent = `${messages.join("; ")}.`;
 	}
@@ -402,24 +626,38 @@ function initializeDashboard() {
 			const snapshot = next.querySelector<HTMLElement>("main[data-cursor]");
 			if (!snapshot?.dataset.cursor)
 				throw new Error("Cannot read dashboard snapshot");
+			const cursor = Number(snapshot.dataset.cursor);
 			return {
-				cursor: Number(snapshot.dataset.cursor),
+				cursor,
 				nextRefreshAt: deadline(snapshot),
-				apply: () => reconcile(next),
+				apply: ({ animate }) => reconcile(next, { cursor, animate }),
 			};
 		},
 		connection(state) {
+			connection = state;
+			if (state === "Live") resyncing = false;
+			selectSweep();
 			if (label && label.textContent !== state) label.textContent = state;
 			if (signIn) signIn.hidden = state !== "Session expired";
 			if (state === "Live" && last) {
 				const time = new Date();
 				last.dateTime = time.toISOString();
-				last.textContent = time.toLocaleTimeString();
+				last.textContent = `${last.dateTime.slice(11, 19)} UTC`;
 			}
 		},
 	});
+	function resyncVisibility() {
+		resyncing = true;
+		poll.resync();
+		selectSweep();
+		if (!document.hidden) void poll();
+	}
+	document.addEventListener("visibilitychange", resyncVisibility);
+	window.addEventListener("pageshow", (event) => {
+		if (event.persisted) resyncVisibility();
+	});
 	async function tick() {
-		await poll();
+		if (!document.hidden) await poll();
 		setTimeout(tick, 2000);
 	}
 	setTimeout(tick, 2000);
@@ -428,7 +666,9 @@ function initializeDashboard() {
 // Package only the browser entry point and its shared, dependency-free helpers.
 export const DASHBOARD_CLIENT = `(() => {
 ${createDashboardPoll.toString()}
-${stateSignal.toString()}
+${classifyProgressSignal.toString()}
+${shouldShowActiveSweep.toString()}
+${firstActiveRail.toString()}
 ${decisionUpdate.toString()}
 (${initializeDashboard.toString()})();
 })();`;

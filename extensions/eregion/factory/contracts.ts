@@ -563,6 +563,8 @@ export interface FactoryJob extends JobLease {
 	cancelRequested?: boolean;
 	/** Coordinator timestamp at which this attempt acquired a worker lease. */
 	startedAt?: number;
+	/** Successful launch observed by the coordinator for this lease only. */
+	workerStartedAt?: number;
 	terminalAt?: number;
 	closed?: boolean;
 	recoveryHold?: boolean;

@@ -1,7 +1,18 @@
 import type { DecisionRequest, FactoryEvent } from "./contracts.js";
 import type { DashboardSnapshot } from "./dashboard.js";
+import {
+	decisionHoldsWork,
+	projectTaskProgress,
+	type TaskProgress,
+} from "./dashboard-progress.js";
 
-export type StatusTone = "live" | "neutral" | "warning" | "danger" | "success";
+export type StatusTone =
+	| "live"
+	| "neutral"
+	| "warning"
+	| "blocked"
+	| "danger"
+	| "success";
 
 export interface StatusPresentation {
 	label: string;
@@ -11,6 +22,7 @@ export interface StatusPresentation {
 export interface DashboardTaskView {
 	task: DashboardSnapshot["tasks"][number];
 	status: StatusPresentation;
+	progress: TaskProgress;
 }
 
 export interface DashboardRequestView {
@@ -27,6 +39,10 @@ export interface DashboardView {
 	runningProjects: Array<{ projectId: string; tasks: DashboardTaskView[] }>;
 	queue: DashboardTaskView[];
 	highlights: DashboardTaskView[];
+	finished: DashboardTaskView[];
+	other: DashboardTaskView[];
+	latestCompleted?: DashboardTaskView;
+	anyRecorded: boolean;
 	recentActivity: FactoryEvent[];
 	recentActivityLabel: string;
 	actionableRequests: DashboardRequestView[];
@@ -47,7 +63,7 @@ const statusPresentations: Record<string, StatusPresentation> = {
 	triage: { label: "Triaging", tone: "neutral" },
 	running: { label: "Running", tone: "live" },
 	waiting: { label: "Waiting", tone: "neutral" },
-	blocked: { label: "Blocked", tone: "danger" },
+	blocked: { label: "Blocked", tone: "blocked" },
 	"review-ready": { label: "Ready for review", tone: "warning" },
 	releasing: { label: "Releasing", tone: "live" },
 	"release-partial": { label: "Release needs attention", tone: "danger" },
@@ -135,11 +151,56 @@ function requestView(
 	};
 }
 
-function taskIsRunning(task: DashboardSnapshot["tasks"][number]): boolean {
-	return (
-		task.state === "running" ||
-		task.jobs?.some((job) => job.state === "running") === true
-	);
+export function describeTaskProgress(
+	task: DashboardTaskView["task"],
+	progress: TaskProgress,
+): StatusPresentation {
+	if (
+		[
+			"cancelled",
+			"failed",
+			"completed",
+			"released",
+			"release-partial",
+		].includes(String(task.state))
+	)
+		return describeStatus(task.state);
+	if (progress.holdReason === "Waiting for decision")
+		return { label: "Waiting for decision", tone: "warning" };
+	if (progress.active) return describeStatus("running");
+	if (
+		progress.checkpoints.some(
+			(step) => step.id === "verification" && step.state === "active",
+		)
+	)
+		return { label: "Verification slot claimed", tone: "neutral" };
+	if (["running", "releasing"].includes(String(task.state))) {
+		if (progress.jobs.some((job) => job.label === "Starting"))
+			return { label: "Starting", tone: "neutral" };
+		if (progress.jobs.some((job) => job.label === "Cancelling"))
+			return { label: "Cancelling", tone: "neutral" };
+		if (task.state === "running")
+			return { label: "Awaiting worker", tone: "neutral" };
+	}
+	return describeStatus(task.state);
+}
+
+export function projectDashboardTask(
+	task: DashboardTaskView["task"],
+	latestEvent?: FactoryEvent,
+	decisionPending = false,
+): DashboardTaskView {
+	const progress =
+		task.progress ??
+		projectTaskProgress(task, {
+			jobs: task.jobs ?? [],
+			evidence:
+				task.packet &&
+				(task.packet.stale ? "stale" : task.packet.evidence.result),
+			latestEvent,
+			decisionPending,
+		});
+	return { task, progress, status: describeTaskProgress(task, progress) };
 }
 
 function taskIsBlockedOrFailed(
@@ -161,33 +222,71 @@ export function buildDashboardView(
 	);
 	const toRequestView = (request: DecisionRequest) =>
 		requestView(request, byTask);
-	const taskView = (
-		task: DashboardSnapshot["tasks"][number],
-	): DashboardTaskView => ({
-		task,
-		status: describeStatus(task.state),
-	});
-	const running = tasks.filter(taskIsRunning);
-	const grouped = new Map<string, DashboardTaskView[]>();
-	for (const task of running) {
-		const project = task.projectId ?? "";
-		const rows = grouped.get(project) ?? [];
-		rows.push(taskView(task));
-		grouped.set(project, rows);
-	}
-	const queue = tasks
-		.filter(
-			(task) =>
-				!taskIsRunning(task) &&
-				(task.state === "queued" || task.state === "triage"),
-		)
-		.map(taskView);
-	const highlights = tasks.filter(taskIsBlockedOrFailed).map(taskView);
 	const requests = (snapshot.requests ?? []).filter(
 		(request) =>
 			options.projectId === undefined ||
 			request.scope.projectId === options.projectId,
 	);
+	const pending = new Set(
+		requests
+			.filter((request) => decisionHoldsWork(request, options.now))
+			.map(({ scope }) => JSON.stringify([scope.projectId, scope.taskId])),
+	);
+	const events = new Map<string, FactoryEvent>();
+	const completions = new Map<string, number>();
+	for (const event of snapshot.recentActivity ?? []) {
+		const id = JSON.stringify([event.scope.projectId, event.scope.taskId]);
+		if (!events.has(id)) events.set(id, event);
+		if (
+			(event.type === "task.completed" || event.type === "release.released") &&
+			!completions.has(id)
+		)
+			completions.set(id, event.timestamp);
+	}
+	const rows = tasks.map((task) => {
+		const id = JSON.stringify([task.projectId, task.id]);
+		return projectDashboardTask(task, events.get(id), pending.has(id));
+	});
+	const isFinished = ({ task }: DashboardTaskView) =>
+		["completed", "released", "cancelled"].includes(String(task.state));
+	const finished = rows.filter(isFinished);
+	const completionTime = ({ task, progress }: DashboardTaskView) =>
+		completions.get(progress.identity) ?? task.recordedAt ?? 0;
+	const latestCompleted = finished
+		.filter(({ task }) => task.state !== "cancelled")
+		.sort((a, b) => completionTime(b) - completionTime(a))[0];
+	const queue = rows.filter(
+		({ task, progress }) =>
+			!progress.active && (task.state === "queued" || task.state === "triage"),
+	);
+	const highlights = rows.filter(({ task }) => taskIsBlockedOrFailed(task));
+	const lanes = rows.filter(
+		({ task, progress }) =>
+			!["completed", "released", "failed", "cancelled"].includes(
+				String(task.state),
+			) &&
+			(progress.active ||
+				[
+					"running",
+					"waiting",
+					"review-ready",
+					"releasing",
+					"release-partial",
+				].includes(String(task.state)) ||
+				(task.state === "blocked" &&
+					progress.checkpoints.some((step) => step.id === "verification"))),
+	);
+	const shown = new Set([...lanes, ...queue, ...highlights, ...finished]);
+	const other = rows.filter((row) => !shown.has(row));
+	const grouped = new Map<string, DashboardTaskView[]>();
+	for (const item of [...lanes].sort(
+		(a, b) => Number(b.progress.active) - Number(a.progress.active),
+	)) {
+		const project = item.task.projectId ?? "";
+		const group = grouped.get(project) ?? [];
+		group.push(item);
+		grouped.set(project, group);
+	}
 	const actionableRequests = requests
 		.filter((request) =>
 			isOperatorDecision(request, options.now, options.actorId),
@@ -225,10 +324,19 @@ export function buildDashboardView(
 
 	return {
 		runningProjects: [...grouped.entries()]
-			.sort(([a], [b]) => a.localeCompare(b))
+			.sort(
+				([a, left], [b, right]) =>
+					Number(right.some(({ progress }) => progress.active)) -
+						Number(left.some(({ progress }) => progress.active)) ||
+					a.localeCompare(b),
+			)
 			.map(([projectId, tasks]) => ({ projectId, tasks })),
 		queue,
 		highlights,
+		finished,
+		other,
+		latestCompleted,
+		anyRecorded: tasks.length > 0 || recentActivity.length > 0,
 		recentActivity,
 		recentActivityLabel: recentActivity.length
 			? "Recent recorded activity"
@@ -241,7 +349,7 @@ export function buildDashboardView(
 		),
 		approvedReleaseRequests,
 		counts: {
-			running: running.length,
+			running: lanes.filter(({ progress }) => progress.workerActive).length,
 			queued: queue.length,
 			blocked: highlights.length,
 			needsYou: actionableRequests.length,

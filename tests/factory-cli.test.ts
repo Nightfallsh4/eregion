@@ -26,7 +26,10 @@ const pause: WorkerOutcome = {
 	},
 };
 
-function fixture(t: { after(fn: () => void): void }) {
+function fixture(
+	t: { after(fn: () => void): void },
+	launch: "confirmed" | "uncertain" | "mismatch" = "confirmed",
+) {
 	const dir = mkdtempSync(join(tmpdir(), "factory-cli-"));
 	const config: FactoryConfig = {
 		stateDir: join(dir, "state"),
@@ -75,6 +78,7 @@ function fixture(t: { after(fn: () => void): void }) {
 	let stopped = 0;
 	let outcome: WorkerOutcome | null = pause;
 	const invocations: WorkerInvocation[] = [];
+	const startsBeforeLaunch: Array<number | undefined> = [];
 	const provisioner = {
 		resolveBase: async () => sha,
 		ensureWorktree: async (key: { jobId: string }) => ({
@@ -88,8 +92,10 @@ function fixture(t: { after(fn: () => void): void }) {
 		verify: async () => {},
 		launch: async (_workspace: unknown, invocation: WorkerInvocation) => {
 			invocations.push(invocation);
+			startsBeforeLaunch.push(store.getJob(invocation.key)?.workerStartedAt);
+			if (launch === "uncertain") throw new Error("Launch response lost");
 			return {
-				identity: "worker",
+				identity: launch === "mismatch" ? "unexpected" : "worker",
 				wait: async () => 0,
 				cancel: async () => {
 					stopped++;
@@ -115,6 +121,7 @@ function fixture(t: { after(fn: () => void): void }) {
 		submit,
 		start,
 		invocations,
+		startsBeforeLaunch,
 		setOutcome: (next: WorkerOutcome) => {
 			outcome = next;
 		},
@@ -123,6 +130,20 @@ function fixture(t: { after(fn: () => void): void }) {
 		},
 		getStopped: () => stopped,
 	};
+}
+
+for (const mode of ["uncertain", "mismatch"] as const) {
+	test(`an ${mode} launch never records job.started`, async (t) => {
+		const f = fixture(t, mode);
+		const job = await f.submit("fixture");
+		await expect(f.start().tick()).rejects.toThrow(
+			mode === "mismatch" ? "Worker identity mismatch" : "Launch response lost",
+		);
+		expect(f.store.getJob(job.key)?.workerStartedAt).toBeUndefined();
+		expect(
+			f.store.recentEvents(20).some(({ type }) => type === "job.started"),
+		).toBe(false);
+	});
 }
 
 test("pending_checkpoint_releases_worker_slot", async (t) => {
@@ -162,6 +183,9 @@ test("CLI restart and answer resume exactly the same run", async (t) => {
 	const f = fixture(t);
 	const job = await f.submit("fixture");
 	await f.start().tick();
+	const originalLease = f.store.getJob(job.key);
+	if (!originalLease) throw new Error("Expected initial lease");
+	expect(originalLease.workerStartedAt).toBeNumber();
 	f.setLiveness("dead");
 	await f.start().tick();
 	const request = f.store.getDecision(f.store.getJob(job.key)?.requestId ?? "");
@@ -204,6 +228,13 @@ test("CLI restart and answer resume exactly the same run", async (t) => {
 	f.setLiveness("live");
 	await f.start().tick();
 	const [first, second] = f.invocations;
+	expect(f.startsBeforeLaunch).toEqual([undefined, undefined]);
+	expect(() => f.store.recordWorkerStarted(originalLease, Date.now())).toThrow(
+		"Stale factory lease",
+	);
+	expect(
+		f.store.recentEvents(20).filter(({ type }) => type === "job.started"),
+	).toHaveLength(2);
 	expect(second).toMatchObject({
 		key: first.key,
 		runId: first.runId,
