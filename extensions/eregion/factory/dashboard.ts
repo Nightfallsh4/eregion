@@ -7,6 +7,7 @@ import type {
 	DecisionScope,
 	DesignPreview,
 	RepoRunKey,
+	FactoryEvent,
 	FactoryJob,
 	LocalResourceEnrollment,
 	LocalResourceState,
@@ -77,6 +78,7 @@ export interface DashboardSnapshot {
 		releases?: ReleaseOutcome[];
 	}>;
 	events: Array<{ cursor?: unknown; summary?: unknown }>;
+	recentActivity?: FactoryEvent[];
 	cursor?: number;
 	capabilities?: Record<string, ManagementCapability | "enabled">;
 	projects?: {
@@ -384,6 +386,9 @@ export function createFactoryDashboard(options: {
 					projectId,
 					kind,
 				})),
+				recentActivity: store
+					.recentEvents(200)
+					.filter((event) => allowsScope(event.scope)),
 				events: store
 					.eventsAfter(0, 1000)
 					.filter((event) => allowsScope(event.scope)),

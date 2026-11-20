@@ -552,6 +552,16 @@ export class FactoryStore {
 			.all(cursor, limit)
 			.map((row) => ({ ...row, scope: JSON.parse(row.scope) }));
 	}
+	recentEvents(limit: number): FactoryEvent[] {
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
+			throw new Error("Invalid recent event limit");
+		return this.db
+			.query<Omit<FactoryEvent, "scope"> & { scope: string }, [number]>(
+				"SELECT * FROM events ORDER BY cursor DESC LIMIT ?",
+			)
+			.all(limit)
+			.map((row) => ({ ...row, scope: JSON.parse(row.scope) }));
+	}
 	getJob(key: RepoRunKey): FactoryJob | undefined {
 		const job = decode<FactoryJob>(
 			this.db
