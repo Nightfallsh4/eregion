@@ -92,6 +92,7 @@ test("review_uses_only_authorised_redacted_summaries", async (t) => {
 	expect(delivered).not.toContain("credentials");
 	expect(review.received[0]).toEqual({
 		summaries: expect.any(Array),
+		allowedResources: ["prompts/triage.md"],
 		authorisedExcerpts: [],
 	});
 });

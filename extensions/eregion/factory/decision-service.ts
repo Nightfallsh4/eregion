@@ -40,6 +40,8 @@ export function resolveOperatorDecision(
 	allowsScope: (scope: DecisionScope) => boolean,
 	now = Date.now(),
 	channel: "cli" | "dashboard" = "cli",
+	verifiedLocalPacketId?: string,
+	verifiedResource = false,
 ): DecisionRequest {
 	const request = store.getDecision(requestId);
 	if (!request || !allowsDecisionScope(request, allowsScope))
@@ -50,9 +52,10 @@ export function resolveOperatorDecision(
 		channel !== "dashboard"
 	)
 		throw new Error("Design sign-off requires the authenticated preview inbox");
-	return store.resolveDecision(
-		{ requestId, version, decision, scope: request.scope },
-		actor,
-		now,
-	);
+	const input = { requestId, version, decision, scope: request.scope };
+	if (request.kind === "canary" && verifiedResource)
+		return store.resolveVerifiedResourceDecision(input, actor, now);
+	return request.kind === "local_review" && verifiedLocalPacketId
+		? store.resolveVerifiedLocalReview(input, actor, now, verifiedLocalPacketId)
+		: store.resolveDecision(input, actor, now);
 }

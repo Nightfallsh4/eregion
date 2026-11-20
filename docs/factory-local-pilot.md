@@ -1,0 +1,109 @@
+# Run a local Eregion Factory pilot
+
+Use the stock coordinator: no custom service glue, GitHub clients, remote credentials, or publishing. This guide assumes Bun 1.4.0, Worktrunk with schema-2 JSON output, and rootless Podman on Linux. Use a dedicated unprivileged owner. Follow the [worker image contract](../README.md#register-a-fixture-or-project) and the checklist below before enrolling real repos.
+
+## 1. Prepare a private pilot
+
+- Make three separate factory clones: a frontend and backend in `pilot`, and Eregion in `eregion`. Each needs an existing local `refs/heads/main` and its own empty workspace root. Do not use the operator checkout. Keep the canonical absolute paths distinct and owner-only (`0700`); keep `config.json` (`0600`) outside those roots and the separate state directory. Git and Worktrunk hooks are disabled for jobs.
+- Build or load a trusted worker image explicitly and pin its full local image ID. It contains the in-container Pi model setup, project toolchains, and owner-controlled test executables. For this example, install `verify` and `check-pair` under `/opt/eregion/factory-agent/bin/`. The latter must exercise the actual frontend/backend contract using the two candidate paths in `EREGION_CANDIDATES` and exit nonzero if the contract fails. It may start services on loopback **inside** its container; there is no outside network.
+- Start an owner-operated host model server with JSON chat-completions support. Configure the full URL on **literal `127.0.0.1`** (HTTP or HTTPS), without URL credentials or query. Manager/review turns have no tools or proxy, and their inputs and output are bounded. Model IDs here are examples, not downloads. The coordinator cannot use the worker's model configuration, nor can the isolated worker call the host endpoint.
+- Before enabling `localResources`, the enrolled Eregion base must already track `prompts/factory-planner-guidance.md` as a regular non-executable UTF-8 Markdown file (16 KiB max). This repository includes a starter. Leave `localResources` out if you only want proposal review.
+
+Save this JSON, substituting paths, the dashboard secret (generate at least 32 random characters), model IDs, executable paths, and the local `sha256:` image ID:
+
+```json
+{
+  "operatorId": "owner",
+  "stateDir": "/home/factory/state",
+  "dashboard": {"secret": "replace-with-a-long-random-operator-secret", "port": 4318},
+  "sandbox": {
+    "runner": "/usr/bin/podman",
+    "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "model": "offline/worker",
+  "management": {
+    "endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+    "models": {"firstMate": "first-mate-local", "projectManager": "project-manager-local", "improvement": "review-local"},
+    "timeoutMs": 30000
+  },
+  "repos": [
+    {"projectId": "pilot", "repoId": "front", "clonePath": "/home/factory/front", "workspaceRoot": "/home/factory/front-work", "baseRef": "refs/heads/main", "worktrunkPolicy": "hooks-disabled", "qualityProfile": {"required": ["verify"], "commands": {"verify": "/opt/eregion/factory-agent/bin/verify"}, "timeoutMs": 60000}},
+    {"projectId": "pilot", "repoId": "back", "clonePath": "/home/factory/back", "workspaceRoot": "/home/factory/back-work", "baseRef": "refs/heads/main", "worktrunkPolicy": "hooks-disabled", "qualityProfile": {"required": ["verify"], "commands": {"verify": "/opt/eregion/factory-agent/bin/verify"}, "timeoutMs": 60000}},
+    {"projectId": "eregion", "repoId": "eregion", "clonePath": "/home/factory/eregion", "workspaceRoot": "/home/factory/eregion-work", "baseRef": "refs/heads/main", "worktrunkPolicy": "hooks-disabled", "qualityProfile": {"required": ["verify"], "commands": {"verify": "/opt/eregion/factory-agent/bin/verify"}, "timeoutMs": 60000}}
+  ],
+  "projects": [
+    {
+      "id": "pilot", "version": 1, "productContext": "Disposable frontend and backend", "goals": ["Preserve the client/server contract"],
+      "repos": [{"id": "front"}, {"id": "back"}], "workflows": ["pbt-simple", "pbt-interactive"], "actions": ["create-branch", "add_one_retry"], "retryCeiling": 1,
+      "integrationRecipes": [{"id": "pair", "version": 1, "scenario": "Frontend accepts the backend response", "repoIds": ["front", "back"], "executable": "/opt/eregion/factory-agent/bin/check-pair", "args": [], "timeoutMs": 15000}]
+    },
+    {
+      "id": "eregion", "version": 1, "productContext": "Local Eregion improvement clone", "goals": ["Improve planner guidance under supervision"],
+      "repos": [{"id": "eregion"}], "workflows": ["pbt-simple"], "actions": ["create-branch"]
+    }
+  ],
+  "intent": {"version": 1, "standingPreferences": ["Ask before choosing a materially different delivery"], "priorities": {"pilot": 1, "eregion": 1}},
+  "improvement": {
+    "resources": {"eregion": ["prompts/factory-planner-guidance.md"]},
+    "localResources": [{"ownerProjectId": "eregion", "resourceId": "prompts/factory-planner-guidance.md", "targetProjectId": "pilot", "minimumSample": 10}]
+  }
+}
+```
+
+## 2. Preflight, run and inspect
+
+```bash
+export EREGION_FACTORY_CONFIG="$HOME/.config/eregion-factory/config.json"
+bun run factory -- doctor --config "$EREGION_FACTORY_CONFIG"
+bun run factory -- serve --config "$EREGION_FACTORY_CONFIG"
+```
+
+`doctor` reports local image presence, rootless status, Worktrunk schema, capabilities, resource checks, and whether the enrolled endpoint responds. It does not test model IDs or perform inference, open or migrate the factory database, pull an image, or create any work. The schema is read from the SQLite header; if `walPending` is true, repeat after an orderly stop for a checkpointed view. Check the reported prerequisites, not just the exit status. `serve` creates or migrates state. Expect **model-backed** management and improvement, and **disabled** ingress and release. If management is omitted, a chartered portfolio uses **legacy rule-based** triage; an unchartered legacy repo has management **disabled**.
+
+1. Open the printed `http://127.0.0.1:…` URL and sign in. In **New task** select `pilot`, enter `front,back` as repository hints, and describe a change with a cross-repo acceptance scenario. Submit a second task to `eregion`. A task with no workflow hint lets the manager propose an enrolled workflow. The coordinator enforces the charter, selected repos, dependencies, pinned recipe, at most two running jobs across the portfolio and at most one active task per project.
+2. Open a task to see repository jobs and worktree branches. Use **Ask First Mate** and **Ask Project Manager** for task questions; they do not pause or resume work. Read routed clarifications and permission requests in **Decision history** or the portfolio decision inbox. Answer the exact checkpoint questions. An approved retry applies to that request's task, scope and version once; it is not general tool permission. Deny a request rather than editing its scope.
+3. When a linked pair passes, open **Integration output** from the task's packet to inspect the output, recipe version, exit status, and exact head/base revisions. The runner mounts scratch snapshots read-only; the worktrees and their Git history are not mounted. Use **Accept exact packet** or **Needs work**. Moving candidate files, base or recipe invalidates approval; a failed required integration produces a blocker, not an acceptable packet. Local review does not commit, merge, push, or release anything.
+4. Under **Improvement review**, inspect review cadence and proposals. A weekly review uses redacted summaries from the past 30 days. Approving a proposal enqueues a linked task; it does not change any planner. After owner-pinned checks and verification of the exact allowed Markdown change, a separate canary activation can appear once comparable baseline data are available. Only factory PBT on the named target project receives the pinned Markdown; other project prompts and already-started jobs do not change. A cohort below the minimum is **inconclusive**. Review required-gate pass rate, median duration, and escalations separately. Regression stops new affected PBT admissions; approve a separate restoration to the displayed known-good revision, or separately promote a measured non-regressing revision. All other resources are **Manual-only (not locally activatable)**. No candidate code, hooks, or policy are loaded as part of overlay activation.
+5. Stop the coordinator with Ctrl-C (or send `SIGTERM` to the coordinator). Restart `serve` with the same config and state to see saved decisions and slots. Reopen the printed URL and sign in again. Stop is not cancellation. To request cancellation use `bun run factory -- cancel --task TASK_ID --config "$EREGION_FACTORY_CONFIG"`; an unverified exit retains the slot. The coordinator does not remove worktrees.
+
+Stock local review uses the passing automated recipe, not screenshots or manual observations. Candidate snapshots currently require SHA-1 Git repositories and ordinary tracked files; symlinks, submodules, hardlinks, oversized trees and unsafe paths block the snapshot. New candidate content requires new verification.
+
+Logs for successful closed runs normally expire after 14 days, failures/cancellations after 30 days, with a 512 MiB cap on tracked raw files. Holds and pending evidence take precedence. Compact outcomes use a separate 180-day telemetry policy. Download needed integration evidence via the authenticated packet link while retained; source, branches and worktrees are outside this sweep.
+
+## Disposable smoke (no Git remote)
+
+Use an already-present Node 22.19+ image (shell, Git and curl available), then run from the Eregion checkout:
+
+```bash
+base=$(podman image inspect --format '{{.Id}}' LOCAL_NODE_IMAGE)
+podman build --pull=never --network=none --build-arg NODE_IMAGE="$base" \
+  --iidfile /tmp/eregion-local-smoke.iid \
+  --file tests/fixtures/factory-local/Containerfile tests/fixtures/factory-local
+id=$(< /tmp/eregion-local-smoke.iid)
+EREGION_FACTORY_SMOKE_IMAGE="sha256:${id#sha256:}" bun test tests/factory-turnkey-serve.test.ts
+```
+
+The test starts the documented stock CLI and drives the same authenticated form endpoints as the browser. It provisions disposable local Git repos and uses real Worktrunk and Podman. The labelled image substitutes a deterministic worker; the test hosts a fixture chat-completions server and seeds only disposable baseline measurements. Do not deploy this fixture image as a production worker.
+
+### Verification record
+
+Verified with Bun 1.4.0, Worktrunk 0.80.0 (schema 2), and rootless Podman 6.1.4. The command above passed all four tests. The JSON example also passed stock `doctor` with disposable paths, a local image ID, and a fixture endpoint; preflight left the state directory absent.
+
+| Check | Observed result |
+| --- | --- |
+| Manager routing and restart | Both manager models answered. An ambiguous job reached the operator through both managers while the other project completed. Restart preserved the checkpoint and exact run; the repeated answer was idempotent. One scoped retry launched a fresh attempt; the denied retry did not. |
+| Exact local review | Separate Worktrunk worktrees produced a passing frontend/backend packet with readable integration output. A broken pair was blocked, and a moved candidate's old approval returned a conflict. No Git remote was configured. |
+| Supervised improvement | The improvement model produced one inbox proposal; repeated approval produced one linked task and no activation. Separate activation changed the pilot input only. One sample was inconclusive; nine passes and one failure against a ten-pass baseline stopped further canary admissions. A separate rollback approval restored the known-good input and unblocked the waiting job. |
+| Browser | A separate headless Firefox check confirmed sign-in, HTML submission and detail navigation, live manager replies, and a clarification answered through the form before the job resumed. |
+
+This evidence exercises the stock coordinator, real browser controls, and real local isolation with fixtures. It does not attest to the quality of a production model or image.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Worker model missing | Check the **in-image** `/opt/eregion/factory-agent/models.json`, `model` ID, and if needed the packaged in-container loopback model launcher. A reachable coordinator endpoint does not help this worker. Do not pass through host credentials or the runner socket. |
+| Invalid coordinator endpoint or manager unavailable | Use the full HTTP(S) URL on literal `127.0.0.1`. Check `doctor`, timeout, allowed model IDs, and JSON reply shape. Do not configure a redirect or proxy. |
+| Integration blocked | Check the enrolled repository set, dependencies and exact scenario/recipe binding. Check the task's blocker. A failed run has no packet; the owner can inspect retained `integration.log` files under the private `stateDir/verification/` directory. Repair the change or submit a new task with the correct enrolled recipe; a failing gate cannot be waived by accepting an old packet. |
+| Worker fenced | Inspect the recorded container with the same unprivileged runner owner (`podman container inspect …`). Do not remove it or the worktree before finalisation; prove the worker exited before expecting the slot to reopen. |
+| Decision denied or stale | Reload and check the assignee, expiry, task/job scope, and current version. For exact review or resource approval, verify the candidate, base and recipe/revision still match. A denied decision is not an error to bypass; request new authorisation only for new work or evidence. |

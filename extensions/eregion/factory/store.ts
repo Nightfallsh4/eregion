@@ -1,11 +1,16 @@
 import { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { RUNS_DIR } from "../one-for-all/constants.js";
 import {
 	type AuthenticatedActor,
 	type Canary,
+	type CanaryResult,
+	FACTORY_PLANNER_GUIDANCE,
+	type LocalResourceState,
+	type LocalCanaryPreparation,
+	type LocalResourceEnrollment,
 	type DraftPr,
 	type Decision,
 	type DecisionInput,
@@ -17,8 +22,12 @@ import {
 	type IntakeOutcome,
 	type JobLease,
 	type Liveness,
+	type ManagerRole,
+	type ManagerEscalation,
+	type OperatorQuestion,
 	type ProcessIdentity,
 	type RepoPlan,
+	type RecipeBinding,
 	type RepoRunKey,
 	type SourceStatus,
 	type ParentTask,
@@ -56,7 +65,69 @@ import {
 import { isDesignWorkflow, isReviewWorkflow } from "./workflow-policy.js";
 import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 
-export const FACTORY_SCHEMA = 10;
+export const FACTORY_SCHEMA = 14;
+const resourceMigration = `
+ CREATE TABLE local_resources (project TEXT NOT NULL, resource TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project, resource));
+ CREATE TABLE resource_decisions (request TEXT PRIMARY KEY, dedupe TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
+ CREATE TABLE resource_samples (canary TEXT NOT NULL, job TEXT NOT NULL, duration INTEGER NOT NULL, PRIMARY KEY(canary,job));
+ CREATE TABLE improvement_review (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT, next INTEGER NOT NULL, last INTEGER, status TEXT NOT NULL);
+`;
+type ResourceDecision = {
+	expected: LocalResourceState;
+	preparation?: LocalCanaryPreparation;
+};
+
+export function comparableResourceCohort(
+	job: FactoryJob,
+	task: Task | undefined,
+): string {
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				job.key.projectId,
+				job.key.repoId,
+				job.configFingerprint,
+				job.options?.workflow ?? "pbt-interactive",
+				job.options?.qualityProfile,
+				job.options?.model,
+				task?.source.kind ?? "legacy",
+			]),
+		)
+		.digest("hex");
+}
+function median(values: number[]): number {
+	const sorted = [...values].sort((a, b) => a - b);
+	return sorted.length
+		? (sorted[Math.floor((sorted.length - 1) / 2)] +
+				sorted[Math.floor(sorted.length / 2)]) /
+				2
+		: 0;
+}
+const localVerificationMigration = `
+ CREATE TABLE local_verifications (id TEXT PRIMARY KEY, task TEXT NOT NULL, revisions TEXT NOT NULL, recipe TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(task,revisions,recipe));
+ CREATE TABLE local_review_requests (packet TEXT PRIMARY KEY, request TEXT NOT NULL);
+`;
+
+export function candidateSetDigest(
+	candidates: ReviewPacket["candidateSet"],
+): string {
+	return createHash("sha256")
+		.update(
+			JSON.stringify(
+				[...candidates]
+					.sort((a, b) => a.repoId.localeCompare(b.repoId))
+					.map(({ repoId, headSha, baseSha }) => [repoId, headSha, baseSha]),
+			),
+		)
+		.digest("hex");
+}
+const browserMigration = `CREATE TABLE browser_submissions (actor TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(actor, id));`;
+const managementMigration = `
+ CREATE TABLE management_turns (id TEXT PRIMARY KEY, token TEXT NOT NULL, deadline INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, body TEXT);
+ CREATE TABLE manager_questions (actor TEXT NOT NULL, submission TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(actor, submission));
+`;
+
+type ReconcilePolicy = { routeClarification?: boolean; retryCeiling?: number };
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -174,7 +245,12 @@ export type ArtifactLocator =
 			relativePath: (typeof JOB_ARTIFACTS)[number];
 	  }
 	| { kind: "engine"; relativePath: (typeof ENGINE_ARTIFACTS)[number] }
-	| { kind: "design"; relativePath: "index.html" };
+	| { kind: "design"; relativePath: "index.html" }
+	| {
+			kind: "integration";
+			relativePath: "integration.log";
+			verificationId: string;
+	  };
 export interface ArtifactObservation {
 	bytes: number;
 	inode: string;
@@ -205,6 +281,8 @@ export interface StoredOutcome {
 	escalations: number;
 	failureReasons: Record<string, number>;
 	terminalAt: number;
+	resourceDigest?: string;
+	resourceCohort?: string;
 }
 
 /** Persisted proposal data is opaque to the store but must have a stable finding fingerprint. */
@@ -319,6 +397,14 @@ export class FactoryStore {
 					db.exec(`${improvementMigration} PRAGMA user_version=9;`);
 				if (user_version < 10)
 					db.exec(`${canaryMigration} PRAGMA user_version=10;`);
+				if (user_version < 11)
+					db.exec(`${managementMigration} PRAGMA user_version=11;`);
+				if (user_version < 12)
+					db.exec(`${browserMigration} PRAGMA user_version=12;`);
+				if (user_version < 13)
+					db.exec(`${localVerificationMigration} PRAGMA user_version=13;`);
+				if (user_version < 14)
+					db.exec(`${resourceMigration} PRAGMA user_version=14;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -329,6 +415,72 @@ export class FactoryStore {
 
 	close(): void {
 		this.db.close();
+	}
+
+	managementTurn<T>(
+		id: string,
+	): { deadline: number; done: boolean; result?: T } | undefined {
+		const turn = this.db
+			.query<{ deadline: number; done: number; body: string | null }, [string]>(
+				"SELECT deadline,done,body FROM management_turns WHERE id=?",
+			)
+			.get(id);
+		return turn
+			? {
+					deadline: turn.deadline,
+					done: Boolean(turn.done),
+					result: turn.body === null ? undefined : JSON.parse(turn.body),
+				}
+			: undefined;
+	}
+
+	claimManagementTurn(
+		id: string,
+		now: number,
+		deadline: number,
+	): string | undefined {
+		return this.db
+			.transaction(() => {
+				const active =
+					this.db
+						.query<{ count: number }, [number]>(
+							"SELECT count(*) AS count FROM management_turns WHERE done=0 AND deadline>?",
+						)
+						.get(now)?.count ?? 0;
+				if (active >= 4 || this.managementTurn(id)) return undefined;
+				const token = randomUUID();
+				this.db.run(
+					"INSERT INTO management_turns(id,token,deadline) VALUES (?,?,?)",
+					[id, token, deadline],
+				);
+				return token;
+			})
+			.immediate();
+	}
+
+	settleManagementTurn<T>(
+		id: string,
+		token: string | undefined,
+		now: number,
+		result: T,
+		apply: () => void = () => {},
+	): boolean {
+		return this.db
+			.transaction(() => {
+				const update = token
+					? this.db.run(
+							"UPDATE management_turns SET done=1,body=? WHERE id=? AND token=? AND done=0 AND deadline>?",
+							[JSON.stringify(result), id, token, now],
+						)
+					: this.db.run(
+							"UPDATE management_turns SET done=1,body=? WHERE id=? AND done=0 AND deadline<=?",
+							[JSON.stringify(result), id, now],
+						);
+				if (!update.changes) return false;
+				apply();
+				return true;
+			})
+			.immediate();
 	}
 	private event(
 		timestamp: number,
@@ -343,6 +495,47 @@ export class FactoryStore {
 			).lastInsertRowid,
 		);
 	}
+	eventCursor(): number {
+		return (
+			this.db
+				.query<{ seq: number }, []>(
+					"SELECT seq FROM sqlite_sequence WHERE name='events'",
+				)
+				.get()?.seq ?? 0
+		);
+	}
+
+	submitBrowserTask(
+		actor: string,
+		id: string,
+		fingerprint: string,
+		submit: () => Task,
+	): Task {
+		return this.db
+			.transaction(() => {
+				const row = this.db
+					.query<{ task: string; fingerprint: string }, [string, string]>(
+						"SELECT task,fingerprint FROM browser_submissions WHERE actor=? AND id=?",
+					)
+					.get(actor, id);
+				if (row) {
+					const task = this.getTask(row.task);
+					if (row.fingerprint !== fingerprint || !task)
+						throw new Error("Submission ID already used for another task");
+					return task;
+				}
+				const task = submit();
+				this.db.run("INSERT INTO browser_submissions VALUES (?,?,?,?)", [
+					actor,
+					id,
+					fingerprint,
+					task.id,
+				]);
+				return task;
+			})
+			.immediate();
+	}
+
 	eventsAfter(cursor: number, limit: number): FactoryEvent[] {
 		if (
 			!Number.isSafeInteger(cursor) ||
@@ -426,6 +619,416 @@ export class FactoryStore {
 	}
 	getCanary(id: string): Canary | undefined {
 		return this.canaries().find((canary) => canary.canaryId === id);
+	}
+	improvementReviewStatus():
+		| { next: number; last: number | null; status: string }
+		| undefined {
+		return (
+			this.db
+				.query<{ next: number; last: number | null; status: string }, []>(
+					"SELECT next,last,status FROM improvement_review WHERE id=1",
+				)
+				.get() ?? undefined
+		);
+	}
+	claimImprovementReview(now: number, interval: number): string | undefined {
+		const token = randomUUID();
+		return this.db.run(
+			"INSERT INTO improvement_review(id,token,next,status) VALUES (1,?,?,'running') ON CONFLICT(id) DO UPDATE SET token=excluded.token,next=excluded.next,status='running' WHERE improvement_review.next<=?",
+			[token, now + interval, now],
+		).changes
+			? token
+			: undefined;
+	}
+	finishImprovementReview(
+		token: string,
+		now: number,
+		succeeded: boolean,
+	): void {
+		this.db
+			.transaction(() => {
+				const changed = this.db.run(
+					"UPDATE improvement_review SET last=?,status=?,token=NULL,next=CASE WHEN ? THEN next ELSE ? END WHERE token=?",
+					[
+						now,
+						succeeded ? "completed" : "failed",
+						Number(succeeded),
+						now + 3_600_000,
+						token,
+					],
+				);
+				if (changed.changes)
+					this.event(
+						now,
+						{ projectId: "", taskId: "" },
+						"improvement.reviewed",
+						succeeded
+							? "Improvement review completed"
+							: "Improvement review failed; backing off",
+					);
+			})
+			.immediate();
+	}
+
+	localResourceStates(): LocalResourceState[] {
+		return this.db
+			.query<Body, []>(
+				"SELECT body FROM local_resources ORDER BY project,resource",
+			)
+			.all()
+			.map((row) => JSON.parse(row.body));
+	}
+	localResource(
+		projectId: string,
+		resourceId: string,
+	): LocalResourceState | undefined {
+		return decode(
+			this.db
+				.query<Body, [string, string]>(
+					"SELECT body FROM local_resources WHERE project=? AND resource=?",
+				)
+				.get(projectId, resourceId),
+		);
+	}
+	initialiseLocalResource(state: LocalResourceState): LocalResourceState {
+		return this.db
+			.transaction(() => {
+				const { targetProjectId, resourceId } = state.knownGood;
+				const prior = this.localResource(targetProjectId, resourceId);
+				if (prior) {
+					if (
+						prior.ownerProjectId !== state.ownerProjectId ||
+						prior.ownerRepoId !== state.ownerRepoId
+					)
+						throw new Error("Resource enrollment changed owners");
+					return prior;
+				}
+				this.saveResource(state);
+				return state;
+			})
+			.immediate();
+	}
+	private saveResource(state: LocalResourceState): void {
+		this.db.run(
+			"INSERT INTO local_resources VALUES (?,?,?) ON CONFLICT(project,resource) DO UPDATE SET body=excluded.body",
+			[
+				state.active.targetProjectId,
+				state.active.resourceId,
+				JSON.stringify(state),
+			],
+		);
+	}
+	resourceBaseline(
+		projectId: string,
+		knownGoodDigest: string,
+		minimumSample: number,
+		now: number,
+	):
+		| Omit<
+				LocalCanaryPreparation,
+				"expected" | "candidate" | "job" | "preparedAt"
+		  >
+		| undefined {
+		const groups = new Map<string, StoredOutcome[]>();
+		for (const outcome of this.outcomes({
+			from: now - 30 * 86_400_000,
+			to: now,
+			projectId,
+		})) {
+			if (
+				outcome.resourceDigest !== knownGoodDigest ||
+				!outcome.resourceCohort ||
+				outcome.failureReasons.cancelled
+			)
+				continue;
+			const current = groups.get(outcome.resourceCohort) ?? [];
+			current.push(outcome);
+			groups.set(outcome.resourceCohort, current);
+		}
+		const largest = [...groups].sort(
+			([a, x], [b, y]) => y.length - x.length || a.localeCompare(b),
+		)[0];
+		if (!largest || largest[1].length < minimumSample) return;
+		const [cohort, rows] = largest;
+		return {
+			cohort,
+			baseline: {
+				passed: rows.reduce((sum, row) => sum + row.gateOutcomes.passed, 0),
+				failed: rows.reduce((sum, row) => sum + row.gateOutcomes.failed, 0),
+				medianDurationMs: median(rows.map((row) => row.durations.totalMs)),
+				escalations: rows.reduce((sum, row) => sum + row.escalations, 0),
+			},
+		};
+	}
+	resourceDecision(requestId: string): ResourceDecision | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM resource_decisions WHERE request=?",
+				)
+				.get(requestId),
+		);
+	}
+	openResourceDecision(
+		enrollment: LocalResourceEnrollment,
+		expected: LocalResourceState,
+		operatorId: string,
+		now: number,
+		preparation?: LocalCanaryPreparation,
+	): DecisionRequest {
+		return this.db
+			.transaction(() => {
+				const {
+					targetProjectId: projectId,
+					resourceId,
+					minimumSample,
+				} = enrollment;
+				const before = this.localResource(projectId, resourceId);
+				if (
+					!before ||
+					JSON.stringify(before) !== JSON.stringify(expected) ||
+					expected.ownerProjectId !== enrollment.ownerProjectId ||
+					minimumSample < 10
+				)
+					throw new Error("Stale resource enrollment or state");
+				const canary = expected.canaryId
+					? this.getCanary(expected.canaryId)
+					: undefined;
+				const operation = preparation
+					? "activate_factory_resource"
+					: canary?.state === "regressed"
+						? "restore_factory_resource"
+						: "promote_factory_resource";
+				if (
+					preparation
+						? expected.canaryId ||
+							preparation.baseline.passed + preparation.baseline.failed <
+								minimumSample
+						: canary?.state !== "regressed" && canary?.state !== "met"
+				)
+					throw new Error("Resource does not have eligible canary evidence");
+				const selected =
+					preparation?.candidate ??
+					(operation === "restore_factory_resource"
+						? expected.knownGood
+						: expected.active);
+				if (
+					selected.targetProjectId !== projectId ||
+					selected.resourceId !== resourceId
+				)
+					throw new Error("Resource target changed");
+				const dedupe = JSON.stringify([
+					projectId,
+					resourceId,
+					operation,
+					selected.revision,
+					selected.digest,
+					expected.canaryId ?? preparation?.job.jobId,
+				]);
+				const existing = this.db
+					.query<{ request: string }, [string]>(
+						"SELECT request FROM resource_decisions WHERE dedupe=?",
+					)
+					.get(dedupe);
+				const prior = existing && this.getDecision(existing.request);
+				if (prior) return prior;
+				const baseline = preparation?.baseline ?? canary?.baseline;
+				if (!baseline) throw new Error("Missing canary baseline");
+				const request = this.insertDecision(
+					{
+						kind: "canary",
+						scope: {
+							projectId,
+							taskId: preparation?.job.taskId ?? `canary:${resourceId}`,
+						},
+						requester: { role: "coordinator", id: "local-canary" },
+						assignee: operatorId,
+						reason:
+							operation === "activate_factory_resource"
+								? "Approve this revision for the enrolled local canary"
+								: operation === "restore_factory_resource"
+									? "Approve restoration of the known-good planner guidance"
+									: "Approve promotion of the measured planner guidance",
+						expiresAt: now + 7 * 86_400_000,
+						payload: {
+							operation,
+							resourceId,
+							revision: selected.revision,
+							digest: selected.digest,
+							knownGoodRevision: expected.knownGood.revision,
+							minimumSample,
+							targetMetric: "required-quality pass rate",
+							baseline,
+							canaryId: expected.canaryId,
+						},
+					},
+					now,
+				);
+				this.db.run("INSERT INTO resource_decisions VALUES (?,?,?)", [
+					request.requestId,
+					dedupe,
+					JSON.stringify({ expected, preparation }),
+				]);
+				return request;
+			})
+			.immediate();
+	}
+	private useLocalResourceGrant(
+		request: Extract<DecisionRequest, { kind: "canary" }>,
+		now: number,
+	): void {
+		const binding = this.resourceDecision(request.requestId);
+		const state = this.localResource(
+			request.scope.projectId,
+			request.payload.resourceId,
+		);
+		if (
+			!binding ||
+			!state ||
+			JSON.stringify(state) !== JSON.stringify(binding.expected) ||
+			request.payload.knownGoodRevision !== state.knownGood.revision
+		)
+			throw new Error("Stale local resource approval");
+		if (request.payload.operation === "activate_factory_resource") {
+			const prepared = binding.preparation;
+			const job = prepared && this.getJob(prepared.job);
+			const task = job && this.getTask(job.key.taskId);
+			if (
+				!prepared ||
+				!job?.closed ||
+				job.state !== "completed" ||
+				task?.improvement?.targetResource !== request.payload.resourceId ||
+				prepared.candidate.digest !== request.payload.digest ||
+				prepared.candidate.revision !== request.payload.revision ||
+				prepared.candidate.targetProjectId !== request.scope.projectId
+			)
+				throw new Error("Stale improvement candidate");
+			const canaryId = randomUUID();
+			this.saveCanary({
+				canaryId,
+				requestId: request.requestId,
+				projectId: request.scope.projectId,
+				resourceId: request.payload.resourceId,
+				revision: prepared.candidate.revision,
+				knownGoodRevision: state.knownGood.revision,
+				digest: prepared.candidate.digest,
+				cohort: prepared.cohort,
+				baseline: {
+					passed: prepared.baseline.passed,
+					failed: prepared.baseline.failed,
+				},
+				baselineMedianDurationMs: prepared.baseline.medianDurationMs,
+				baselineEscalations: prepared.baseline.escalations,
+				targetMetric: request.payload.targetMetric,
+				minimumSample: request.payload.minimumSample,
+				samples: { passed: 0, failed: 0 },
+				state: "sampling",
+				startedAt: now,
+			});
+			this.saveResource({ ...state, active: prepared.candidate, canaryId });
+		} else {
+			const canary = state.canaryId && this.getCanary(state.canaryId);
+			const restore = request.payload.operation === "restore_factory_resource";
+			const selected = restore ? state.knownGood : state.active;
+			if (
+				!canary ||
+				canary.canaryId !== request.payload.canaryId ||
+				canary.state !== (restore ? "regressed" : "met") ||
+				request.payload.revision !== selected.revision ||
+				request.payload.digest !== selected.digest
+			)
+				throw new Error("Stale canary finalisation");
+			this.saveResource({
+				...state,
+				active: selected,
+				knownGood: selected,
+				canaryId: undefined,
+			});
+			this.saveCanary({ ...canary, state: "stopped", stoppedAt: now });
+		}
+		this.event(
+			now,
+			request.scope,
+			"canary.resource_changed",
+			"Operator-approved local resource revision recorded",
+		);
+	}
+	recordLocalCanaryOutcome(
+		canaryId: string,
+		jobId: string,
+		passed: boolean,
+		durationMs: number,
+	): CanaryResult {
+		return this.db
+			.transaction(() => {
+				const canary = this.getCanary(canaryId);
+				const job = decode<FactoryJob>(
+					this.db
+						.query<Body, [string]>("SELECT body FROM jobs WHERE id=?")
+						.get(jobId),
+				);
+				if (
+					!canary?.cohort ||
+					!job?.closed ||
+					!["completed", "failed"].includes(job.state) ||
+					job.key.projectId !== canary.projectId ||
+					job.options?.resourceCanaryId !== canaryId ||
+					job.options.resourceOverlay?.digest !== canary.digest ||
+					passed !== (job.state === "completed") ||
+					durationMs !==
+						Math.max(
+							0,
+							(job.terminalAt ?? 0) - (job.startedAt ?? job.terminalAt ?? 0),
+						)
+				)
+					throw new Error("Unbound canary outcome");
+				let next = canary;
+				if (
+					(canary.state === "sampling" || canary.state === "inconclusive") &&
+					this.db.run("INSERT OR IGNORE INTO resource_samples VALUES (?,?,?)", [
+						canaryId,
+						jobId,
+						durationMs,
+					]).changes
+				) {
+					const durations = this.db
+						.query<{ duration: number }, [string]>(
+							"SELECT duration FROM resource_samples WHERE canary=?",
+						)
+						.all(canaryId)
+						.map((row) => row.duration);
+					const samples = {
+						passed: canary.samples.passed + Number(passed),
+						failed: canary.samples.failed + Number(!passed),
+					};
+					const state =
+						durations.length < canary.minimumSample
+							? "inconclusive"
+							: samples.passed *
+										(canary.baseline.passed + canary.baseline.failed) <
+									canary.baseline.passed * durations.length
+								? "regressed"
+								: "met";
+					next = this.saveCanary({
+						...canary,
+						samples,
+						state,
+						medianDurationMs: median(durations),
+						escalations:
+							(canary.escalations ?? 0) +
+							(job.answerHistory?.length ?? (job.requestId ? 1 : 0)),
+						stoppedAt: state === "regressed" ? job.terminalAt : undefined,
+					});
+				}
+				return {
+					canaryId,
+					state: next.state,
+					samples: next.samples,
+					rollbackRevision:
+						next.state === "regressed" ? next.knownGoodRevision : undefined,
+				};
+			})
+			.immediate();
 	}
 	saveCanary(canary: Canary): Canary {
 		this.db.run(
@@ -684,7 +1287,7 @@ export class FactoryStore {
 	}
 	/** Recheck admissions that survived shutdown before the worker obtained a lease. */
 	revalidateTaskAdmissions(
-		prepareJob: (task: Task) => TaskJobSpec | null,
+		prepareJob: (task: Task) => TaskJobSpec | null | undefined,
 		now: number,
 	): void {
 		this.db
@@ -700,7 +1303,11 @@ export class FactoryStore {
 					if (task.repoPlan) continue;
 					const job: FactoryJob = JSON.parse(row.job);
 					const spec = prepareJob(task);
-					if (spec && matchesEnrollment(job, task, spec)) continue;
+					if (
+						spec === undefined ||
+						(spec && matchesEnrollment(job, task, spec))
+					)
+						continue;
 					this.saveJob({ ...job, state: "blocked" });
 					this.syncTask(job.key, "blocked", now);
 					this.event(
@@ -832,6 +1439,27 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	blockTaskBeforeAdmission(taskId: string, reason: string, now: number): void {
+		this.db
+			.transaction(() => {
+				const task = this.getTask(taskId);
+				if (!task || task.state !== "queued" || task.repoPlan) return;
+				this.saveTask({
+					...task,
+					state: "blocked",
+					waitingReason: "blocker",
+					blocker: reason,
+				});
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId },
+					"task.blocked",
+					reason,
+				);
+			})
+			.immediate();
+	}
+
 	setTaskState(
 		id: string,
 		state: TaskState,
@@ -880,6 +1508,8 @@ export class FactoryStore {
 		plan: RepoPlan,
 		specs: TaskJobSpec[],
 		now: number,
+		recipe?: RecipeBinding,
+		charterVersion?: number,
 	): ParentTask {
 		return this.db
 			.transaction(() => {
@@ -887,7 +1517,8 @@ export class FactoryStore {
 				if (
 					!task ||
 					task.repoPlan ||
-					task.state === "cancelled" ||
+					task.state !== "queued" ||
+					this.jobsForTask(taskId).length ||
 					"sourceId" in task.source
 				)
 					throw new Error("Task cannot accept a repository plan");
@@ -918,7 +1549,12 @@ export class FactoryStore {
 					]);
 					this.event(now, key, "job.queued", "Repository child job queued");
 				}
-				const parent: ParentTask = { ...task, repoPlan: plan };
+				const parent: ParentTask = {
+					...task,
+					repoPlan: plan,
+					recipe,
+					charterVersion: charterVersion ?? task.charterVersion,
+				};
 				this.saveTask(parent);
 				this.event(
 					now,
@@ -930,16 +1566,187 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	private verificationSlots(): number {
+		return (
+			this.db
+				.query<{ count: number }, []>(
+					"SELECT count(*) AS count FROM local_verifications WHERE status IN ('running','fenced')",
+				)
+				.get()?.count ?? 0
+		);
+	}
+	claimVerification(
+		taskId: string,
+		candidates: ReviewPacket["candidateSet"],
+		recipe: RecipeBinding,
+		capacity: number,
+		now: number,
+	): string | undefined {
+		return this.db
+			.transaction(() => {
+				const task = this.getTask(taskId);
+				const jobs = this.jobsForTask(taskId);
+				if (
+					!task ||
+					task.recipe?.digest !== recipe.digest ||
+					!task.repoPlan ||
+					jobs.length !== candidates.length ||
+					jobs.some(
+						(job) =>
+							!job.closed ||
+							job.state !== "completed" ||
+							!candidates.some(
+								(candidate) =>
+									candidate.repoId === job.key.repoId &&
+									candidate.baseSha === job.baseSha,
+							),
+					) ||
+					this.jobs("running").length + this.verificationSlots() >= capacity
+				)
+					return undefined;
+				const id = randomUUID();
+				if (
+					!this.db.run(
+						"INSERT OR IGNORE INTO local_verifications VALUES (?,?,?,?,'running')",
+						[id, taskId, candidateSetDigest(candidates), recipe.digest],
+					).changes
+				)
+					return undefined;
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId },
+					"verification.started",
+					"Local verification slot reserved",
+				);
+				return id;
+			})
+			.immediate();
+	}
+	localVerificationState(
+		taskId: string,
+		candidates: ReviewPacket["candidateSet"],
+		recipe: RecipeBinding,
+	): string | undefined {
+		return this.db
+			.query<{ status: string }, [string, string, string]>(
+				"SELECT status FROM local_verifications WHERE task=? AND revisions=? AND recipe=?",
+			)
+			.get(taskId, candidateSetDigest(candidates), recipe.digest)?.status;
+	}
+	blockVerification(
+		taskId: string,
+		reason: string,
+		now: number,
+		attempt?: { id: string; uncertain: boolean },
+	): void {
+		this.db
+			.transaction(() => {
+				const task = this.getTask(taskId);
+				if (!task?.recipe) return;
+				if (
+					attempt &&
+					!this.db.run(
+						"UPDATE local_verifications SET status=? WHERE id=? AND task=? AND status='running'",
+						[attempt.uncertain ? "fenced" : "failed", attempt.id, taskId],
+					).changes
+				)
+					return;
+				if (task.blocker === reason && task.state === "blocked") return;
+				this.saveTask({
+					...task,
+					state: "blocked",
+					waitingReason: "blocker",
+					blocker: reason,
+				});
+				this.event(
+					now,
+					{ projectId: task.projectId, taskId },
+					"verification.blocked",
+					reason,
+				);
+			})
+			.immediate();
+	}
+	verificationPending(taskId: string): boolean {
+		return Boolean(
+			this.db
+				.query(
+					"SELECT 1 FROM local_verifications WHERE task=? AND status IN ('running','fenced') LIMIT 1",
+				)
+				.get(taskId),
+		);
+	}
+	openLocalReview(
+		packetId: string,
+		operatorId: string,
+		now: number,
+	): DecisionRequest {
+		return this.db
+			.transaction(() => {
+				const prior = this.db
+					.query<{ request: string }, [string]>(
+						"SELECT request FROM local_review_requests WHERE packet=?",
+					)
+					.get(packetId);
+				const packet = this.getReviewPacket(packetId);
+				const task = packet && this.getTask(packet.taskId);
+				if (!task || !packet?.recipe || !this.isCurrentReviewPacket(packet))
+					throw new Error("Stale or unknown local review packet");
+				if (prior) {
+					const existing = this.getDecision(prior.request);
+					if (!existing) throw new Error("Missing local review request");
+					return existing;
+				}
+				const request = this.insertDecision(
+					{
+						kind: "local_review",
+						payload: {
+							packetId,
+							packetVersion: packet.version,
+							candidateSetDigest: candidateSetDigest(packet.candidateSet),
+						},
+						requester: { role: "coordinator", id: "factory" },
+						assignee: operatorId,
+						scope: { taskId: task.id, projectId: task.projectId },
+						reason: "Inspect this exact local packet (no Git action)",
+						expiresAt: now + 30 * 86_400_000,
+					},
+					now,
+				);
+				this.db.run("INSERT INTO local_review_requests VALUES (?,?)", [
+					packetId,
+					request.requestId,
+				]);
+				return request;
+			})
+			.immediate();
+	}
 	recordVerification(
 		taskId: string,
 		evidence: VerificationEvidence,
 		now: number,
+		localAttempt?: string,
 	): void {
 		this.db
 			.transaction(() => {
 				const task = this.getTask(taskId);
 				if (!task?.repoPlan)
 					throw new Error("Verification requires a repository plan");
+				if (
+					task.recipe &&
+					(!localAttempt ||
+						!this.db.run(
+							"UPDATE local_verifications SET status=? WHERE id=? AND task=? AND revisions=? AND recipe=? AND status='running'",
+							[
+								evidence.result,
+								localAttempt,
+								taskId,
+								candidateSetDigest(evidence.revisions),
+								task.recipe.digest,
+							],
+						).changes)
+				)
+					throw new Error("An exact local verification lease is required");
 				if (this.releaseRuns(taskId).some(({ status }) => status === "running"))
 					throw new Error(
 						"Cannot replace verification during an active release",
@@ -953,6 +1760,9 @@ export class FactoryStore {
 						...task,
 						state: "blocked",
 						waitingReason: "blocker",
+						blocker: task.recipe
+							? "Required local integration failed"
+							: undefined,
 					});
 				this.event(
 					now,
@@ -1047,6 +1857,7 @@ export class FactoryStore {
 					...task,
 					state: "review-ready",
 					waitingReason: undefined,
+					blocker: undefined,
 				});
 				for (const artifactId of packet.evidence.artifactIds) {
 					// Evidence names opaque factory IDs only. An unavailable artifact is
@@ -1149,6 +1960,7 @@ export class FactoryStore {
 			.transaction(() =>
 				Boolean(
 					packet &&
+						!packet.recipe &&
 						this.isCurrentReviewPacket(packet) &&
 						this.db.run(
 							"INSERT OR IGNORE INTO draft_publications(key,packet) VALUES (?,?)",
@@ -1393,13 +2205,14 @@ export class FactoryStore {
 		now: number,
 		owner?: ProcessIdentity,
 		capacity = 1,
+		resourceId?: string,
 	): JobLease | null {
 		return this.db
 			.transaction(() => {
 				if (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 100)
 					throw new Error("Invalid worker capacity");
 				const running = this.jobs("running");
-				if (running.length >= capacity) return null;
+				if (running.length + this.verificationSlots() >= capacity) return null;
 				// An answered job must be readmitted by the project scheduler.
 				const parent = this.linkedTask(key);
 				if (
@@ -1409,6 +2222,13 @@ export class FactoryStore {
 							this.sourceStatus(parent.source.sourceId).paused))
 				)
 					return null;
+				if (
+					parent?.repoPlan &&
+					!this.readyRepoJobs(parent.id).some(({ key: ready }) =>
+						sameScope(key, ready),
+					)
+				)
+					return null;
 				const job = this.getJob(key) ?? {
 					key,
 					runId: randomUUID(),
@@ -1416,10 +2236,61 @@ export class FactoryStore {
 					version: 0,
 				};
 				if (job.state !== "queued") return null;
+				let options = job.options;
+				if (
+					job.version === 0 &&
+					options &&
+					resourceId === FACTORY_PLANNER_GUIDANCE &&
+					parent?.source.kind !== "improvement" &&
+					["pbt-simple", "pbt-interactive"].includes(
+						options.workflow ?? "pbt-interactive",
+					)
+				) {
+					const resource = this.localResource(key.projectId, resourceId);
+					if (!resource) return null;
+					const canary = resource.canaryId
+						? this.getCanary(resource.canaryId)
+						: undefined;
+					const maySample =
+						canary?.cohort === comparableResourceCohort(job, parent);
+					if (
+						maySample &&
+						canary &&
+						!["inconclusive", "sampling"].includes(canary.state)
+					) {
+						if (parent && !parent.blocker) {
+							this.saveTask({
+								...parent,
+								waitingReason: "blocker",
+								blocker:
+									"Planner canary has stopped; resolve the rollback or promotion decision",
+							});
+							this.event(
+								now,
+								key,
+								"canary.admission_waiting",
+								"Planner canary awaits a separate operator decision",
+							);
+						}
+						return null;
+					}
+					options = {
+						...options,
+						resourceOverlay: maySample ? resource.active : resource.knownGood,
+						resourceCanaryId: maySample ? canary?.canaryId : undefined,
+					};
+				}
+				if (parent?.blocker?.startsWith("Planner canary has stopped"))
+					this.saveTask({
+						...parent,
+						blocker: undefined,
+						waitingReason: undefined,
+					});
 				const lease = { key, runId: job.runId, version: job.version + 1 };
 				this.saveJob({
 					...job,
 					...lease,
+					options,
 					state: "running",
 					startedAt: now,
 					owner,
@@ -1469,16 +2340,23 @@ export class FactoryStore {
 			? "blocked"
 			: children.length > 0 &&
 					children.every((child) => child.state === "completed")
-				? "completed"
-				: children.some((child) => child.state === "waiting")
-					? "waiting"
-					: state === "queued" &&
-							!children.some((child) => child.state === "running")
-						? "queued"
-						: "running";
+				? task.recipe
+					? "blocked"
+					: "completed"
+				: children.some((child) => child.state === "running")
+					? "running"
+					: children.some((child) => child.state === "waiting")
+						? "waiting"
+						: state === "queued"
+							? "queued"
+							: "running";
 		this.saveTask({
 			...task,
 			state: next,
+			blocker:
+				task.recipe && children.every((child) => child.state === "completed")
+					? "Waiting for exact-candidate integration verification"
+					: undefined,
 			waitingReason:
 				next === "waiting"
 					? "decision"
@@ -1554,6 +2432,7 @@ export class FactoryStore {
 		outcome: WorkerOutcome | null,
 		now = Date.now(),
 		assignee = "owner",
+		policy: ReconcilePolicy = {},
 	): boolean {
 		if (liveness !== "dead") return false;
 		return this.db
@@ -1562,7 +2441,13 @@ export class FactoryStore {
 				if (!job || job.state !== "running" || job.version !== version)
 					return false;
 				if (outcome || job.cancelRequested)
-					this.finish(job, outcome ?? { status: "cancelled" }, now, assignee);
+					this.finish(
+						job,
+						outcome ?? { status: "cancelled" },
+						now,
+						assignee,
+						policy,
+					);
 				else {
 					this.saveJob({ ...job, state: "blocked" });
 					this.syncTask(key, "blocked", now);
@@ -1582,6 +2467,7 @@ export class FactoryStore {
 		outcome: WorkerOutcome,
 		now: number,
 		assignee: string,
+		policy: ReconcilePolicy = {},
 	): void {
 		if (job.cancelRequested) outcome = { status: "cancelled" };
 		if (outcome.status === "paused") {
@@ -1602,13 +2488,17 @@ export class FactoryStore {
 					designDigest(preview.html) !== preview.scope.previewDigest)
 			)
 				throw new Error("Invalid or stale design checkpoint");
+			const routed =
+				policy.routeClarification &&
+				outcome.request.kind === "clarification" &&
+				this.linkedTask(job.key);
 			const request = this.insertDecision(
 				{
 					...outcome.request,
 					checkpointId: outcome.checkpointId,
 					scope: job.key,
 					requester: { role: "coordinator", id: "factory" },
-					assignee,
+					assignee: routed ? "project-manager" : assignee,
 					reason: preview
 						? "Approve, revise, or reject the exact design preview"
 						: "Workflow clarification",
@@ -1618,6 +2508,19 @@ export class FactoryStore {
 			);
 			if (request.status !== "pending")
 				throw new Error("Checkpoint already settled");
+			if (routed && !request.thread)
+				this.saveDecision({
+					...request,
+					thread: {
+						origin: {
+							kind: "workflow",
+							requester: request.requester,
+							checkpointId: request.checkpointId,
+						},
+						stage: "project-manager",
+						turns: [],
+					},
+				});
 			this.saveJob({
 				...job,
 				state: "waiting",
@@ -1653,6 +2556,12 @@ export class FactoryStore {
 				state: outcome.status,
 				terminalAt: now,
 				closed: true,
+				retryCeiling:
+					outcome.status === "failed" &&
+					this.linkedTask(job.key)?.state === "running" &&
+					!this.linkedTask(job.key)?.repoPlan
+						? policy.retryCeiling
+						: undefined,
 				response: undefined,
 				preview: undefined,
 				reviewCommitSha:
@@ -1697,7 +2606,18 @@ export class FactoryStore {
 					? {}
 					: { [status === "cancelled" ? "cancelled" : "workflow-failed"]: 1 },
 			terminalAt: now,
+			resourceDigest: job.options?.resourceOverlay?.digest,
+			resourceCohort: job.options?.resourceOverlay
+				? comparableResourceCohort(job, task)
+				: undefined,
 		};
+		if (status !== "cancelled" && job.options?.resourceCanaryId)
+			this.recordLocalCanaryOutcome(
+				job.options.resourceCanaryId,
+				job.key.jobId,
+				status === "completed",
+				duration,
+			);
 		this.db.run(
 			"INSERT OR REPLACE INTO outcome_summaries(id,job,project,terminal,body) VALUES (?,?,?,?,?)",
 			[
@@ -1789,6 +2709,15 @@ export class FactoryStore {
 				...(locator.kind === "design" ? ["design-preview"] : []),
 			);
 		}
+		if (
+			locator.kind === "integration" &&
+			locator.relativePath === "integration.log" &&
+			/^[a-zA-Z0-9_-]{1,100}$/.test(locator.verificationId) &&
+			this.db
+				.query("SELECT 1 FROM local_verifications WHERE id=? AND task=?")
+				.get(locator.verificationId, job.key.taskId)
+		)
+			return join(this.stateDir, "verification", locator.verificationId);
 		throw new Error("Not a registered factory artifact location");
 	}
 	indexArtifact(
@@ -1840,7 +2769,7 @@ export class FactoryStore {
 			.all()
 			.map((row) => ({ ...JSON.parse(row.body), id: row.id }));
 	}
-	private getArtifact(id: number): FactoryArtifact | undefined {
+	getArtifact(id: number): FactoryArtifact | undefined {
 		const row = this.db
 			.query<Body, [number]>("SELECT body FROM artifacts WHERE id=?")
 			.get(id);
@@ -1968,13 +2897,15 @@ export class FactoryStore {
 		if (
 			input.kind === "clarification"
 				? !validQuestions(input.payload.questions)
-				: input.kind === "release"
-					? !this.validReleaseDecision(input)
-					: input.kind === "improvement"
-						? !this.validImprovementDecision(input)
-						: input.kind === "canary"
-							? !this.validCanaryDecision(input)
-							: input.kind !== "permission" || !this.validPermission(input)
+				: input.kind === "local_review"
+					? !this.validLocalReview(input)
+					: input.kind === "release"
+						? !this.validReleaseDecision(input)
+						: input.kind === "improvement"
+							? !this.validImprovementDecision(input)
+							: input.kind === "canary"
+								? !this.validCanaryDecision(input)
+								: input.kind !== "permission" || !this.validPermission(input)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -2080,6 +3011,25 @@ export class FactoryStore {
 				),
 		);
 	}
+	private validLocalReview(
+		input: Extract<DecisionInput, { kind: "local_review" }>,
+	): boolean {
+		const packet = this.getReviewPacket(input.payload.packetId);
+		const task = packet && this.getTask(packet.taskId);
+		return Boolean(
+			input.requester.role === "coordinator" &&
+				!input.scope.jobId &&
+				!input.scope.repoId &&
+				!input.checkpointId &&
+				task?.id === input.scope.taskId &&
+				task.projectId === input.scope.projectId &&
+				packet?.recipe &&
+				packet.version === input.payload.packetVersion &&
+				candidateSetDigest(packet.candidateSet) ===
+					input.payload.candidateSetDigest &&
+				this.isCurrentReviewPacket(packet),
+		);
+	}
 	private validReleaseDecision(
 		input: Extract<DecisionInput, { kind: "release" }>,
 	): boolean {
@@ -2090,6 +3040,7 @@ export class FactoryStore {
 			input.requester.role === "coordinator" &&
 				task &&
 				packet &&
+				!packet.recipe &&
 				!input.scope.jobId &&
 				!input.scope.repoId &&
 				!input.checkpointId &&
@@ -2121,9 +3072,252 @@ export class FactoryStore {
 	}
 	openDecision(input: DecisionInput, now = Date.now()): DecisionRequest {
 		return this.db
-			.transaction(() => this.insertDecision(input, now))
+			.transaction(() => {
+				if (input.kind === "improvement") {
+					const prior = this.decisions().find(
+						(request) =>
+							request.kind === "improvement" &&
+							request.payload.proposalId === input.payload.proposalId &&
+							request.payload.proposalVersion === input.payload.proposalVersion,
+					);
+					if (prior) return prior;
+				}
+				return this.insertDecision(input, now);
+			})
 			.immediate();
 	}
+	openOperatorQuestion(
+		input: OperatorQuestion,
+		actor: AuthenticatedActor,
+		now: number,
+	): DecisionRequest {
+		return this.db
+			.transaction(() => {
+				const task = this.getTask(input.taskId);
+				if (!task || actor.role !== "operator")
+					throw new Error("Unknown task or actor");
+				const prior = this.db
+					.query<{ request: string }, [string, string]>(
+						"SELECT request FROM manager_questions WHERE actor=? AND submission=?",
+					)
+					.get(actor.id, input.submissionId);
+				if (prior) {
+					const request = this.getDecision(prior.request);
+					if (
+						!request ||
+						request.scope.taskId !== input.taskId ||
+						request.kind !== "clarification" ||
+						request.thread?.origin.kind !== "operator" ||
+						request.assignee !== input.target ||
+						request.payload.questions[0]?.text !== input.question
+					)
+						throw new Error("Submission ID was used for another question");
+					return request;
+				}
+				const request = this.insertDecision(
+					{
+						kind: "clarification",
+						payload: { questions: [{ id: "operator", text: input.question }] },
+						requester: actor,
+						assignee: input.target,
+						reason: "Operator question",
+						scope: { projectId: task.projectId, taskId: task.id },
+						expiresAt: now + 86_400_000,
+					},
+					now,
+				);
+				const threaded: DecisionRequest = {
+					...request,
+					thread: {
+						origin: { kind: "operator", requester: actor },
+						stage: input.target,
+						turns: [],
+					},
+				};
+				this.saveDecision(threaded);
+				this.db.run("INSERT INTO manager_questions VALUES (?,?,?)", [
+					actor.id,
+					input.submissionId,
+					request.requestId,
+				]);
+				return threaded;
+			})
+			.immediate();
+	}
+
+	/** Called inside the winning coordinator turn's transaction. */
+	routeManagerDecision(
+		requestId: string,
+		version: number,
+		operatorId: string,
+		now: number,
+		reply: {
+			answers?: Record<string, string>;
+			escalation?: ManagerEscalation;
+			reason: string;
+		},
+	): void {
+		const request = this.getDecision(requestId);
+		if (
+			request?.kind !== "clarification" ||
+			!request.thread ||
+			request.status !== "pending" ||
+			request.version !== version ||
+			now >= request.expiresAt ||
+			request.thread.stage === "operator"
+		)
+			return;
+		const role = request.thread.stage;
+		const actor = { role, id: `${role}:${request.scope.projectId}` };
+		const thread = {
+			...request.thread,
+			turns: [...request.thread.turns, { role, reason: reply.reason }],
+		};
+		if (
+			reply.answers &&
+			validAnswers(request.payload.questions, reply.answers)
+		) {
+			this.saveDecision({ ...request, thread });
+			this.applyDecision(
+				{
+					requestId,
+					version,
+					scope: request.scope,
+					decision: { action: "answer", answers: reply.answers },
+				},
+				actor,
+				now,
+				true,
+			);
+			return;
+		}
+		if (thread.origin.kind === "operator") {
+			this.saveDecision({
+				...request,
+				thread,
+				status: "cancelled",
+				version: version + 1,
+				reason: reply.reason,
+			});
+			this.event(
+				now,
+				request.scope,
+				"manager.unanswered",
+				"Manager could not answer the operator question",
+			);
+			return;
+		}
+		const stage =
+			role === "project-manager" && reply.escalation
+				? "first-mate"
+				: "operator";
+		this.saveDecision({
+			...request,
+			reason: reply.reason,
+			assignee: stage === "operator" ? operatorId : stage,
+			requester: actor,
+			version: version + 1,
+			thread: {
+				...thread,
+				stage,
+				escalation: reply.escalation ?? thread.escalation,
+			},
+		});
+		this.event(
+			now,
+			request.scope,
+			"decision.routed",
+			stage === "operator"
+				? "Workflow clarification needs an operator answer"
+				: "Clarification routed to First Mate",
+		);
+	}
+
+	private retryEligible(job: FactoryJob): boolean {
+		const task = this.linkedTask(job.key);
+		return Boolean(
+			job.closed &&
+				job.state === "failed" &&
+				(job.retryCount ?? 0) < (job.retryCeiling ?? 0) &&
+				task?.state === "failed" &&
+				!task.repoPlan,
+		);
+	}
+
+	requestManagedRetry(
+		key: RepoRunKey,
+		version: number,
+		role: ManagerRole,
+		operatorId: string,
+		reason: string,
+		now: number,
+	): void {
+		const job = this.getJob(key);
+		if (
+			!job ||
+			version !== job.version ||
+			!this.retryEligible(job) ||
+			this.decisions().some(
+				(request) =>
+					request.retryVersion === version && sameScope(request.scope, key),
+			)
+		)
+			return;
+		const request = this.insertDecision(
+			{
+				kind: "permission",
+				payload: { operation: "add_one_retry", scope: { jobId: key.jobId } },
+				requester: { role, id: `${role}:${key.projectId}` },
+				assignee: operatorId,
+				scope: key,
+				reason,
+				expiresAt: now + 86_400_000,
+			},
+			now,
+		);
+		this.saveDecision({ ...request, retryVersion: version });
+	}
+
+	private enqueueManagedRetry(
+		request: DecisionRequest,
+		job: FactoryJob | undefined,
+		now: number,
+	): void {
+		if (
+			!job ||
+			job.version !== request.retryVersion ||
+			!this.retryEligible(job) ||
+			!job.options
+		)
+			throw new Error("Retry approval is no longer eligible");
+		const task = this.linkedTask(job.key);
+		if (!task) throw new Error("Retry task is not enrolled");
+		const key = { ...job.key, jobId: randomUUID() };
+		this.saveJob({
+			key,
+			options: job.options,
+			title: job.title,
+			configFingerprint: job.configFingerprint,
+			runId: randomUUID(),
+			version: 0,
+			state: "queued",
+			retryOf: job.key.jobId,
+			retryCount: (job.retryCount ?? 0) + 1,
+		});
+		this.db.run("UPDATE task_jobs SET job=? WHERE job=? AND task=?", [
+			key.jobId,
+			job.key.jobId,
+			task.id,
+		]);
+		this.syncTask(key, "queued", now);
+		this.event(
+			now,
+			key,
+			"retry.queued",
+			"Operator approval queued one fresh attempt",
+		);
+	}
+
 	getDecision(id: string): DecisionRequest | undefined {
 		return decode(
 			this.db
@@ -2148,13 +3342,50 @@ export class FactoryStore {
 		actor: AuthenticatedActor,
 		now: number,
 	): DecisionRequest {
+		return this.applyDecision(input, actor, now, false);
+	}
+	resolveVerifiedLocalReview(
+		input: DecisionResolution,
+		actor: AuthenticatedActor,
+		now: number,
+		packetId: string,
+	): DecisionRequest {
+		return this.applyDecision(input, actor, now, false, packetId);
+	}
+	resolveVerifiedResourceDecision(
+		input: DecisionResolution,
+		actor: AuthenticatedActor,
+		now: number,
+	): DecisionRequest {
+		return this.applyDecision(
+			input,
+			actor,
+			now,
+			false,
+			undefined,
+			input.requestId,
+		);
+	}
+	private applyDecision(
+		input: DecisionResolution,
+		actor: AuthenticatedActor,
+		now: number,
+		routed: boolean,
+		verifiedPacketId?: string,
+		verifiedResourceRequest?: string,
+	): DecisionRequest {
 		return this.db
 			.transaction(() => {
 				const request = this.getDecision(input.requestId);
 				if (
 					!request ||
-					actor.role !== "operator" ||
-					actor.id !== request.assignee ||
+					(routed
+						? request.kind !== "clarification" ||
+							request.thread?.stage !== actor.role ||
+							request.assignee !== actor.role
+						: actor.role !== "operator" ||
+							actor.id !== request.assignee ||
+							Boolean(request.thread && request.thread.stage !== "operator")) ||
 					!sameScope(input.scope, request.scope) ||
 					now >= request.expiresAt
 				)
@@ -2177,6 +3408,12 @@ export class FactoryStore {
 							: decision?.action !== "approve" && decision?.action !== "deny"
 				)
 					throw new Error("Invalid decision transition");
+				if (
+					request.kind === "local_review" &&
+					(verifiedPacketId !== request.payload.packetId ||
+						!this.validLocalReview(request))
+				)
+					throw new Error("Stale or unverified local review packet");
 				if (
 					request.kind === "release" &&
 					decision.action === "approve" &&
@@ -2275,6 +3512,24 @@ export class FactoryStore {
 				this.saveDecision(result);
 				if (request.kind === "improvement" && normalized.action === "approve")
 					this.enqueueImprovementTask(result, now);
+				if (
+					result.kind === "canary" &&
+					normalized.action === "approve" &&
+					this.resourceDecision(result.requestId)
+				) {
+					if (verifiedResourceRequest !== result.requestId)
+						throw new Error(
+							"Resource decision requires local revision verification",
+						);
+					this.useLocalResourceGrant(result, now);
+				}
+				if (
+					request.kind === "permission" &&
+					request.payload.operation === "add_one_retry" &&
+					request.retryVersion !== undefined &&
+					normalized.action === "approve"
+				)
+					this.enqueueManagedRetry(request, job, now);
 				this.event(
 					now,
 					request.scope,

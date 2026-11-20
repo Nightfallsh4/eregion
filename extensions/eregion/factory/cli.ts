@@ -5,6 +5,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
 	type Decision,
 	type EnrolledRepo,
+	type LocalResourceEnrollment,
+	FACTORY_PLANNER_GUIDANCE,
+	type Task,
 	type FactoryJob,
 	type DecisionScope,
 	type RepoRunKey,
@@ -30,6 +33,7 @@ import { assertPrivate, FactoryStore } from "./store.js";
 import {
 	loadProjectRegistry,
 	type ProjectRegistry,
+	recipeBinding,
 	SourceRegistry,
 } from "./projects.js";
 import { createTaskService, sourceRoutingDigest } from "./tasks.js";
@@ -42,6 +46,22 @@ import {
 	selectFactoryWorkflow,
 } from "./workflow-policy.js";
 import { ManagerService } from "./managers.js";
+import { createManagementRuntime } from "./management-runtime.js";
+import { createRepoPlanService } from "./repo-plan.js";
+import { createLocalReviewService } from "./local-review.js";
+import { createIntegrationRunner } from "./integration-runner.js";
+import { factoryDoctor, factoryImagePresent } from "./doctor.js";
+import {
+	createResourceOverlays,
+	readOverlayContent,
+} from "./resource-overlays.js";
+import {
+	createFactoryModelProvider,
+	managementCapability as resolveManagementCapability,
+	parseManagementConfig,
+	type ManagementCapability,
+	type ManagementConfig,
+} from "./model-provider.js";
 import { isCommitSha } from "./forge.js";
 import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 import { startDashboard } from "./http.js";
@@ -54,6 +74,7 @@ import { ReleaseService } from "./release.js";
 import {
 	createImprovementService,
 	DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS,
+	requestImprovement,
 	type ImprovementServiceOptions,
 } from "./improvement.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
@@ -75,8 +96,15 @@ export interface FactoryConfig {
 	dashboard?: { secret: string; port: number };
 	ingress?: { sources: SourceRegistry; port: number };
 	release?: { targets: ForgeTarget[]; credentialsFile: string };
+	/** Owner-enrolled loopback transport for coordinator management turns. */
+	management?: ManagementConfig;
+	/** The visible management mode for this coordinator composition. */
+	managementCapability?: ManagementCapability;
 	/** Operator-owned allow-list; the improvement agent cannot alter it. */
-	improvement?: { allowedResources: ReadonlyMap<string, readonly string[]> };
+	improvement?: {
+		allowedResources: ReadonlyMap<string, readonly string[]>;
+		localResources?: LocalResourceEnrollment[];
+	};
 }
 function text(value: unknown, label: string, max: number): string {
 	if (
@@ -217,6 +245,12 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			);
 		repos = input.repos.map(enrollment);
 	}
+	const management =
+		input.management === undefined
+			? undefined
+			: parseManagementConfig(input.management);
+	if (management && !projectRegistry)
+		throw new Error("Management requires a project registry");
 	const config: FactoryConfig = {
 		stateDir: safeMountPath(
 			text(
@@ -237,6 +271,11 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 				? undefined
 				: text(input.model, "pinned provider/model", 512),
 		projectRegistry,
+		management,
+		managementCapability: resolveManagementCapability(
+			management,
+			Boolean(projectRegistry),
+		),
 		dashboard:
 			input.dashboard === undefined
 				? undefined
@@ -275,6 +314,20 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			);
 		identities.add(key);
 	}
+	for (const charter of projectRegistry?.projects.values() ?? []) {
+		if (
+			charter.integrationRecipes?.some((recipe) =>
+				recipe.repoIds.some(
+					(id) => !identities.has(JSON.stringify([charter.id, id])),
+				),
+			)
+		)
+			throw new Error(
+				"Integration recipe repository is not enrolled for execution",
+			);
+		if (charter.integrationRecipes?.length && !management)
+			throw new Error("Integration recipes require enrolled management");
+	}
 	const dirs = [
 		config.stateDir,
 		...enrolled.flatMap(({ clonePath, workspaceRoot }) => [
@@ -294,6 +347,15 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 		assertPrivate(repo.clonePath, "directory");
 		assertPrivate(repo.workspaceRoot, "directory");
 	}
+	if (
+		(config.dashboard || input.ingress !== undefined) &&
+		dirs.some(
+			(root) => resolve(path) === root || resolve(path).startsWith(`${root}/`),
+		)
+	)
+		throw new Error(
+			"Config with operator or source secrets must be outside worker and state roots",
+		);
 	if (input.ingress !== undefined) {
 		const { sources: entries, port = 4319 } = record(input.ingress);
 		if (
@@ -307,13 +369,6 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			throw new Error(
 				"Ingress requires a charter and a separate loopback port",
 			);
-		if (
-			dirs.some(
-				(root) =>
-					resolve(path) === root || resolve(path).startsWith(`${root}/`),
-			)
-		)
-			throw new Error("Ingress config must be outside worker and state roots");
 		const sources = new SourceRegistry(projectRegistry, entries);
 		if (
 			sources
@@ -328,8 +383,13 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 	}
 	if (input.release !== undefined)
 		config.release = releaseEnrollment(input.release, config);
-	if (input.improvement !== undefined)
+	if (input.improvement !== undefined) {
+		if (!config.management?.models.improvement)
+			throw new Error(
+				"Improvement configuration requires an enrolled improvement model",
+			);
 		config.improvement = improvementEnrollment(input.improvement, config);
+	}
 	return config;
 }
 
@@ -341,7 +401,8 @@ function improvementEnrollment(
 		throw new Error(
 			"Improvement review requires a charter and authenticated dashboard",
 		);
-	const resources = record(record(value).resources);
+	const input = record(value);
+	const resources = record(input.resources);
 	const allowedResources = new Map<string, readonly string[]>();
 	for (const [projectId, value] of Object.entries(resources)) {
 		if (
@@ -352,7 +413,10 @@ function improvementEnrollment(
 			value.some(
 				(resource) =>
 					typeof resource !== "string" ||
-					!/^(?:prompts|workflows)\/[a-zA-Z0-9_./-]{1,240}$/.test(resource),
+					!/^(?:prompts|workflows)\/[a-zA-Z0-9_./-]{1,240}$/.test(resource) ||
+					resource
+						.split("/")
+						.some((part) => !part || part === "." || part === ".."),
 			)
 		)
 			throw new Error("Invalid improvement resource allow-list");
@@ -360,7 +424,42 @@ function improvementEnrollment(
 	}
 	if (!allowedResources.size)
 		throw new Error("Improvement review needs an allow-list");
-	return { allowedResources };
+	const localResources = input.localResources ?? [];
+	if (!Array.isArray(localResources) || localResources.length > 20)
+		throw new Error("Invalid local planner resource enrollment");
+	const targets = new Set<string>();
+	const enrolledRepos = config.repos ?? [config.repo];
+	const enrollments = localResources.map(
+		(value: unknown): LocalResourceEnrollment => {
+			const entry = record(value);
+			const ownerProjectId = component(entry.ownerProjectId);
+			const targetProjectId = component(entry.targetProjectId);
+			const resourceId = entry.resourceId;
+			const minimumSample = entry.minimumSample;
+			const target = config.projectRegistry?.project(targetProjectId);
+			if (
+				resourceId !== FACTORY_PLANNER_GUIDANCE ||
+				!allowedResources.get(ownerProjectId)?.includes(resourceId) ||
+				enrolledRepos.filter((repo) => repo.projectId === ownerProjectId)
+					.length !== 1 ||
+				!enrolledRepos.some((repo) => repo.projectId === targetProjectId) ||
+				!target?.workflows.some((workflow) =>
+					["pbt", "pbt-simple", "pbt-interactive"].includes(workflow),
+				) ||
+				targets.has(targetProjectId) ||
+				typeof minimumSample !== "number" ||
+				!Number.isSafeInteger(minimumSample) ||
+				minimumSample < 10 ||
+				minimumSample > 10_000
+			)
+				throw new Error(
+					"Local resources require supported planner guidance, an enrolled owner repo, a unique PBT project and at least ten samples",
+				);
+			targets.add(targetProjectId);
+			return { ownerProjectId, targetProjectId, resourceId, minimumSample };
+		},
+	);
+	return { allowedResources, localResources: enrollments };
 }
 
 function allowsScope(config: FactoryConfig, scope: DecisionScope): boolean {
@@ -370,6 +469,65 @@ function allowsScope(config: FactoryConfig, scope: DecisionScope): boolean {
 		(repo) =>
 			repo.projectId === scope.projectId &&
 			(!scope.repoId || repo.repoId === scope.repoId),
+	);
+}
+
+function allowsRepo(
+	config: FactoryConfig,
+	projectId: string,
+	repoId: string,
+): boolean {
+	return (config.repos ?? [config.repo]).some(
+		(repo) => repo.projectId === projectId && repo.repoId === repoId,
+	);
+}
+
+function localReviewService(
+	config: FactoryConfig,
+	store: FactoryStore,
+	worktrees = new WorktreeProvisioner(),
+	signal?: AbortSignal,
+) {
+	const registry = config.projectRegistry;
+	if (!registry) return undefined;
+	return createLocalReviewService({
+		store,
+		registry,
+		worktrees,
+		repos: config.repos ?? [config.repo],
+		run: createIntegrationRunner(config.sandbox, store.stateDir),
+		operatorId: config.operatorId,
+		capacity: 2,
+		signal,
+	});
+}
+
+function resourceService(
+	config: FactoryConfig,
+	store: FactoryStore,
+	worktrees: WorktreeProvisioner,
+	candidates = localReviewService(config, store, worktrees),
+) {
+	const enrollments = config.improvement?.localResources;
+	return enrollments?.length && candidates
+		? createResourceOverlays({
+				store,
+				worktrees,
+				candidates,
+				enrollments,
+				repos: config.repos ?? [config.repo],
+				operatorId: config.operatorId,
+			})
+		: undefined;
+}
+
+function currentPlan(registry: ProjectRegistry, task: Task): boolean {
+	if (!task.recipe) return false;
+	const recipe = registry.recipe(task.projectId, task.recipe.id);
+	return Boolean(
+		recipe &&
+			recipeBinding(recipe).digest === task.recipe.digest &&
+			registry.project(task.projectId)?.version === task.charterVersion,
 	);
 }
 
@@ -465,6 +623,7 @@ interface CoordinatorOptions {
 	readOutcome?: typeof recoverOutcome;
 	now?: () => number;
 	capacity?: number;
+	canStart?: (job: FactoryJob) => boolean;
 }
 
 interface FactoryRuntimeOptions {
@@ -600,6 +759,17 @@ export class FactoryCoordinator {
 						outcome,
 						now,
 						this.config.operatorId,
+						{
+							routeClarification: Boolean(this.config.management),
+							retryCeiling:
+								this.config.management &&
+								this.config.projectRegistry
+									?.project(running.key.projectId)
+									?.actions.includes("add_one_retry")
+									? this.config.projectRegistry.project(running.key.projectId)
+											?.retryCeiling
+									: undefined,
+						},
 					);
 				} catch (error) {
 					if (outcome?.status !== "paused") throw error;
@@ -620,7 +790,9 @@ export class FactoryCoordinator {
 				);
 			}
 		}
-		const job = this.store.dispatchableJobs().find(ownsJob);
+		const job = this.store
+			.dispatchableJobs()
+			.find((job) => ownsJob(job) && this.options.canStart?.(job) !== false);
 		if (!job) return;
 		try {
 			await this.sandbox.verify();
@@ -633,6 +805,9 @@ export class FactoryCoordinator {
 			now,
 			this.owner,
 			this.options.capacity,
+			this.config.improvement?.localResources?.find(
+				(entry) => entry.targetProjectId === job.key.projectId,
+			)?.resourceId,
 		);
 		if (!lease) return;
 		let worker: string | undefined;
@@ -651,6 +826,11 @@ export class FactoryCoordinator {
 			this.store.setWorkspace(lease, workspace);
 			const input = invocationFor(this.store.getJob(lease.key));
 			if (!input) throw new Error("Job invocation has not been pinned");
+			if (input.options.resourceOverlay)
+				input.resourceGuidance = readOverlayContent(
+					this.store.stateDir,
+					input.options.resourceOverlay,
+				);
 			const identity = this.sandbox.identity(lease);
 			this.store.setWorker(lease, identity);
 			worker = identity;
@@ -681,6 +861,7 @@ export class FactoryCoordinator {
 }
 
 const routes: Record<string, string[]> = {
+	doctor: [],
 	serve: [],
 	submit: ["project", "title", "request"],
 	status: [],
@@ -695,7 +876,7 @@ export async function runFactoryCli(
 	const [route, ...args] = argv[0] === "--" ? argv.slice(1) : argv;
 	if (!Object.hasOwn(routes, route))
 		throw new Error(
-			"Usage: factory <serve|submit|status|cancel|resolve> [--config FILE]",
+			"Usage: factory <doctor|serve|submit|status|cancel|resolve> [--config FILE]",
 		);
 	const flags = new Map<string, string>();
 	for (let index = 0; index < args.length; index += 2) {
@@ -706,7 +887,7 @@ export async function runFactoryCli(
 			flags.has(name) ||
 			(name !== "config" &&
 				!routes[route].includes(name) &&
-				!(route === "submit" && ["source", "workflow"].includes(name)))
+				!(route === "submit" && ["source", "workflow", "repos"].includes(name)))
 		)
 			throw new Error("Invalid factory arguments");
 		flags.set(name, args[index + 1]);
@@ -718,6 +899,10 @@ export async function runFactoryCli(
 			process.env.EREGION_FACTORY_CONFIG ??
 			join(homedir(), ".config/eregion-factory/config.json"),
 	);
+	if (route === "doctor") {
+		output(JSON.stringify(await factoryDoctor(config), null, 2));
+		return;
+	}
 	const store = FactoryStore.open(config.stateDir);
 	try {
 		const actor = { id: config.operatorId, role: "operator" } as const;
@@ -728,6 +913,11 @@ export async function runFactoryCli(
 				const title = text(flags.get("title"), "title", 256);
 				const request = text(flags.get("request"), "request", 24_000);
 				const workflow = flags.get("workflow");
+				const repoIds = flags.get("repos")?.split(",");
+				if (repoIds && !config.projectRegistry)
+					throw new Error(
+						"Repository hints require an enrolled project registry",
+					);
 				if (
 					workflow !== undefined &&
 					(!config.projectRegistry || !isFactoryWorkflow(workflow))
@@ -737,10 +927,13 @@ export async function runFactoryCli(
 					const task = createTaskService({
 						store,
 						registry: config.projectRegistry,
+						allowsRepo: (projectId, repoId) =>
+							allowsRepo(config, projectId, repoId),
 					}).submitTask({
 						projectId: project,
 						title,
 						request,
+						repoIds,
 						workflow: isFactoryWorkflow(workflow) ? workflow : undefined,
 						source: {
 							kind: "cli",
@@ -748,9 +941,16 @@ export async function runFactoryCli(
 								flags.get("source") ??
 								createHash("sha256")
 									.update(
-										workflow
-											? `${project}\0${title}\0${request}\0${workflow}`
-											: `${project}\0${title}\0${request}`,
+										[
+											project,
+											title,
+											request,
+											...(repoIds
+												? [workflow ?? "", ...[...repoIds].sort()]
+												: workflow
+													? [workflow]
+													: []),
+										].join("\0"),
 									)
 									.digest("hex"),
 						},
@@ -821,14 +1021,15 @@ export async function runFactoryCli(
 				);
 				break;
 			case "cancel": {
-				const job = store
+				const jobs = store
 					.jobs()
-					.find(
+					.filter(
 						(job) =>
 							allowsScope(config, job.key) &&
-							job.key.taskId === flags.get("task"),
+							job.key.taskId === flags.get("task") &&
+							!job.closed,
 					);
-				if (job) store.cancelJob(job.key, now);
+				if (jobs.length) for (const job of jobs) store.cancelJob(job.key, now);
 				else {
 					const task = store.getTask(flags.get("task") ?? "");
 					if (
@@ -848,6 +1049,36 @@ export async function runFactoryCli(
 				if (!/^[1-9][0-9]*$/.test(version))
 					throw new Error("Invalid displayed version");
 				const decision = privateJson(flags.get("decision") ?? "") as Decision;
+				const request = store.getDecision(flags.get("request") ?? "");
+				let verifiedPacketId: string | undefined;
+				if (
+					request?.kind === "local_review" &&
+					allowsScope(config, request.scope) &&
+					request.assignee === actor.id
+				) {
+					const local = localReviewService(config, store);
+					if (!local) throw new Error("Local review is disabled");
+					await local.validateApproval(request);
+					verifiedPacketId = request.payload.packetId;
+				}
+				let verifiedResource = false;
+				if (
+					request?.kind === "canary" &&
+					decision.action === "approve" &&
+					store.resourceDecision(request.requestId) &&
+					request.assignee === actor.id &&
+					allowsScope(config, request.scope)
+				) {
+					const resources = resourceService(
+						config,
+						store,
+						new WorktreeProvisioner(),
+					);
+					if (!resources)
+						throw new Error("Local resource activation is disabled");
+					await resources.validateApproval(request);
+					verifiedResource = true;
+				}
 				const resolved = resolveOperatorDecision(
 					store,
 					flags.get("request") ?? "",
@@ -855,7 +1086,10 @@ export async function runFactoryCli(
 					decision,
 					actor,
 					(scope) => allowsScope(config, scope),
-					now,
+					Date.now(),
+					"cli",
+					verifiedPacketId,
+					verifiedResource,
 				);
 				output(
 					JSON.stringify({
@@ -881,8 +1115,36 @@ async function serve(
 	output: (line: string) => void,
 	runtime: FactoryRuntimeOptions,
 ): Promise<void> {
-	const worktrees = runtime.worktrees ?? new WorktreeProvisioner();
-	const capacity = config.projectRegistry ? 2 : 1;
+	if (!runtime.createSandbox && !(await factoryImagePresent(config)))
+		throw new Error(
+			"Pinned local worker image was not found; run factory doctor (images are never pulled)",
+		);
+	const broker = new WorktreeProvisioner();
+	const worktrees = runtime.worktrees ?? broker;
+	const registry = config.projectRegistry;
+	const capacity = registry ? 2 : 1;
+	const controller = new AbortController();
+	const modelProvider = config.management
+		? createFactoryModelProvider(config.management)
+		: undefined;
+	const localReview = localReviewService(
+		config,
+		store,
+		broker,
+		controller.signal,
+	);
+	const resources = resourceService(config, store, broker, localReview);
+	await resources?.initialise();
+	const management =
+		registry &&
+		modelProvider &&
+		createManagementRuntime({
+			store,
+			registry,
+			provider: modelProvider,
+			operatorId: config.operatorId,
+			signal: controller.signal,
+		});
 	const workers = (config.repos ?? [config.repo]).map((repo) => {
 		const workerConfig = { ...config, repo };
 		const sandbox =
@@ -894,12 +1156,66 @@ async function serve(
 			sandbox,
 			service: new FactoryCoordinator(store, workerConfig, worktrees, sandbox, {
 				capacity,
+				canStart: management
+					? (job) => {
+							const task = store.getTask(job.key.taskId);
+							return (
+								!task ||
+								(task.repoPlan && registry
+									? currentPlan(registry, task)
+									: management.ready(task))
+							);
+						}
+					: undefined,
 			}),
 		};
 	});
 	await Promise.all(workers.map(({ sandbox }) => sandbox.verify()));
-	const registry = config.projectRegistry;
-	const tasks = registry && createTaskService({ store, registry });
+	const tasks =
+		registry &&
+		createTaskService({
+			store,
+			registry,
+			allowsRepo: (projectId, repoId) => allowsRepo(config, projectId, repoId),
+		});
+	const repoPlans =
+		registry &&
+		createRepoPlanService({
+			store,
+			registry,
+			prepareJob: (projectId, repoId, request, hint) => {
+				const charter = registry.project(projectId);
+				const worker = workers.find(
+					({ repo }) => repo.projectId === projectId && repo.repoId === repoId,
+				);
+				if (!worker || !charter?.actions.includes("create-branch")) return null;
+				const target = {
+					projectId,
+					charterVersion: charter.version,
+					workflow: hint,
+				} as Task;
+				const workflow = selectFactoryWorkflow(
+					target,
+					charter,
+					defaultTriage(target, charter),
+				);
+				if (
+					typeof workflow !== "string" ||
+					(isDesignWorkflow(workflow) && !config.dashboard)
+				)
+					return null;
+				return {
+					repoId,
+					configFingerprint: worker.fingerprint,
+					options: {
+						request,
+						workflow,
+						qualityProfile: worker.repo.qualityProfile,
+						model: config.model,
+					},
+				};
+			},
+		});
 	const managers =
 		registry &&
 		new ManagerService({
@@ -917,17 +1233,36 @@ async function serve(
 			store,
 			registry,
 			capacity,
-			triage: (task) => managers.triageTask(task.id),
+			triage: management?.triage ?? ((task) => managers.triageTask(task.id)),
+			triageReady: management?.ready,
+			recommendedProject: () => management?.recommendation()?.projectId,
+			attachPlan: (task, proposal) => {
+				if (!repoPlans || !management)
+					throw new Error("Local repository planning is disabled");
+				repoPlans.attachRepoPlan(
+					task.id,
+					proposal.plan,
+					{ role: "project-manager", id: `project-manager:${task.projectId}` },
+					proposal.recipeId,
+				);
+			},
 			prepareJob: (task, proposal) => {
 				const charter = registry.project(task.projectId);
 				const enrolled = workers.filter(
 					({ repo }) =>
 						repo.projectId === task.projectId &&
-						charter?.repos.some(({ id }) => id === repo.repoId),
+						charter?.repos.some(({ id }) => id === repo.repoId) &&
+						(!task.repoIds || task.repoIds.includes(repo.repoId)),
 				);
 				if (!charter?.actions.includes("create-branch") || !proposal)
 					return null;
-				const workflow = selectFactoryWorkflow(task, charter, proposal);
+				const workflow = selectFactoryWorkflow(
+					task.charterVersion === 0 && task.source.kind === "improvement"
+						? { ...task, charterVersion: charter.version }
+						: task,
+					charter,
+					proposal,
+				);
 				if (
 					typeof workflow !== "string" ||
 					(isDesignWorkflow(workflow) && !config.dashboard)
@@ -1000,15 +1335,67 @@ async function serve(
 				operatorId: config.operatorId,
 			});
 		})();
+	const improvementProvider =
+		runtime.improvementProvider ??
+		(modelProvider
+			? async (context: Parameters<ImprovementServiceOptions["provider"]>[0]) =>
+					modelProvider.complete(
+						"improvement",
+						{
+							...context,
+							replyFormat:
+								"Return [] or an array containing one object with targetResource, observedPattern, supportingSummaryIds (use summaryId), predictedBenefit, risk, measure, and rollbackStrategy.",
+						},
+						(input) => {
+							if (!Array.isArray(input) || input.length > 20)
+								throw new Error("Invalid improvement model reply");
+							return input.map((candidate) => {
+								const value = record(candidate);
+								if (
+									!Array.isArray(value.supportingSummaryIds) ||
+									value.supportingSummaryIds.length > 20
+								)
+									throw new Error("Invalid improvement model reply");
+								return {
+									targetResource: text(
+										value.targetResource,
+										"improvement target resource",
+										1_024,
+									),
+									observedPattern: text(
+										value.observedPattern,
+										"improvement observation",
+										1_024,
+									),
+									supportingSummaryIds: value.supportingSummaryIds.map((id) =>
+										text(id, "improvement summary ID", 256),
+									),
+									predictedBenefit: text(
+										value.predictedBenefit,
+										"improvement predicted benefit",
+										1_024,
+									),
+									risk: text(value.risk, "improvement risk", 1_024),
+									measure: text(value.measure, "improvement measure", 1_024),
+									rollbackStrategy: text(
+										value.rollbackStrategy,
+										"improvement rollback strategy",
+										1_024,
+									),
+								};
+							});
+						},
+						controller.signal,
+					)
+			: undefined);
 	const improvement =
-		config.improvement && runtime.improvementProvider
+		config.improvement && improvementProvider
 			? createImprovementService({
 					store,
-					provider: runtime.improvementProvider,
+					provider: improvementProvider,
 					allowedResources: config.improvement.allowedResources,
 				})
 			: undefined;
-	const controller = new AbortController();
 	const stop = () => controller.abort();
 	process.on("SIGINT", stop);
 	process.on("SIGTERM", stop);
@@ -1016,6 +1403,14 @@ async function serve(
 	runtime.signal?.addEventListener("abort", stop, { once: true });
 	let dashboard: ReturnType<typeof startDashboard> | undefined;
 	let ingress: ReturnType<typeof startIngress> | undefined;
+	const managementTurns = new Set<Promise<void>>();
+	const verifications = new Map<string, Promise<void>>();
+	const lastVerificationCheck = new Map<string, number>();
+	let nextVerification = 0;
+	let improvementTurn: Promise<unknown> | undefined;
+	let resourceTurn: Promise<void> | undefined;
+	let nextResourceCheck = 0;
+	let nextImprovementInbox = 0;
 	try {
 		if (config.ingress && tasks) {
 			ingress = startIngress(
@@ -1031,6 +1426,17 @@ async function serve(
 						secret: config.dashboard.secret,
 						store,
 						tasks,
+						registry,
+						management,
+						localReview,
+						resources,
+						resourceEnrollments: config.improvement?.localResources,
+						capabilities: {
+							management: config.managementCapability ?? "disabled",
+							improvement: improvement ? "model-backed" : "disabled",
+							ingress: config.ingress ? "enabled" : "disabled",
+							release: release ? "enabled" : "disabled",
+						},
 						sources: config.ingress?.sources,
 						release,
 						actor: { id: config.operatorId, role: "operator" },
@@ -1044,8 +1450,10 @@ async function serve(
 				? `Factory coordinator started; dashboard at http://127.0.0.1:${dashboard.port}`
 				: "Factory coordinator started",
 		);
+		output(
+			`Factory management: ${config.managementCapability ?? "disabled"}; improvement: ${improvement ? "model-backed" : "disabled"}`,
+		);
 		let nextSweep = 0;
-		let nextImprovementReview = 0;
 		while (!controller.signal.aborted) {
 			try {
 				const now = Date.now();
@@ -1071,13 +1479,113 @@ async function serve(
 					if (report.pressure)
 						output("Factory retention quota exceeded; protected files kept");
 				}
-				if (improvement && now >= nextImprovementReview) {
-					nextImprovementReview = now + DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS;
-					const proposals = await improvement.runImprovementReview(now);
-					if (proposals.length)
-						output(
-							`Factory improvement review recorded ${proposals.length} proposal(s)`,
+				if (improvement && !improvementTurn) {
+					const claim = store.claimImprovementReview(
+						now,
+						DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS,
+					);
+					if (claim)
+						improvementTurn = improvement
+							.runImprovementReview(now)
+							.then((proposals) => {
+								store.finishImprovementReview(claim, Date.now(), true);
+								if (proposals.length)
+									output(
+										`Factory improvement review recorded ${proposals.length} proposal(s)`,
+									);
+							})
+							.catch(() => {
+								store.finishImprovementReview(claim, Date.now(), false);
+								if (!controller.signal.aborted)
+									output("Factory improvement review failed; backing off");
+							})
+							.finally(() => {
+								improvementTurn = undefined;
+							});
+				}
+				if (improvement && now >= nextImprovementInbox) {
+					nextImprovementInbox = now + 1_000;
+					for (const proposal of store.improvementProposals()) {
+						if (
+							config.improvement?.allowedResources
+								.get(proposal.projectId)
+								?.includes(proposal.targetResource)
+						)
+							requestImprovement(
+								store,
+								proposal.proposalId,
+								{ role: "operator", id: config.operatorId },
+								now,
+							);
+					}
+				}
+				if (resources && !resourceTurn && now >= nextResourceCheck) {
+					nextResourceCheck = now + 2_000;
+					resourceTurn = resources
+						.tick(now)
+						.catch(() => output("Factory local resource review failed"))
+						.finally(() => {
+							resourceTurn = undefined;
+						});
+				}
+				// Admissions use only settled model turns; worker polling never waits for the model.
+				if (management) {
+					const pending = management
+						.tick(now)
+						.catch(() => {
+							if (!controller.signal.aborted)
+								output("Factory management tick failed");
+						})
+						.finally(() => managementTurns.delete(pending));
+					managementTurns.add(pending);
+				}
+				if (localReview && registry && now >= nextVerification) {
+					nextVerification = now + 2_000;
+					// Auditing settled packets must not starve newly completed candidates.
+					const candidates = store
+						.tasks()
+						.filter(({ recipe }) => recipe)
+						.sort(
+							(a, b) =>
+								(lastVerificationCheck.get(a.id) ?? 0) -
+								(lastVerificationCheck.get(b.id) ?? 0),
 						);
+					for (const task of candidates) {
+						if (verifications.has(task.id)) continue;
+						if (
+							!currentPlan(registry, task) &&
+							(task.state === "queued" || task.state === "running")
+						) {
+							store.blockVerification(
+								task.id,
+								"Enrolled integration recipe or project charter changed",
+								now,
+							);
+							continue;
+						}
+						if (
+							verifications.size >= 2 ||
+							!["blocked", "review-ready"].includes(task.state) ||
+							!store
+								.jobsForTask(task.id)
+								.every(({ state, closed }) => state === "completed" && closed)
+						)
+							continue;
+						lastVerificationCheck.set(task.id, now);
+						verifications.set(
+							task.id,
+							localReview
+								.verifyLocalTask(task.id)
+								.then((packet) => {
+									if (packet) localReview.requestLocalReview(packet.packetId);
+								})
+								.catch(() => {
+									if (!controller.signal.aborted)
+										output("Factory local review validation failed");
+								})
+								.finally(() => verifications.delete(task.id)),
+						);
+					}
 				}
 				await scheduler?.tickScheduler(now);
 				// Wait for every tick, even if one worker reports an error.
@@ -1094,8 +1602,15 @@ async function serve(
 			);
 		}
 	} finally {
+		stop();
 		ingress?.stop(true);
 		dashboard?.stop(true);
+		await Promise.allSettled([
+			...managementTurns,
+			...verifications.values(),
+			improvementTurn,
+			resourceTurn,
+		]);
 		runtime.signal?.removeEventListener("abort", stop);
 		process.off("SIGINT", stop);
 		process.off("SIGTERM", stop);

@@ -31,6 +31,67 @@ export type AuthenticatedActor = {
 	id: string;
 	role: "operator" | "coordinator" | "first-mate" | "project-manager";
 };
+export type ManagerRole = "first-mate" | "project-manager";
+export interface OperatorQuestion {
+	taskId: TaskId;
+	target: ManagerRole;
+	question: string;
+	submissionId: string;
+}
+export interface PortfolioRecommendation {
+	projectId: ProjectId;
+	reason: string;
+}
+export interface ManagerEscalation {
+	proposal: string;
+	unresolvedQuestionIds: string[];
+	options: string[];
+	recommendation: string;
+	costOfWaiting: string;
+}
+export interface DecisionThread {
+	origin: {
+		kind: "workflow" | "operator";
+		requester: AuthenticatedActor;
+		checkpointId?: CheckpointId;
+	};
+	stage: ManagerRole | "operator";
+	turns: { role: ManagerRole; reason: string }[];
+	escalation?: ManagerEscalation;
+}
+export const FACTORY_PLANNER_GUIDANCE = "prompts/factory-planner-guidance.md";
+export interface LocalResourceEnrollment {
+	ownerProjectId: ProjectId;
+	resourceId: string;
+	targetProjectId: ProjectId;
+	minimumSample: number;
+}
+export interface ResourceOverlay {
+	targetProjectId: ProjectId;
+	resourceId: string;
+	revision: string;
+	digest: string;
+}
+export interface LocalResourceState {
+	ownerProjectId: ProjectId;
+	ownerRepoId: RepoId;
+	knownGood: ResourceOverlay;
+	active: ResourceOverlay;
+	canaryId?: CanaryId;
+}
+export interface LocalCanaryPreparation {
+	preparedAt: number;
+	expected: LocalResourceState;
+	candidate: ResourceOverlay;
+	job: RepoRunKey;
+	cohort: string;
+	baseline: {
+		passed: number;
+		failed: number;
+		medianDurationMs: number;
+		escalations: number;
+	};
+}
 export interface FactoryQuestion {
 	id: string;
 	text: string;
@@ -57,13 +118,26 @@ export type DecisionPayload =
 	| {
 			kind: "canary";
 			payload: {
-				operation: "activate_factory_resource" | "restore_factory_resource";
+				operation:
+					| "activate_factory_resource"
+					| "restore_factory_resource"
+					| "promote_factory_resource";
+				digest?: string;
+				canaryId?: CanaryId;
 				resourceId: string;
 				revision: string;
 				knownGoodRevision: string;
 				minimumSample: number;
 				targetMetric: string;
 				baseline: { passed: number; failed: number };
+			};
+	  }
+	| {
+			kind: "local_review";
+			payload: {
+				packetId: PacketId;
+				packetVersion: number;
+				candidateSetDigest: string;
 			};
 	  }
 	| {
@@ -99,6 +173,9 @@ export type DecisionRequest = DecisionInput & {
 	version: number;
 	status: "pending" | "resolved" | "cancelled";
 	resolution?: { actor: AuthenticatedActor; decision: Decision };
+	thread?: DecisionThread;
+	/** Coordinator-pinned failed attempt; never taken from a browser decision. */
+	retryVersion?: number;
 };
 export interface FactoryEvent {
 	cursor: number;
@@ -126,6 +203,8 @@ export interface PinnedPbtOptions {
 	workflow?: FactoryWorkflowId;
 	qualityProfile: QualityConfig;
 	model?: string;
+	resourceOverlay?: ResourceOverlay;
+	resourceCanaryId?: CanaryId;
 }
 export interface FactoryCheckpoint {
 	id: CheckpointId;
@@ -157,6 +236,7 @@ export interface FactoryWorkflowInvocation {
 	reviewerCandidate?: () => ReviewerCandidate;
 	/** Trusted runtime entry point, never read from an invocation file. */
 	phaseEntrypoint: string;
+	plannerGuidance?: string;
 }
 export interface CheckpointResponse {
 	key: RepoRunKey;
@@ -173,6 +253,7 @@ export interface WorkerInvocation {
 	response?: CheckpointResponse;
 	priorResponses?: CheckpointResponse[];
 	designResponse?: DesignResponse;
+	resourceGuidance?: string;
 }
 export type WorkerOutcome =
 	| { status: "completed"; reviewCommitSha?: string }
@@ -223,6 +304,20 @@ export type TaskState =
 export interface ProjectRepoRegistration {
 	id: RepoId;
 }
+export interface IntegrationRecipeConfig {
+	id: string;
+	version: number;
+	repoIds: RepoId[];
+	scenario: string;
+	executable: string;
+	args: string[];
+	timeoutMs: number;
+}
+export interface RecipeBinding {
+	id: string;
+	version: number;
+	digest: string;
+}
 export interface ProjectCharter {
 	id: ProjectId;
 	productContext: string;
@@ -234,6 +329,9 @@ export interface ProjectCharter {
 	/** Explicit source IDs permitted to create unattended work for this project. */
 	sources?: string[];
 	externalBacklogLimit?: number;
+	/** Maximum fresh retry jobs; disabled unless explicitly pinned. */
+	retryCeiling?: number;
+	integrationRecipes?: IntegrationRecipeConfig[];
 }
 export interface OperatorIntent {
 	version: number;
@@ -304,6 +402,7 @@ export interface TaskSubmission {
 	title: string;
 	request: string;
 	source: TaskSource;
+	repoIds?: RepoId[];
 	workflow?: FactoryWorkflowId;
 	priority?: number;
 }
@@ -315,6 +414,7 @@ export interface RepoJobPlan {
 	repoId: RepoId;
 	request: string;
 	dependsOn: RepoId[];
+	workflow?: FactoryWorkflowId;
 }
 export interface RepoPlan {
 	jobs: RepoJobPlan[];
@@ -328,6 +428,7 @@ export interface Task {
 	source: TaskSource;
 	workflow?: FactoryWorkflowId;
 	priority?: number;
+	repoIds?: RepoId[];
 	state: TaskState;
 	createdAt: number;
 	version: number;
@@ -346,6 +447,8 @@ export interface Task {
 	};
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
+	recipe?: RecipeBinding;
+	blocker?: string;
 	waitingReason?: "triage" | "capacity" | "decision" | "blocker";
 }
 export type ParentTask = Task & { repoPlan: RepoPlan };
@@ -381,6 +484,12 @@ export interface Canary {
 	state: CanaryState;
 	startedAt: number;
 	stoppedAt?: number;
+	cohort?: string;
+	digest?: string;
+	baselineMedianDurationMs?: number;
+	baselineEscalations?: number;
+	medianDurationMs?: number;
+	escalations?: number;
 }
 export interface CanaryResult {
 	canaryId: CanaryId;
@@ -407,6 +516,7 @@ export interface VerificationEvidence {
 		visualArtifactId?: number;
 	};
 	artifactIds: number[];
+	exitCode?: number;
 }
 export interface ReviewPacket {
 	packetId: PacketId;
@@ -420,6 +530,7 @@ export interface ReviewPacket {
 	rolloutNotes: string[];
 	recoveryNotes: string[];
 	createdAt: number;
+	recipe?: RecipeBinding;
 }
 export interface DispatchSummary {
 	dispatched: Task[];
@@ -456,6 +567,9 @@ export interface FactoryJob extends JobLease {
 	closed?: boolean;
 	recoveryHold?: boolean;
 	configFingerprint?: string;
+	retryCeiling?: number;
+	retryCount?: number;
+	retryOf?: JobId;
 }
 
 export function sameScope(a: DecisionScope, b: DecisionScope): boolean {

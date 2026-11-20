@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import type {
+	IntegrationRecipeConfig,
+	RecipeBinding,
 	OperatorIntent,
 	ProjectCharter,
 	ProjectId,
@@ -41,6 +44,57 @@ function limit(value: unknown, cap: number, label: string): number {
 	return result;
 }
 
+function recipes(
+	value: unknown,
+	repos: string[],
+): IntegrationRecipeConfig[] | undefined {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value) || !value.length || value.length > 20)
+		throw new Error("Invalid integration recipes");
+	const ids = new Set<string>();
+	return value.map((item) => {
+		const raw = record(item);
+		const id = text(raw.id, "recipe ID", 100);
+		const repoIds = strings(raw.repoIds, "recipe repositories");
+		const executable = text(raw.executable, "recipe executable", 256);
+		if (
+			!identifier.test(id) ||
+			ids.has(id) ||
+			typeof raw.version !== "number" ||
+			!Number.isSafeInteger(raw.version) ||
+			raw.version <= 0 ||
+			repoIds.length < 2 ||
+			repoIds.length > 20 ||
+			new Set(repoIds).size !== repoIds.length ||
+			repoIds.some((repoId) => !repos.includes(repoId)) ||
+			!/^\/opt\/eregion\/factory-agent\/bin\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$/.test(
+				executable,
+			) ||
+			!Array.isArray(raw.args) ||
+			raw.args.length > 32
+		)
+			throw new Error("Invalid or out-of-scope integration recipe");
+		ids.add(id);
+		return {
+			id,
+			version: raw.version,
+			repoIds: repoIds.sort(),
+			scenario: text(raw.scenario, "integration scenario"),
+			executable,
+			args: raw.args.map((arg) => text(arg, "recipe argument", 1024)),
+			timeoutMs: limit(raw.timeoutMs, 3_600_000, "integration timeout"),
+		};
+	});
+}
+
+export function recipeBinding(recipe: IntegrationRecipeConfig): RecipeBinding {
+	return {
+		id: recipe.id,
+		version: recipe.version,
+		digest: createHash("sha256").update(JSON.stringify(recipe)).digest("hex"),
+	};
+}
+
 function charter(value: unknown): ProjectCharter {
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		throw new Error("Invalid project charter");
@@ -80,6 +134,14 @@ function charter(value: unknown): ProjectCharter {
 	return {
 		id,
 		sources,
+		integrationRecipes: recipes(
+			input.integrationRecipes,
+			repos.map(({ id }) => id),
+		),
+		retryCeiling:
+			input.retryCeiling === undefined
+				? undefined
+				: limit(input.retryCeiling, 3, "retry ceiling"),
 		externalBacklogLimit: limit(
 			input.externalBacklogLimit,
 			PROJECT_BACKLOG_CAP,
@@ -143,6 +205,15 @@ export class ProjectRegistry {
 
 	project(id: string): ProjectCharter | undefined {
 		return this.projects.get(id);
+	}
+
+	recipe(
+		projectId: ProjectId,
+		id: string,
+	): IntegrationRecipeConfig | undefined {
+		return this.project(projectId)?.integrationRecipes?.find(
+			(recipe) => recipe.id === id,
+		);
 	}
 
 	allowsRepo(projectId: ProjectId, repoId: string): boolean {

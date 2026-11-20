@@ -6,7 +6,11 @@ import type {
 	RepoRunKey,
 	TaskId,
 } from "./contracts.js";
-import type { ProjectRegistry } from "./projects.js";
+import { recipeBinding, type ProjectRegistry } from "./projects.js";
+import {
+	isFactoryWorkflow,
+	type FactoryWorkflowId,
+} from "./workflow-policy.js";
 import type { FactoryStore, TaskJobSpec } from "./store.js";
 
 function text(value: unknown, label: string, maximum: number): string {
@@ -48,7 +52,7 @@ function validateAcceptance(
 	};
 }
 
-function validatePlan(
+export function validatePlan(
 	plan: RepoPlan,
 	permitted: ReadonlySet<string>,
 ): RepoPlan {
@@ -67,10 +71,13 @@ function validatePlan(
 		);
 		if (new Set(dependsOn).size !== dependsOn.length || dependsOn.includes(id))
 			throw new Error("Invalid repository dependency");
+		if (job.workflow !== undefined && !isFactoryWorkflow(job.workflow))
+			throw new Error("Unknown repository workflow");
 		return {
 			repoId: id,
 			request: text(job.request, "repository request", 24_000),
 			dependsOn,
+			workflow: job.workflow,
 		};
 	});
 	const ids = new Set(jobs.map((job) => job.repoId));
@@ -99,7 +106,12 @@ function validatePlan(
 export interface RepoPlanServiceOptions {
 	store: FactoryStore;
 	registry: ProjectRegistry;
-	prepareJob: (repoId: string, request: string) => TaskJobSpec | null;
+	prepareJob: (
+		projectId: string,
+		repoId: string,
+		request: string,
+		workflow?: FactoryWorkflowId,
+	) => TaskJobSpec | null;
 	now?: () => number;
 }
 
@@ -110,13 +122,18 @@ export class RepoPlanService {
 		taskId: TaskId,
 		plan: RepoPlan,
 		actor: AuthenticatedActor,
+		recipeId?: string,
 	): ParentTask {
 		if (actor.role !== "project-manager")
 			throw new Error("Only the Project Manager may attach a repository plan");
 		const task = this.options.store.getTask(taskId);
 		if (!task) throw new Error("Unknown task");
 		const charter = this.options.registry.project(task.projectId);
-		if (!charter || charter.version !== task.charterVersion)
+		if (
+			!charter ||
+			(charter.version !== task.charterVersion &&
+				task.source.kind !== "improvement")
+		)
 			throw new Error("Project charter changed before repository planning");
 		const normalized = validatePlan(
 			plan,
@@ -128,8 +145,34 @@ export class RepoPlanService {
 			)
 		)
 			throw new Error("Repository is outside the project charter");
+		const recipe = recipeId
+			? this.options.registry.recipe(task.projectId, recipeId)
+			: undefined;
+		if (
+			recipeId &&
+			(!recipe ||
+				actor.id !== `project-manager:${task.projectId}` ||
+				normalized.acceptance.scenario !== recipe.scenario ||
+				recipe.repoIds.length !== normalized.jobs.length ||
+				normalized.jobs.some(({ repoId }) => !recipe.repoIds.includes(repoId)))
+		)
+			throw new Error(
+				"Repository plan lacks a matching enrolled integration recipe",
+			);
+		if (
+			task.repoIds &&
+			normalized.jobs.some(({ repoId }) => !task.repoIds?.includes(repoId))
+		)
+			throw new Error("Repository plan exceeds the task's repo hints");
 		const specs = normalized.jobs.map((job) => {
-			const spec = this.options.prepareJob(job.repoId, job.request);
+			if (job.workflow && task.workflow && job.workflow !== task.workflow)
+				throw new Error("Repository workflow conflicts with task hint");
+			const spec = this.options.prepareJob(
+				task.projectId,
+				job.repoId,
+				job.request,
+				job.workflow ?? task.workflow,
+			);
 			if (!spec || spec.repoId !== job.repoId)
 				throw new Error("Repository is not currently enrolled for execution");
 			return spec;
@@ -139,6 +182,8 @@ export class RepoPlanService {
 			normalized,
 			specs,
 			(this.options.now ?? Date.now)(),
+			recipe && recipeBinding(recipe),
+			charter.version,
 		);
 	}
 

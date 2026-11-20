@@ -9,12 +9,14 @@ import type {
 	Task,
 	TaskId,
 } from "./contracts.js";
+import type { FactoryModelProvider, ModelRole } from "./model-provider.js";
 import type { ProjectRegistry } from "./projects.js";
-import type { RepoPlanService } from "./repo-plan.js";
+import { validatePlan, type RepoPlanService } from "./repo-plan.js";
 import type { FactoryStore } from "./store.js";
 import { selectFactoryWorkflow, type TaskClass } from "./workflow-policy.js";
 
 export type TriageProposal =
+	| { kind: "repo_plan"; plan: RepoPlan; recipeId: string }
 	| { kind: "dispatch"; workflow: string; executor?: string }
 	| {
 			kind: "dispatch";
@@ -39,7 +41,13 @@ export interface ManagerContext {
 	role: "project-manager" | "first-mate";
 	task: Pick<
 		Task,
-		"id" | "projectId" | "title" | "request" | "charterVersion" | "workflow"
+		| "id"
+		| "projectId"
+		| "title"
+		| "request"
+		| "charterVersion"
+		| "workflow"
+		| "repoIds"
 	>;
 	project?: {
 		id: string;
@@ -47,6 +55,8 @@ export interface ManagerContext {
 		goals: string[];
 		workflows: string[];
 		actions: string[];
+		repoIds?: string[];
+		recipes?: { id: string; repoIds: string[]; scenario: string }[];
 	};
 	intent?: {
 		version: number;
@@ -57,6 +67,125 @@ export interface ManagerContext {
 export type ManagerProvider = (
 	context: ManagerContext,
 ) => Promise<TriageProposal | ManagerRecommendation>;
+
+function replyText(value: unknown, label: string, max = 8_192): string {
+	if (
+		typeof value !== "string" ||
+		!value.trim() ||
+		value.length > max ||
+		value.includes("\0")
+	)
+		throw new Error(`Invalid ${label}`);
+	return value;
+}
+
+function replyRecord(value: unknown): Record<string, unknown> {
+	if (!value || typeof value !== "object" || Array.isArray(value))
+		throw new Error("Invalid manager reply");
+	return value as Record<string, unknown>;
+}
+
+function optionalText(value: unknown, label: string): string | undefined {
+	return value === undefined ? undefined : replyText(value, label);
+}
+
+function optionalBoolean(value: unknown, label: string): boolean | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "boolean") throw new Error(`Invalid ${label}`);
+	return value;
+}
+
+/** Strictly narrow untrusted coordinator output before a manager sees it. */
+export function validateModelManagerReply(
+	role: Exclude<ModelRole, "improvement">,
+	value: unknown,
+	permittedRepos: string[] = [],
+): TriageProposal | ManagerRecommendation {
+	const reply = replyRecord(value);
+	const kind = replyText(reply.kind, "manager reply kind", 40);
+	if (role === "project-manager") {
+		if (kind === "repo_plan")
+			return {
+				kind,
+				plan: validatePlan(reply.plan as RepoPlan, new Set(permittedRepos)),
+				recipeId: replyText(reply.recipeId, "recipe ID", 100),
+			};
+		if (kind === "dispatch") {
+			const workflow = optionalText(reply.workflow, "workflow");
+			if (workflow)
+				return {
+					kind,
+					workflow,
+					executor: optionalText(reply.executor, "executor"),
+				};
+			const taskClass = reply.taskClass;
+			if (
+				taskClass === "focused" ||
+				taskClass === "independent-tests" ||
+				taskClass === "independent-review"
+			)
+				return {
+					kind,
+					taskClass,
+					interactive: optionalBoolean(reply.interactive, "interactive"),
+					preview: optionalBoolean(reply.preview, "preview"),
+					executor: optionalText(reply.executor, "executor"),
+				};
+			throw new Error("Project Manager dispatch requires an enrolled workflow");
+		}
+		if (kind === "answer")
+			return { kind, answer: replyText(reply.answer, "answer") };
+		if (kind === "escalate")
+			return { kind, reason: replyText(reply.reason, "escalation reason") };
+		if (kind === "block")
+			return { kind, reason: replyText(reply.reason, "block reason") };
+		throw new Error("Invalid Project Manager reply kind");
+	}
+	if (kind === "answer")
+		return { kind, answer: replyText(reply.answer, "answer") };
+	if (kind === "block")
+		return { kind, reason: replyText(reply.reason, "block reason") };
+	if (
+		kind === "escalate" &&
+		Array.isArray(reply.options) &&
+		reply.options.length > 0 &&
+		reply.options.length <= 20
+	)
+		return {
+			kind,
+			options: reply.options.map((option) =>
+				replyText(option, "option", 1_024),
+			),
+			recommendation: replyText(reply.recommendation, "recommendation"),
+			costOfWaiting: replyText(reply.costOfWaiting, "cost of waiting"),
+		};
+	throw new Error("Invalid First Mate reply");
+}
+
+/** Build the stock provider from the owner-enrolled transport, never task text. */
+export function createModelBackedManagerProvider(
+	provider: FactoryModelProvider,
+	signal?: AbortSignal,
+): ManagerProvider {
+	return async (context) =>
+		provider.complete(
+			context.role,
+			{
+				...context,
+				replyFormat:
+					context.role === "project-manager"
+						? '{"kind":"dispatch","workflow":"<enrolled workflow>"}, {"kind":"block","reason":"<reason>"}, or for a multi-repo task with an enrolled recipe {"kind":"repo_plan","recipeId":"<enrolled recipe>","plan":{"jobs":[{"repoId":"…","request":"…","dependsOn":[],"workflow":"<optional enrolled workflow>"}],"acceptance":{"scenario":"<enrolled scenario>","repoIds":["…"]}}}'
+						: '{"kind":"answer","answer":"<answer>"}, {"kind":"block","reason":"<reason>"}, or {"kind":"escalate","options":["<option>"],"recommendation":"<option>","costOfWaiting":"<cost>"}',
+			},
+			(input) =>
+				validateModelManagerReply(
+					context.role,
+					input,
+					context.project?.repoIds,
+				),
+			signal,
+		);
+}
 export interface ManagerServiceOptions {
 	store: FactoryStore;
 	registry: ProjectRegistry;
@@ -82,12 +211,30 @@ export class ManagerService {
 				goals: charter.goals,
 				workflows: charter.workflows,
 				actions: charter.actions,
+				repoIds:
+					"sourceId" in task.source
+						? [task.source.repoId]
+						: (task.repoIds ?? charter.repos.map(({ id }) => id)),
+				recipes:
+					"sourceId" in task.source
+						? undefined
+						: charter.integrationRecipes?.map(({ id, repoIds, scenario }) => ({
+								id,
+								repoIds,
+								scenario,
+							})),
 			},
 		});
 		if (!this.isTriageProposal(proposal))
 			throw new Error("Invalid Project Manager proposal");
 		if (proposal.kind === "dispatch") {
-			const selected = selectFactoryWorkflow(task, charter, proposal);
+			const selected = selectFactoryWorkflow(
+				task.charterVersion === 0 && task.source.kind === "improvement"
+					? { ...task, charterVersion: charter.version }
+					: task,
+				charter,
+				proposal,
+			);
 			if (typeof selected !== "string") throw new Error(selected.reason);
 		}
 		return proposal;
@@ -193,13 +340,14 @@ export class ManagerService {
 			request: task.request,
 			charterVersion: task.charterVersion,
 			workflow: task.workflow,
+			repoIds: task.repoIds,
 		};
 	}
 	private isTriageProposal(value: unknown): value is TriageProposal {
 		return Boolean(
 			value &&
 				typeof value === "object" &&
-				["dispatch", "answer", "escalate", "block"].includes(
+				["dispatch", "repo_plan", "answer", "escalate", "block"].includes(
 					(value as { kind?: string }).kind ?? "",
 				),
 		);

@@ -158,6 +158,37 @@ test("priority_update_selects_next_project_without_interrupting_a_worker", async
 	expect(f.store.getTask(gamma.id)?.state).toBe("running");
 });
 
+test("first_mate_recommends_project_but_cannot_override_operator_or_fairness", async () => {
+	const f = fixture();
+	const alpha = submit(f, "alpha", "recommended");
+	const beta = submit(f, "beta", "operator-priority");
+	const gamma = submit(f, "gamma", "equal");
+	f.registry.updateIntent({
+		...f.registry.intent,
+		version: 2,
+		priorities: { alpha: 1, beta: 2, gamma: 1 },
+	});
+	const scheduler = createScheduler({
+		store: f.store,
+		registry: f.registry,
+		capacity: 1,
+		recommendedProject: () => "alpha",
+		async dispatch(task) {
+			f.dispatched.push(task.id);
+		},
+	});
+	await scheduler.tickScheduler(200);
+	expect(f.dispatched).toEqual([beta.id]);
+	f.store.setTaskState(beta.id, "completed", 201);
+	await scheduler.tickScheduler(202);
+	expect(f.dispatched).toEqual([beta.id, alpha.id]);
+	f.store.setTaskState(alpha.id, "completed", 203);
+	const nextAlpha = submit(f, "alpha", "newer");
+	await scheduler.tickScheduler(204);
+	expect(f.dispatched).toEqual([beta.id, alpha.id, gamma.id]);
+	expect(f.store.getTask(nextAlpha.id)?.state).toBe("queued");
+});
+
 test("revoked_enrollment_blocks_reserved_but_unstarted_job_after_restart", async () => {
 	const f = fixture();
 	const task = submit(f, "alpha", "alpha-revoked");

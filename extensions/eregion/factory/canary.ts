@@ -3,6 +3,8 @@ import type {
 	Canary,
 	CanaryResult,
 	DecisionRequest,
+	JobId,
+	LocalResourceState,
 	RequestId,
 } from "./contracts.js";
 import type { FactoryStore } from "./store.js";
@@ -87,8 +89,47 @@ export class CanaryService {
 			startedAt: this.now(),
 		});
 	}
+	recordJobOutcome(
+		canaryId: string,
+		jobId: JobId,
+		passed: boolean,
+		durationMs: number,
+	): CanaryResult {
+		return this.options.store.recordLocalCanaryOutcome(
+			canaryId,
+			jobId,
+			passed,
+			durationMs,
+		);
+	}
+	/** Return the activation/restoration applied atomically while recording the operator decision. */
+	applyApprovedResourceDecision(
+		requestId: RequestId,
+	): Canary | LocalResourceState {
+		const { store, operatorId } = this.options;
+		const request = store.getDecision(requestId);
+		if (
+			!store.resourceDecision(requestId) ||
+			request?.kind !== "canary" ||
+			request.resolution?.actor.id !== operatorId ||
+			request.resolution.actor.role !== "operator" ||
+			request.resolution.decision.action !== "approve"
+		)
+			throw new Error("A verified local resource approval is required");
+		const result =
+			request.payload.operation === "activate_factory_resource"
+				? store.canaries().find((canary) => canary.requestId === requestId)
+				: store.localResource(
+						request.scope.projectId,
+						request.payload.resourceId,
+					);
+		if (!result) throw new Error("Resource approval has not been applied");
+		return result;
+	}
 	recordOutcome(canaryId: string, passed: boolean): Canary {
 		const canary = this.require(canaryId);
+		if (canary.cohort)
+			throw new Error("Local samples require a pinned terminal job");
 		if (canary.state === "regressed" || canary.state === "stopped")
 			throw new Error("Stopped canary cannot admit further outcomes");
 		return this.options.store.saveCanary({
@@ -101,6 +142,14 @@ export class CanaryService {
 	}
 	evaluateCanary(canaryId: string, now: number): CanaryResult {
 		const canary = this.require(canaryId);
+		if (canary.cohort)
+			return {
+				canaryId,
+				state: canary.state,
+				samples: canary.samples,
+				rollbackRevision:
+					canary.state === "regressed" ? canary.knownGoodRevision : undefined,
+			};
 		const count = canary.samples.passed + canary.samples.failed;
 		let state = canary.state;
 		if (state === "sampling" || state === "inconclusive") {

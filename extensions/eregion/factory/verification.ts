@@ -39,7 +39,7 @@ function sameRevisions(
 	return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function validEvidence(
+export function validEvidence(
 	evidence: VerificationEvidence,
 	candidateSet: CandidateRevision[],
 ): boolean {

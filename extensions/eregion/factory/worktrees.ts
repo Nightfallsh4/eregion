@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import {
 	lstatSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
@@ -8,7 +9,15 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { EnrolledRepo, RepoRunKey, WorktreeLease } from "./contracts.js";
+import type {
+	CandidateRevision,
+	EnrolledRepo,
+	FactoryJob,
+	RepoRunKey,
+	WorktreeLease,
+} from "./contracts.js";
+import { RUNS_DIR } from "../one-for-all/constants.js";
+import { isReviewWorkflow } from "./workflow-policy.js";
 import { readBoundedBytes } from "./files.js";
 import { UNTRACKED_CANDIDATE_FILES } from "./reviewer-candidate.js";
 
@@ -59,7 +68,7 @@ function readPointer(path: string): string {
 	return readFileSync(path, "utf8").trimEnd();
 }
 
-function gitEnvironment(): NodeJS.ProcessEnv {
+export function gitEnvironment(): NodeJS.ProcessEnv {
 	return {
 		PATH: process.env.PATH,
 		HOME: "/nonexistent",
@@ -67,6 +76,7 @@ function gitEnvironment(): NodeJS.ProcessEnv {
 		GIT_CONFIG_NOSYSTEM: "1",
 		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_TERMINAL_PROMPT: "0",
+		GIT_NO_REPLACE_OBJECTS: "1",
 		GIT_CONFIG_COUNT: "1",
 		GIT_CONFIG_KEY_0: "core.hooksPath",
 		GIT_CONFIG_VALUE_0: "/dev/null",
@@ -252,6 +262,177 @@ export class WorktreeProvisioner {
 		}
 		return common;
 	}
+	/** Use a fresh Git directory, never a checkout-controlled index or executable configuration. */
+	async snapshot(
+		job: FactoryJob,
+		repo: EnrolledRepo,
+		scratch: string,
+	): Promise<CandidateSnapshot> {
+		const workspace = job.workspace;
+		if (
+			!workspace ||
+			job.state !== "completed" ||
+			!job.closed ||
+			job.baseSha !== workspace.baseSha ||
+			(await this.resolveBase(repo)) !== workspace.baseSha
+		)
+			throw new Error("Completed job no longer matches the enrolled base");
+		const common = await this.validate(job.key, repo, workspace);
+		const branch = `refs/heads/${workspace.branch}`;
+		const head = async () =>
+			(
+				await this.git(repo, ["rev-parse", "--verify", `${branch}^{commit}`])
+			).trim();
+		const sourceHead = await head();
+		if (
+			!/^[a-f0-9]{40}$/.test(sourceHead) ||
+			!/^[a-f0-9]{40}$/.test(workspace.baseSha)
+		)
+			throw new Error("Unsupported candidate object format");
+		const gitDir = join(scratch, "git");
+		const checkout = join(scratch, "checkout");
+		mkdirSync(checkout, { mode: 0o700 });
+		await this.command(
+			"git",
+			["init", "--bare", "--template=", "--object-format=sha1", gitDir],
+			scratch,
+			gitEnvironment(),
+		);
+		const env = {
+			...gitEnvironment(),
+			GIT_ALTERNATE_OBJECT_DIRECTORIES: safeMountPath(join(common, "objects")),
+			GIT_ATTR_NOSYSTEM: "1",
+			GIT_AUTHOR_NAME: "Eregion Factory",
+			GIT_AUTHOR_EMAIL: "factory@localhost",
+			GIT_COMMITTER_NAME: "Eregion Factory",
+			GIT_COMMITTER_EMAIL: "factory@localhost",
+			GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
+			GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+		};
+		const git = (args: string[], worktree = workspace.path) =>
+			this.command(
+				"git",
+				[
+					"--git-dir",
+					gitDir,
+					"--work-tree",
+					worktree,
+					"-c",
+					"core.fsmonitor=false",
+					...args,
+				],
+				scratch,
+				env,
+			);
+		await git(["merge-base", "--is-ancestor", workspace.baseSha, sourceHead]);
+		await git(["read-tree", sourceHead]);
+		const excludes = [
+			`:(exclude,top)${RUNS_DIR}/**`,
+			":(exclude,top)acache/plans/**",
+		];
+		const entries = (
+			await git([
+				"ls-files",
+				"-z",
+				"--cached",
+				"--others",
+				"--exclude-standard",
+				"--",
+				".",
+				...excludes,
+			])
+		)
+			.split("\0")
+			.filter(Boolean);
+		if (entries.length > 10_000)
+			throw new Error("Candidate has too many files");
+		let bytes = 0;
+		for (const name of new Set(entries)) {
+			validateCandidatePath(name);
+			const absolute = join(workspace.path, name);
+			try {
+				const stat = lstatSync(absolute);
+				bytes += stat.size;
+				if (
+					!stat.isFile() ||
+					stat.nlink !== 1 ||
+					realpathSync(absolute) !== absolute ||
+					stat.size > 16 * 1024 * 1024 ||
+					bytes > 128 * 1024 * 1024
+				)
+					throw new Error("Unsafe or oversized candidate file");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
+		}
+		await git(["add", "-A", "--", ".", ...excludes]);
+		for (const entry of (await git(["ls-files", "--stage", "-z"]))
+			.split("\0")
+			.filter(Boolean)) {
+			const tab = entry.indexOf("\t");
+			if (
+				tab < 0 ||
+				!/^100(?:644|755) [a-f0-9]{40} 0$/.test(entry.slice(0, tab))
+			)
+				throw new Error("Unsupported candidate file mode");
+			validateCandidatePath(entry.slice(tab + 1));
+		}
+		const tree = (await git(["write-tree"])).trim();
+		const committedTree = (
+			await git(["rev-parse", `${sourceHead}^{tree}`])
+		).trim();
+		const review =
+			job.options?.workflow && isReviewWorkflow(job.options.workflow);
+		if (
+			review &&
+			(job.reviewCommitSha !== sourceHead || tree !== committedTree)
+		)
+			throw new Error("Independent review commit changed");
+		const candidate =
+			tree === committedTree
+				? sourceHead
+				: (
+						await git([
+							"commit-tree",
+							tree,
+							"-p",
+							sourceHead,
+							"-m",
+							`Local candidate for ${job.key.jobId}`,
+						])
+					).trim();
+		if (
+			!/^[a-f0-9]{40}$/.test(candidate) ||
+			(await head()) !== sourceHead ||
+			(await this.resolveBase(repo)) !== workspace.baseSha
+		)
+			throw new Error("Candidate refs changed during capture");
+		await git(["checkout-index", "--all"], checkout);
+		return {
+			revision: {
+				repoId: repo.repoId,
+				headSha: candidate,
+				baseSha: workspace.baseSha,
+			},
+			checkout,
+			changedPaths: (
+				await git([
+					"diff-tree",
+					"--no-renames",
+					"--no-commit-id",
+					"--name-only",
+					"-r",
+					"-z",
+					workspace.baseSha,
+					candidate,
+				])
+			)
+				.split("\0")
+				.filter(Boolean)
+				.map(validateCandidatePath),
+		};
+	}
+
 	/** Promote only the verified single commit, with a compare-and-swap on its assigned ref. */
 	async acceptReviewerCandidate(
 		job: RepoRunKey,
@@ -377,6 +558,37 @@ export class WorktreeProvisioner {
 		await this.validate(job, repo, expected, true);
 		return expected;
 	}
+}
+
+export interface CandidateSnapshot {
+	revision: CandidateRevision;
+	checkout: string;
+	changedPaths: string[];
+}
+
+function validateCandidatePath(name: string): string {
+	if (
+		name.length > 4096 ||
+		[...name].some(
+			(char) =>
+				char.charCodeAt(0) < 32 ||
+				char.charCodeAt(0) === 127 ||
+				char === "\ufffd",
+		) ||
+		name.startsWith(`${RUNS_DIR}/`) ||
+		name.startsWith("acache/plans/") ||
+		name
+			.split("/")
+			.some(
+				(part) =>
+					!part ||
+					part === "." ||
+					part === ".." ||
+					part.toLowerCase() === ".git",
+			)
+	)
+		throw new Error("Unsafe candidate path");
+	return name;
 }
 
 export function ensureWorktree(

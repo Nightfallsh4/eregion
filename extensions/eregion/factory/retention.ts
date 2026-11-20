@@ -1,4 +1,12 @@
-import { closeSync, constants, lstatSync, openSync, unlinkSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readSync,
+	unlinkSync,
+} from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import type { RepoRunKey } from "./contracts.js";
 import {
@@ -114,6 +122,62 @@ export function indexJobArtifacts(
 		if (artifact) artifacts.push(artifact);
 	}
 	return artifacts;
+}
+
+export function indexIntegrationLog(
+	store: FactoryStore,
+	key: RepoRunKey,
+	verificationId: string,
+): FactoryArtifact | undefined {
+	const job = store.getJob(key);
+	if (!job?.closed) return;
+	const locator = {
+		kind: "integration",
+		relativePath: "integration.log",
+		verificationId,
+	} as const;
+	return store.indexArtifact(
+		key,
+		locator,
+		inOwnedRoot(
+			store.artifactRoot(job, locator),
+			locator.relativePath,
+			observe,
+		),
+	);
+}
+
+export function readIntegrationLog(artifact: FactoryArtifact): string {
+	if (artifact.kind !== "integration")
+		throw new Error("Not recorded integration output");
+	return inOwnedRoot(artifact.root, artifact.relativePath, (file) => {
+		const fd = openSync(
+			file,
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+		try {
+			const stat = fstatSync(fd, { bigint: true });
+			if (
+				!stat.isFile() ||
+				stat.nlink !== 1n ||
+				stat.uid !== BigInt(process.getuid?.() ?? -1) ||
+				stat.size !== BigInt(artifact.bytes) ||
+				String(stat.dev) !== artifact.device ||
+				String(stat.ino) !== artifact.inode ||
+				artifact.bytes > 256 * 1024
+			)
+				throw new Error("Integration output identity changed");
+			const bytes = Buffer.alloc(artifact.bytes);
+			for (let offset = 0; offset < bytes.length; ) {
+				const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+				if (!count) throw new Error("Integration output changed while reading");
+				offset += count;
+			}
+			return bytes.toString("utf8");
+		} finally {
+			closeSync(fd);
+		}
+	});
 }
 
 function unlinkArtifact(

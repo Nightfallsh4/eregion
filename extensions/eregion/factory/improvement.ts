@@ -22,6 +22,7 @@ export interface AuthorisedRedactedExcerpt {
 export interface ImprovementReviewContext {
 	summaries: OutcomeSummary[];
 	authorisedExcerpts: AuthorisedRedactedExcerpt[];
+	allowedResources: readonly string[];
 }
 
 export interface ImprovementCandidate {
@@ -124,16 +125,21 @@ export class ImprovementService {
 			});
 			// A completed-only cohort cannot justify a change proposal. It remains
 			// visible in its summary, but is not translated into agent work.
-			const candidatesForReview = summaries.filter(
-				(summary) => summary.gateOutcomes.failed > 0,
-			);
+			const candidatesForReview = summaries
+				.filter((summary) => summary.gateOutcomes.failed > 0)
+				.sort((a, b) => b.gateOutcomes.failed - a.gateOutcomes.failed)
+				.slice(0, 15);
 			if (!candidatesForReview.length) continue;
 			const context: ImprovementReviewContext = {
-				summaries: candidatesForReview,
+				summaries: candidatesForReview.map((summary) => ({
+					...summary,
+					outcomeIds: [],
+				})),
+				allowedResources,
 				authorisedExcerpts: safeExcerpts(
 					this.options.authorisedExcerpts ?? [],
 					candidatesForReview,
-				),
+				).slice(0, 16),
 			};
 			const candidates = await this.options.provider(context);
 			if (!Array.isArray(candidates) || candidates.length > 20)

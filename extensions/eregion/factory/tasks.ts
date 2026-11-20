@@ -25,9 +25,11 @@ function text(value: unknown, label: string, max: number): string {
 function validate(
 	input: TaskSubmission,
 	registry: ProjectRegistry,
+	allowsRepo?: TaskServiceOptions["allowsRepo"],
 ): TaskSubmission {
 	const projectId = text(input?.projectId, "project ID", 100);
-	if (!registry.project(projectId)) throw new Error("Unknown project");
+	const charter = registry.project(projectId);
+	if (!charter) throw new Error("Unknown project");
 	const title = text(input.title, "task title", 256);
 	const request = text(input.request, "task request", 24_000);
 	if (
@@ -36,8 +38,31 @@ function validate(
 	)
 		throw new Error("Invalid task source");
 	const externalId = text(input.source.externalId, "source external ID", 256);
-	if (input.workflow !== undefined && !isFactoryWorkflow(input.workflow))
-		throw new Error("Unknown Pi factory workflow");
+	if (
+		input.workflow !== undefined &&
+		(!isFactoryWorkflow(input.workflow) ||
+			(!charter.workflows.includes(input.workflow) &&
+				!(
+					input.workflow === "pbt-interactive" &&
+					charter.workflows.includes("pbt")
+				)))
+	)
+		throw new Error("Workflow is not enrolled in this project");
+	const { repoIds } = input;
+	if (
+		repoIds !== undefined &&
+		(!Array.isArray(repoIds) ||
+			!repoIds.length ||
+			repoIds.length > 20 ||
+			new Set(repoIds).size !== repoIds.length ||
+			repoIds.some(
+				(id) =>
+					typeof id !== "string" ||
+					!registry.allowsRepo(projectId, id) ||
+					allowsRepo?.(projectId, id) === false,
+			))
+	)
+		throw new Error("Repository hint is not enrolled in this project");
 	if (
 		input.priority !== undefined &&
 		(!Number.isSafeInteger(input.priority) ||
@@ -51,6 +76,7 @@ function validate(
 		request,
 		source: { kind: input.source.kind, externalId },
 		priority: input.priority,
+		repoIds: repoIds && [...repoIds].sort(),
 		workflow: input.workflow,
 	};
 }
@@ -58,6 +84,7 @@ function validate(
 export interface TaskServiceOptions {
 	store: FactoryStore;
 	registry: ProjectRegistry;
+	allowsRepo?: (projectId: string, repoId: string) => boolean;
 	now?: () => number;
 }
 
@@ -126,7 +153,11 @@ export class TaskService {
 	}
 
 	submitTask(input: TaskSubmission): Task {
-		const submission = validate(input, this.options.registry);
+		const submission = validate(
+			input,
+			this.options.registry,
+			this.options.allowsRepo,
+		);
 		const charter = this.options.registry.project(submission.projectId);
 		if (!charter) throw new Error("Unknown project");
 		return this.options.store.submitTask(

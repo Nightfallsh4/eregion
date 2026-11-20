@@ -8,6 +8,12 @@ export type SchedulerOptions = {
 	registry: ProjectRegistry;
 	capacity?: number;
 	triage?: (task: Task) => Promise<TriageProposal>;
+	triageReady?: (task: Task) => boolean;
+	recommendedProject?: () => string | undefined;
+	attachPlan?: (
+		task: Task,
+		proposal: Extract<TriageProposal, { kind: "repo_plan" }>,
+	) => void;
 } & (
 	| { dispatch: (task: Task) => Promise<void>; prepareJob?: never }
 	| {
@@ -52,11 +58,19 @@ export class Scheduler {
 			if (triage)
 				for (const job of store.dispatchableJobs()) {
 					const task = store.getTask(job.key.taskId);
-					if (task && !task.repoPlan && !reserved.has(task.id))
+					if (
+						task &&
+						!task.repoPlan &&
+						!reserved.has(task.id) &&
+						this.options.triageReady?.(task) !== false
+					)
 						reserved.set(task.id, await decide(task));
 				}
 			store.revalidateTaskAdmissions(
-				(task) => prepareJob(task, reserved.get(task.id)),
+				(task) =>
+					this.options.triageReady?.(task) === false
+						? undefined
+						: prepareJob(task, reserved.get(task.id)),
 				now,
 			);
 		}
@@ -74,7 +88,38 @@ export class Scheduler {
 				store.sourceStatus(candidate.source.sourceId).paused
 			)
 				continue;
+			if (
+				!candidate.repoPlan &&
+				this.options.triageReady?.(candidate) === false
+			)
+				continue;
 			const proposal = candidate.repoPlan ? undefined : await decide(candidate);
+			if (proposal?.kind === "repo_plan") {
+				try {
+					if (!this.options.attachPlan)
+						throw new Error("No enrolled integration planning");
+					this.options.attachPlan(candidate, proposal);
+				} catch {
+					store.blockTaskBeforeAdmission(
+						candidate.id,
+						"Repository plan was rejected: check project scope, workflows, dependencies and the enrolled integration recipe",
+						now,
+					);
+					continue;
+				}
+			} else if (
+				proposal?.kind === "block" ||
+				(!candidate.repoPlan && (candidate.repoIds?.length ?? 0) > 1)
+			) {
+				store.blockTaskBeforeAdmission(
+					candidate.id,
+					proposal?.kind === "block"
+						? proposal.reason
+						: "Multiple repositories require a Project Manager plan and an enrolled integration recipe",
+					now,
+				);
+				continue;
+			}
 			const task = this.options.store.reserveTask(
 				candidate.id,
 				this.options.registry.intent.version,
@@ -113,6 +158,7 @@ export class Scheduler {
 
 	private eligible(): Task[] {
 		const admissions = this.options.store.projectAdmissions();
+		const recommendation = this.options.recommendedProject?.();
 		return this.options.store.tasks("queued").sort((a, b) => {
 			const externalA = "sourceId" in a.source;
 			const externalB = "sourceId" in b.source;
@@ -125,7 +171,17 @@ export class Scheduler {
 			}
 			const [projectA, taskA] = priority(a, this.options.registry);
 			const [projectB, taskB] = priority(b, this.options.registry);
-			return projectB - projectA || taskB - taskA || a.createdAt - b.createdAt;
+			return (
+				projectB - projectA ||
+				taskB - taskA ||
+				(recommendation
+					? (admissions.get(a.projectId) ?? 0) -
+						(admissions.get(b.projectId) ?? 0)
+					: 0) ||
+				Number(b.projectId === recommendation) -
+					Number(a.projectId === recommendation) ||
+				a.createdAt - b.createdAt
+			);
 		});
 	}
 }

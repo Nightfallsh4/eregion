@@ -291,6 +291,8 @@ visible and interruptible agent turn there rather than a background subagent.
 
 The pilot runs isolated Pi jobs from a private SQLite queue. A legacy `repo` enrollment uses one `pbt-interactive` slot; a chartered portfolio uses two slots and at most one active task per project. The factory does not start with Pi or change ordinary Pi approvals. The authenticated dashboard is optional and loopback-only. External sources and GitHub publishing or release are separate opt-ins.
 
+For a two-project dashboard pilot with local manager models, exact frontend/backend verification, and supervised improvement, follow the [local factory walkthrough](docs/factory-local-pilot.md). It includes a complete JSON example and a disposable Worktrunk/Podman smoke test.
+
 ### Register a fixture or project
 
 - Use Bun 1.4.0, Worktrunk with schema-2 JSON output, and local rootless Podman on Linux under a dedicated unprivileged owner. Prepare a **separate** factory clone with trusted local Git configuration, a separate empty workspace root, and a separate state directory. Use canonical absolute paths, with owner-only directories (`0700`) and config (`0600`). Do not enrol your operator checkout, put host credentials in the clone, or share the coordinator UID or runner socket. Worktrunk and Git hooks are disabled for provisioning; each job gets `factory/<jobId>` at its pinned base. The factory neither merges nor removes worktrees.
@@ -353,6 +355,7 @@ Add one enrollment and charter per project for this pilot. Task dispatch require
 
 ```bash
 export EREGION_FACTORY_CONFIG="$HOME/.config/eregion-factory/config.json"
+bun run factory -- doctor --config "$EREGION_FACTORY_CONFIG" # read-only preflight
 bun run factory -- serve --config "$EREGION_FACTORY_CONFIG"  # foreground, separate terminal
 bun run factory -- submit --project pilot --title 'Fixture change' --request 'Implement the fixture'
 bun run factory -- status

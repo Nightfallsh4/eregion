@@ -38,6 +38,7 @@ import {
 	isReviewWorkflow,
 } from "./workflow-policy.js";
 import { createReviewerCandidate } from "./reviewer-candidate.js";
+import { invocationGuidance } from "./resource-guidance.js";
 
 const stateLimit = 16 * 1024 * 1024;
 const token = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -311,6 +312,7 @@ async function dispatch(
 		model: `${model.provider}/${model.id}`,
 		response: input.response?.phase === "design" ? undefined : input.response,
 		phaseEntrypoint: runtime.phaseEntrypoint ?? phaseEntry,
+		plannerGuidance: invocationGuidance(input),
 	};
 	if (design) {
 		const result = await runFactoryDesign(input, {

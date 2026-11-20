@@ -67,7 +67,7 @@ export function processLiveness(identity?: ProcessIdentity): Liveness {
 
 export class BoundaryRejectedError extends Error {}
 
-interface BindMount {
+export interface BindMount {
 	Type: string;
 	Source: string;
 	Destination: string;
@@ -90,7 +90,10 @@ const podmanDefaultCapabilities = [
 	"CAP_SETUID",
 	"CAP_SYS_CHROOT",
 ];
-function droppedAllCapabilities(dropped: unknown, added: unknown): boolean {
+export function droppedAllCapabilities(
+	dropped: unknown,
+	added: unknown,
+): boolean {
 	if (!Array.isArray(dropped) || !Array.isArray(added) || added.length !== 0)
 		return false;
 	const names = new Set(
@@ -103,7 +106,7 @@ function droppedAllCapabilities(dropped: unknown, added: unknown): boolean {
 		podmanDefaultCapabilities.every((value) => names.has(value))
 	);
 }
-function matchesBind(
+export function matchesBind(
 	actual: BindMount & { Options?: string[]; Propagation?: string },
 	expected: BindMount,
 ): boolean {

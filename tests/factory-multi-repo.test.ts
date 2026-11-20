@@ -46,7 +46,7 @@ function fixture() {
 		store,
 		registry,
 		now: () => 100,
-		prepareJob: (repoId, request) => ({
+		prepareJob: (_projectId, repoId, request) => ({
 			repoId,
 			configFingerprint: `enrollment-${repoId}`,
 			options: {

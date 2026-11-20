@@ -37,11 +37,16 @@ export class ReviewPacketService {
 			acceptance: task.repoPlan.acceptance,
 			evidence,
 			linkedPrs: [],
+			recipe: task.recipe,
 			rolloutNotes: [
-				"Release actions require a separately approved ordered scope.",
+				task.recipe
+					? "Local inspection only. No Git action is authorised."
+					: "Release actions require a separately approved ordered scope.",
 			],
 			recoveryNotes: [
-				"Stop after any partial action and request a new recovery approval.",
+				task.recipe
+					? "Changed candidates or recipe require fresh local evidence."
+					: "Stop after any partial action and request a new recovery approval.",
 			],
 			createdAt: (this.options.now ?? Date.now)(),
 		};
