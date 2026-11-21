@@ -179,6 +179,26 @@ test("automatically whitelists a verified Worktrunk-created worktree and rejects
 			},
 		);
 
+		const checkedTarget = join(root, "checked-target");
+		git("worktree", "add", "-qb", "factory-chat-to-review", checkedTarget);
+		assert.equal(
+			await created.result(
+				"wt switch --create factory-chat-to-review --base @ --no-hooks --no-cd --format json; command -v bun; command -v podman",
+				JSON.stringify({ action: "created", path: checkedTarget }),
+			),
+			undefined,
+		);
+		assert.deepEqual(
+			JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")),
+			{
+				whitelist: [
+					canonicalTarget,
+					realpathSync(wrappedTarget),
+					realpathSync(checkedTarget),
+				],
+			},
+		);
+
 		const spoofedTarget = join(root, "spoofed-target");
 		git("worktree", "add", "-qb", "spoofed", spoofedTarget);
 		const unchanged = readFileSync(join(source, ".pi/guardrails.json"), "utf8");

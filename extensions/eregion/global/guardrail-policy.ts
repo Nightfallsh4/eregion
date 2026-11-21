@@ -188,12 +188,22 @@ function isDirectWorktrunkCreate(command: string): boolean {
 	return creates && json;
 }
 
+function isPostCreateAvailabilityCheck(command: string): boolean {
+	return /^command\s+-v\s+(?:bun|podman)\s*$/.test(command.trim());
+}
+
 function isWorktrunkCreate(command: string): boolean {
 	if (isDirectWorktrunkCreate(command)) return true;
-	const match = command
+	const preflight = command
 		.trim()
 		.match(/^wt\s+list\s+--format=json\s*>\s*\/dev\/null\s*&&\s*(.+)$/);
-	return match !== null && isDirectWorktrunkCreate(match[1]);
+	if (preflight !== null && isDirectWorktrunkCreate(preflight[1])) return true;
+	const [create, ...checks] = command.split(";");
+	return (
+		checks.length > 0 &&
+		isDirectWorktrunkCreate(create) &&
+		checks.every(isPostCreateAvailabilityCheck)
+	);
 }
 
 function createdWorktreePath(output: string): string | undefined {
