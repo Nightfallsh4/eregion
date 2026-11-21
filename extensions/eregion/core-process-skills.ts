@@ -121,9 +121,14 @@ function firstNonCompactionSummaryIndex(messages: unknown[]): number {
 }
 
 function piToolMapping(): string {
+	const skillFileTemplate = path.join(
+		SUPERPOWERS_SKILLS_ROOT,
+		"<skill-name>",
+		"SKILL.md",
+	);
 	return `## Pi tool mapping
 
-Pi has native skills but does not expose Claude Code's \`Skill\` tool. When a Superpowers instruction says to invoke a skill, use Pi's native skill system instead: load the relevant \`SKILL.md\` with \`read\` when the skill applies, or let a human invoke \`/skill:name\` explicitly.
+Pi has native skills but does not expose Claude Code's \`Skill\` tool. Vendored Superpowers skills are at \`${skillFileTemplate}\`. When a Superpowers instruction says to invoke a skill, replace \`<skill-name>\` and load that exact \`SKILL.md\` with \`read\` before announcing its use or taking implementation actions. Do not guess a global skill location or search for this vendored root. A human may alternatively invoke the bare Pi command \`/skill:<skill-name>\` explicitly.
 
 Pi's built-in coding tools are lowercase: \`read\`, \`write\`, \`edit\`, \`bash\`, plus optional \`grep\`, \`find\`, and \`ls\`. Use those for the corresponding actions: read a file, create or edit files, run shell commands, search file contents, find files by name, and list directories.
 
