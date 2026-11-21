@@ -1,15 +1,15 @@
 ---
 name: using-git-worktrees
-description: Use when starting feature work that needs isolation from current workspace or before executing implementation plans - ensures an isolated workspace exists via native tools or git worktree fallback
+description: Use when starting feature work that needs isolation from current workspace or before executing implementation plans - use worktrunk by default for worktree management, with native tools or git worktree as fallbacks
 ---
 
 # Using Git Worktrees
 
 ## Overview
 
-Ensure work happens in an isolated workspace. Prefer your platform's native worktree tools. Fall back to manual git worktrees only when no native tool is available.
+Ensure work happens in an isolated workspace. **When Worktrunk is available, you MUST use it for worktree management.** Only when Worktrunk is unavailable may you use your platform's native worktree tools; fall back to manual Git worktrees only when neither is available.
 
-**Core principle:** Detect existing isolation first. Then use native tools. Then fall back to git. Never fight the harness.
+**Core principle:** Detect existing isolation first. Then use Worktrunk when available. Next use native tools. Finally fall back to Git. Never fight the harness.
 
 **Announce at start:** "I'm using the using-git-worktrees skill to set up an isolated workspace."
 
@@ -46,19 +46,31 @@ Honor any existing declared preference without asking. If the user declines cons
 
 ## Step 1: Create Isolated Workspace
 
-**You have two mechanisms. Try them in this order.**
+**You have three mechanisms. Try them in this order.**
 
-### 1a. Native Worktree Tools (preferred)
+### 1a. Worktrunk (mandatory when available)
 
-The user has asked for an isolated workspace (Step 0 consent). Do you already have a way to create a worktree? It might be a tool with a name like `EnterWorktree`, `WorktreeCreate`, a `/worktree` command, or a `--worktree` flag. If you do, use it and skip to Step 2.
+The user has asked for an isolated workspace (Step 0 consent). First check whether Worktrunk is available:
+
+```bash
+command -v wt >/dev/null 2>&1
+```
+
+**If this succeeds, you MUST use Worktrunk** to create and manage the worktree, then skip to Step 2. Do not substitute a native harness tool or `git worktree add` merely because it appears more convenient.
+
+Only proceed to Step 1b when Worktrunk is unavailable.
+
+### 1b. Native Worktree Tools
+
+Do you have a native way to create a worktree? It might be a tool with a name like `EnterWorktree`, `WorktreeCreate`, a `/worktree` command, or a `--worktree` flag. If you do, use it and skip to Step 2.
 
 Native tools handle directory placement, branch creation, and cleanup automatically. Using `git worktree add` when you have a native tool creates phantom state your harness can't see or manage.
 
-Only proceed to Step 1b if you have no native worktree tool available.
+Only proceed to Step 1c if neither Worktrunk nor a native worktree tool is available.
 
-### 1b. Git Worktree Fallback
+### 1c. Git Worktree Fallback
 
-**Only use this if Step 1a does not apply** — you have no native worktree tool available. Create a worktree manually using git.
+**Only use this if Steps 1a and 1b do not apply** — Worktrunk and native worktree tools are unavailable. Create a worktree manually using Git.
 
 #### Directory Selection
 
@@ -153,8 +165,9 @@ Never use a force-removal option merely to make cleanup succeed. If the branch i
 |-----------|--------|
 | Already in linked worktree | Skip creation (Step 0) |
 | In a submodule | Treat as normal repo (Step 0 guard) |
-| Native worktree tool available | Use it (Step 1a) |
-| No native tool | Git worktree fallback (Step 1b) |
+| Worktrunk (`wt`) available | MUST use it (Step 1a) |
+| Worktrunk unavailable; native worktree tool available | Use it (Step 1b) |
+| Neither Worktrunk nor a native tool available | Git worktree fallback (Step 1c) |
 | `.worktrees/` exists | Use it (verify ignored) |
 | `worktrees/` exists | Use it (verify ignored) |
 | Both exist | Use `.worktrees/` |
@@ -170,7 +183,7 @@ Never use a force-removal option merely to make cleanup succeed. If the branch i
 | Excuse | Reality |
 |--------|---------|
 | "I'm obviously not in a worktree — no need to check" | Run Step 0. Harness-created isolation and submodules both fool eyeballing; the detection commands settle it. |
-| "`git worktree add` is quicker than hunting for a native tool" | A native tool (e.g. `EnterWorktree`) owns placement, branching, and cleanup. Bypassing it is the #1 mistake — it creates phantom state your harness can't see or manage. |
+| "A native tool or `git worktree add` is quicker than Worktrunk" | When `wt` is available, Worktrunk is mandatory. Otherwise, a native tool (e.g. `EnterWorktree`) owns placement, branching, and cleanup; bypassing it with Git creates phantom state your harness can't see or manage. |
 | "The worktree directory is surely ignored already" | Run `git check-ignore`. An unignored worktree directory commits the whole tree into the repo. |
 | "Any directory name works" | Explicit instructions beat an existing project-local directory, which beats the `.worktrees/` default. |
 | "The workspace is fresh — baseline tests can wait" | A dirty baseline makes every later failure ambiguous. Run the tests now; proceeding past failures is your human partner's call. |
