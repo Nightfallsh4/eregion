@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -30,6 +31,8 @@ import {
 	WorkerSandbox,
 } from "./sandbox.js";
 import { assertPrivate, FactoryStore } from "./store.js";
+import { ProjectEnrollmentService } from "./project-enrollment.js";
+import { RuntimeProjectRegistry } from "./runtime-registry.js";
 import {
 	loadProjectRegistry,
 	type ProjectRegistry,
@@ -484,19 +487,41 @@ function allowsRepo(
 	);
 }
 
+function prepareProjectEnrollment(record: {
+	repo: EnrolledRepo;
+	preparedBase: string;
+	workerContext: string;
+}): { workerContext: string } {
+	assertPrivate(record.repo.clonePath, "directory");
+	assertPrivate(record.repo.workspaceRoot, "directory");
+	const base = execFileSync(
+		"git",
+		["rev-parse", `${record.repo.baseRef}^{commit}`],
+		{
+			cwd: record.repo.clonePath,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		},
+	).trim();
+	if (base !== record.preparedBase)
+		throw new Error("Prepared clone base does not match enrollment");
+	return { workerContext: record.workerContext };
+}
+
 function localReviewService(
 	config: FactoryConfig,
 	store: FactoryStore,
 	worktrees = new WorktreeProvisioner(),
 	signal?: AbortSignal,
+	registry: ProjectRegistry | undefined = config.projectRegistry,
+	repos: readonly EnrolledRepo[] = config.repos ?? [config.repo],
 ) {
-	const registry = config.projectRegistry;
 	if (!registry) return undefined;
 	return createLocalReviewService({
 		store,
 		registry,
 		worktrees,
-		repos: config.repos ?? [config.repo],
+		repos: [...repos],
 		run: createIntegrationRunner(config.sandbox, store.stateDir),
 		operatorId: config.operatorId,
 		capacity: 2,
@@ -1136,7 +1161,22 @@ async function serve(
 		);
 	const broker = new WorktreeProvisioner();
 	const worktrees = runtime.worktrees ?? broker;
-	const registry = config.projectRegistry;
+	const ownerRegistry = config.projectRegistry;
+	const enrollment = ownerRegistry
+		? new ProjectEnrollmentService({
+				store,
+				ownerRegistry,
+				ownerRepos: config.repos ?? [config.repo],
+				prepare: prepareProjectEnrollment,
+			})
+		: undefined;
+	const registry: ProjectRegistry | undefined = enrollment
+		? new RuntimeProjectRegistry(enrollment)
+		: ownerRegistry;
+	const runtimeRepos = () =>
+		enrollment
+			? enrollment.currentRuntime().workers.map(({ repo }) => repo)
+			: (config.repos ?? [config.repo]);
 	const capacity = registry ? 2 : 1;
 	const controller = new AbortController();
 	const modelProvider = config.management
@@ -1147,6 +1187,8 @@ async function serve(
 		store,
 		broker,
 		controller.signal,
+		registry,
+		runtimeRepos(),
 	);
 	const resources = resourceService(config, store, broker, localReview);
 	await resources?.initialise();
@@ -1161,7 +1203,7 @@ async function serve(
 			displaySecrets: config.dashboard ? [config.dashboard.secret] : undefined,
 			signal: controller.signal,
 		});
-	const workers = (config.repos ?? [config.repo]).map((repo) => {
+	const workers = runtimeRepos().map((repo) => {
 		const workerConfig = { ...config, repo };
 		const sandbox =
 			runtime.createSandbox?.(repo, store) ??
@@ -1192,7 +1234,10 @@ async function serve(
 		createTaskService({
 			store,
 			registry,
-			allowsRepo: (projectId, repoId) => allowsRepo(config, projectId, repoId),
+			allowsRepo: (projectId, repoId) =>
+				runtimeRepos().some(
+					(repo) => repo.projectId === projectId && repo.repoId === repoId,
+				),
 		});
 	const repoPlans =
 		registry &&

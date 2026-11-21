@@ -68,7 +68,11 @@ import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 
 import { conversationMigration, ConversationStore } from "./conversations.js";
 
-export const FACTORY_SCHEMA = 16;
+export const FACTORY_SCHEMA = 17;
+const enrollmentMigration = `
+ CREATE TABLE project_enrollment_revisions (revision INTEGER PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL, blocker TEXT);
+ CREATE TABLE project_runtime_generation (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, revision INTEGER);
+`;
 const activityMigration = `
  ALTER TABLE chat_messages ADD COLUMN packet TEXT;
  CREATE TABLE worker_activity_cursor (job TEXT NOT NULL, attempt INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(job,attempt));
@@ -435,6 +439,8 @@ export class FactoryStore {
 					db.exec(`${conversationMigration} PRAGMA user_version=15;`);
 				if (user_version < 16)
 					db.exec(`${activityMigration} PRAGMA user_version=16;`);
+				if (user_version < 17)
+					db.exec(`${enrollmentMigration} PRAGMA user_version=17;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -445,6 +451,126 @@ export class FactoryStore {
 
 	close(): void {
 		this.db.close();
+	}
+
+	stageProjectEnrollment(record: unknown): number {
+		return this.db
+			.transaction(() => {
+				const revision =
+					this.db
+						.query<{ revision: number }, []>(
+							"SELECT coalesce(max(revision),0)+1 AS revision FROM project_enrollment_revisions",
+						)
+						.get()?.revision ?? 1;
+				this.db.run(
+					"INSERT INTO project_enrollment_revisions(revision,state,body) VALUES (?, 'staged', ?)",
+					[revision, JSON.stringify(record)],
+				);
+				return revision;
+			})
+			.immediate();
+	}
+
+	projectEnrollmentRevision(revision: number):
+		| {
+				revision: number;
+				state: "staged" | "active" | "blocked";
+				record: unknown;
+				blocker?: string;
+		  }
+		| undefined {
+		const row = this.db
+			.query<
+				{
+					revision: number;
+					state: "staged" | "active" | "blocked";
+					body: string;
+					blocker: string | null;
+				},
+				[number]
+			>(
+				"SELECT revision,state,body,blocker FROM project_enrollment_revisions WHERE revision=?",
+			)
+			.get(revision);
+		return row
+			? {
+					revision: row.revision,
+					state: row.state,
+					record: JSON.parse(row.body),
+					blocker: row.blocker ?? undefined,
+				}
+			: undefined;
+	}
+
+	activeProjectEnrollments(): { revision: number; record: unknown }[] {
+		return this.db
+			.query<{ revision: number; body: string }, []>(
+				"SELECT revision,body FROM project_enrollment_revisions WHERE state='active' ORDER BY revision",
+			)
+			.all()
+			.map((row) => ({ revision: row.revision, record: JSON.parse(row.body) }));
+	}
+
+	activeProjectEnrollment():
+		| { generation: number; revision: number; record: unknown }
+		| undefined {
+		const runtime = this.db
+			.query<{ generation: number; revision: number | null }, []>(
+				"SELECT generation,revision FROM project_runtime_generation WHERE id=1",
+			)
+			.get();
+		if (!runtime?.revision) return undefined;
+		const revision = this.projectEnrollmentRevision(runtime.revision);
+		return revision?.state === "active"
+			? {
+					generation: runtime.generation,
+					revision: revision.revision,
+					record: revision.record,
+				}
+			: undefined;
+	}
+
+	projectRuntimeGeneration(): number {
+		return (
+			this.db
+				.query<{ generation: number }, []>(
+					"SELECT generation FROM project_runtime_generation WHERE id=1",
+				)
+				.get()?.generation ?? 0
+		);
+	}
+
+	activateProjectEnrollment(
+		expectedGeneration: number,
+		revision: number,
+	): number {
+		return this.db
+			.transaction(() => {
+				const current = this.projectRuntimeGeneration();
+				if (current !== expectedGeneration)
+					throw new Error("Stale runtime generation");
+				const candidate = this.projectEnrollmentRevision(revision);
+				if (!candidate || candidate.state !== "staged")
+					throw new Error("Enrollment revision is not staged");
+				this.db.run(
+					"UPDATE project_enrollment_revisions SET state='active',blocker=NULL WHERE revision=?",
+					[revision],
+				);
+				const generation = current + 1;
+				this.db.run(
+					"INSERT INTO project_runtime_generation(id,generation,revision) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,revision=excluded.revision",
+					[generation, revision],
+				);
+				return generation;
+			})
+			.immediate();
+	}
+
+	blockProjectEnrollment(revision: number, blocker: string): void {
+		this.db.run(
+			"UPDATE project_enrollment_revisions SET state='blocked',blocker=? WHERE revision=?",
+			[blocker.slice(0, 1024), revision],
+		);
 	}
 
 	managementTurn<T>(

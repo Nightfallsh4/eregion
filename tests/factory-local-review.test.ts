@@ -310,7 +310,7 @@ test("populated v14 and v15 upgrades preserve a paused decision, exact review an
 			const fixture = new Database(file);
 			try {
 				fixture.exec(
-					"DROP TABLE worker_activity; DROP TABLE worker_activity_cursor; DROP INDEX events_task_cursor; ALTER TABLE chat_messages DROP COLUMN packet;",
+					"DROP TABLE project_runtime_generation; DROP TABLE project_enrollment_revisions; DROP TABLE worker_activity; DROP TABLE worker_activity_cursor; DROP INDEX events_task_cursor; ALTER TABLE chat_messages DROP COLUMN packet;",
 				);
 				if (version === 14)
 					fixture.exec(
