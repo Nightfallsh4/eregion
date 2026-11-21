@@ -175,10 +175,30 @@ export function addWhitelistedPath(
 	}
 }
 
-function isDirectWorktrunkCreate(command: string): boolean {
+function isDirectWorktrunkCreate(command: string, cwd: string): boolean {
 	if (/[;&|`$()<>\n]/.test(command)) return false;
 	const tokens = command.trim().split(/\s+/);
-	if (tokens[0] !== "wt" || tokens[1] !== "switch") return false;
+	if (tokens[0] !== "wt") return false;
+	let index = 1;
+	let directory: string | undefined;
+	while (tokens[index] === "-C" || tokens[index] === "-y") {
+		if (tokens[index] === "-C") {
+			if (directory || !tokens[index + 1]) return false;
+			directory = tokens[index + 1];
+			index += 2;
+		} else {
+			index++;
+		}
+	}
+	if (tokens[index] !== "switch") return false;
+	if (directory) {
+		try {
+			if (realpathSync(resolve(cwd, directory)) !== realpathSync(cwd))
+				return false;
+		} catch {
+			return false;
+		}
+	}
 	const creates = tokens.includes("--create") || tokens.includes("-c");
 	const json =
 		tokens.includes("--format=json") ||
@@ -192,16 +212,17 @@ function isPostCreateAvailabilityCheck(command: string): boolean {
 	return /^command\s+-v\s+(?:bun|podman)\s*$/.test(command.trim());
 }
 
-function isWorktrunkCreate(command: string): boolean {
-	if (isDirectWorktrunkCreate(command)) return true;
+function isWorktrunkCreate(command: string, cwd: string): boolean {
+	if (isDirectWorktrunkCreate(command, cwd)) return true;
 	const preflight = command
 		.trim()
 		.match(/^wt\s+list\s+--format=json\s*>\s*\/dev\/null\s*&&\s*(.+)$/);
-	if (preflight !== null && isDirectWorktrunkCreate(preflight[1])) return true;
+	if (preflight !== null && isDirectWorktrunkCreate(preflight[1], cwd))
+		return true;
 	const [create, ...checks] = command.split(";");
 	return (
 		checks.length > 0 &&
-		isDirectWorktrunkCreate(create) &&
+		isDirectWorktrunkCreate(create, cwd) &&
 		checks.every(isPostCreateAvailabilityCheck)
 	);
 }
@@ -245,7 +266,7 @@ export function grantCreatedWorktrunkPath(
 	output: string,
 	cwd: string,
 ): string | undefined {
-	if (!isWorktrunkCreate(command)) return undefined;
+	if (!isWorktrunkCreate(command, cwd)) return undefined;
 	const path = createdWorktreePath(output);
 	if (!path || !isAbsolute(path)) return undefined;
 	try {

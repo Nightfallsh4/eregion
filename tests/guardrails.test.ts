@@ -199,6 +199,33 @@ test("automatically whitelists a verified Worktrunk-created worktree and rejects
 			},
 		);
 
+		const globalOptionsTarget = join(root, "global-options-target");
+		git(
+			"worktree",
+			"add",
+			"-qb",
+			"factory-phase-02-projects-previews",
+			globalOptionsTarget,
+		);
+		assert.equal(
+			await created.result(
+				`wt -C ${source} -y switch --create factory-phase-02-projects-previews --base main --no-cd --format json`,
+				JSON.stringify({ action: "created", path: globalOptionsTarget }),
+			),
+			undefined,
+		);
+		assert.deepEqual(
+			JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")),
+			{
+				whitelist: [
+					canonicalTarget,
+					realpathSync(wrappedTarget),
+					realpathSync(checkedTarget),
+					realpathSync(globalOptionsTarget),
+				],
+			},
+		);
+
 		const spoofedTarget = join(root, "spoofed-target");
 		git("worktree", "add", "-qb", "spoofed", spoofedTarget);
 		const unchanged = readFileSync(join(source, ".pi/guardrails.json"), "utf8");

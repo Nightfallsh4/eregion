@@ -1,11 +1,11 @@
 ---
 name: using-worktrunk
-description: Use when beginning feature development, updates, refactors, or other considerable changes; when a task needs an isolated workspace; or when creating, entering, inspecting, merging, or removing Git worktrees with Worktrunk (`wt`).
+description: Use when beginning feature development, updates, refactors, or other considerable changes; when a task needs an isolated workspace; or when creating, entering, inspecting, merging, or removing Git worktrees. Worktrunk MUST be used for worktrees.
 ---
 
 # Using Worktrunk
 
-Worktrunk is the required native worktree tool. When `wt` is available, this fulfils the native-tool step of `superpowers:using-git-worktrees`; do not use raw `git worktree` commands instead.
+Worktrunk MUST be used for worktrees. Never use raw `git worktree` commands to create a worktree, including as a fallback when `wt` is unavailable. This project intentionally overrides the generic Git fallback in `superpowers:using-git-worktrees`.
 
 ## Mandatory trigger for implementation work
 
@@ -27,7 +27,7 @@ wt --version
 wt list --format=json
 ```
 
-If `wt` is unavailable, say so before using the `git worktree` fallback. Do not install Worktrunk, run `wt config shell install`, install a Pi plugin, or change Worktrunk configuration unless the user explicitly requests it.
+If `wt` is unavailable, worktree creation is blocked: report the missing tool and do not create a worktree until it is available. Do not use `git worktree add` as a fallback, even when `wt` is unavailable. Do not install Worktrunk, run `wt config shell install`, install a Pi plugin, or change Worktrunk configuration unless the user explicitly requests it.
 
 ## Create, enter, and inspect
 
@@ -54,11 +54,12 @@ Use ordinary Git commands inside the selected worktree for source control work. 
 - Ask again before adding `--force`/`-f`, `--force-delete`/`-D`, or `--reap`; each can discard work, delete unmerged branches, or terminate processes.
 - Do not treat “the task is complete” as consent to merge or clean up.
 
-## Never substitute raw Git while Worktrunk works
+## Never create a raw Git worktree
 
 | Temptation | Required response |
 | --- | --- |
 | “`git worktree add` is quicker.” | Use `wt switch --create`; it applies the configured path, hooks, and lifecycle. |
+| “`wt` is missing, so use `git worktree add`.” | Stop: report that Worktrunk is unavailable and do not create a worktree. |
 | “The branch exists, so use `git worktree add`.” | Use `wt switch <branch>`; it creates the branch’s configured worktree if needed. |
 | “Delete it now; it is probably merged.” | Inspect with `wt list`, then obtain explicit removal approval. |
 | “Force it; the agent is in a hurry.” | Stop and obtain explicit approval for the exact force flag. |
