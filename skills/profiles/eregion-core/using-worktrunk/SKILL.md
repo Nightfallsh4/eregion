@@ -50,9 +50,10 @@ When Eregion Guardrails is active, a successful `wt switch --create <branch> --f
 Use ordinary Git commands inside the selected worktree for source control work. Use Worktrunk for the worktree lifecycle.
 
 - Run `wt merge [<target>]` only when the user explicitly asks to merge. It may commit, squash, rebase, update the target, and remove the worktree.
-- Run `wt remove [<branch>]` only when the user explicitly asks to remove that worktree.
-- Ask again before adding `--force`/`-f`, `--force-delete`/`-D`, or `--reap`; each can discard work, delete unmerged branches, or terminate processes.
-- Do not treat “the task is complete” as consent to merge or clean up.
+- After a successful merge into the intended target—`main`, `develop`, or another branch—the feature worktree MUST be cleaned up.
+- First verify that the merge succeeded and that the target contains the feature branch's work. `wt merge` may remove the worktree itself; always confirm with `wt list --format=json`. If it remains, run `wt remove [<branch>]` without force. This required post-merge cleanup does not need a separate removal request.
+- If the branch is not confirmed merged, `wt remove [<branch>]` still requires the user's explicit removal request. Ask again before adding `--force`/`-f`, `--force-delete`/`-D`, or `--reap`; each can discard work, delete unmerged branches, or terminate processes.
+- Do not treat “the task is complete” as consent to merge or clean up before a successful merge; after that merge, cleanup is mandatory.
 
 ## Never create a raw Git worktree
 
@@ -61,5 +62,6 @@ Use ordinary Git commands inside the selected worktree for source control work. 
 | “`git worktree add` is quicker.” | Use `wt switch --create`; it applies the configured path, hooks, and lifecycle. |
 | “`wt` is missing, so use `git worktree add`.” | Stop: report that Worktrunk is unavailable and do not create a worktree. |
 | “The branch exists, so use `git worktree add`.” | Use `wt switch <branch>`; it creates the branch’s configured worktree if needed. |
-| “Delete it now; it is probably merged.” | Inspect with `wt list`, then obtain explicit removal approval. |
+| “Delete it now; it is probably merged.” | Verify the merge into its intended target first; never delete an unmerged worktree by assumption. |
+| “The merge is done; leaving the worktree is harmless.” | Run `wt list --format=json`; if it remains after a confirmed merge, remove it without force and verify it is gone. |
 | “Force it; the agent is in a hurry.” | Stop and obtain explicit approval for the exact force flag. |

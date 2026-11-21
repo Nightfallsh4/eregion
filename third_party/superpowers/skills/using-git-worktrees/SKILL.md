@@ -139,6 +139,14 @@ Tests passing (<N> tests, 0 failures)
 Ready to implement <feature-name>
 ```
 
+## Step 4: Clean Up After Merge (Required)
+
+After a successful merge into the intended target—`main`, `develop`, or another branch—the feature worktree MUST be cleaned up.
+
+Do not remove a workspace merely because implementation is complete: first confirm that its branch is merged into the intended target. Once confirmed, use the lifecycle manager that created it (Worktrunk or a native worktree tool); for a manually created Git worktree, use `git worktree remove <path>`. Verify that the worktree no longer appears in `wt list`, the native tool's listing, or `git worktree list`.
+
+Never use a force-removal option merely to make cleanup succeed. If the branch is not merged, report that fact and retain the worktree unless the user explicitly directs an unmerged-worktree removal.
+
 ## Quick Reference
 
 | Situation | Action |
@@ -154,6 +162,7 @@ Ready to implement <feature-name>
 | Directory not ignored | Add to .gitignore + commit |
 | Permission error on create | Sandbox fallback, work in place |
 | Tests fail during baseline | Report failures + ask |
+| Feature branch successfully merged | Clean up its worktree and verify removal |
 | No package.json/Cargo.toml | Skip dependency install |
 
 ## Common Rationalizations
@@ -165,3 +174,4 @@ Ready to implement <feature-name>
 | "The worktree directory is surely ignored already" | Run `git check-ignore`. An unignored worktree directory commits the whole tree into the repo. |
 | "Any directory name works" | Explicit instructions beat an existing project-local directory, which beats the `.worktrees/` default. |
 | "The workspace is fresh — baseline tests can wait" | A dirty baseline makes every later failure ambiguous. Run the tests now; proceeding past failures is your human partner's call. |
+| "The branch is merged, so leaving its worktree is harmless" | A merged feature worktree is stale state. Clean it up with its lifecycle manager and verify it is gone. |

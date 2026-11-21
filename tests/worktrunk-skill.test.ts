@@ -29,3 +29,31 @@ test("requires Worktrunk to create every worktree", () => {
 		/Do not use `git worktree add` as a fallback, even when `wt` is unavailable\./,
 	);
 });
+
+test("requires cleanup after a confirmed merge", () => {
+	const worktrunkSkill = readFileSync(
+		path.join(skillDirectory, "SKILL.md"),
+		"utf8",
+	);
+	const gitWorktreesSkill = readFileSync(
+		path.resolve(
+			import.meta.dirname,
+			"..",
+			"third_party",
+			"superpowers",
+			"skills",
+			"using-git-worktrees",
+			"SKILL.md",
+		),
+		"utf8",
+	);
+
+	assert.match(
+		worktrunkSkill,
+		/After a successful merge into the intended target—`main`, `develop`, or another branch—the feature worktree MUST be cleaned up\./,
+	);
+	assert.match(
+		gitWorktreesSkill,
+		/After a successful merge into the intended target—`main`, `develop`, or another branch—the feature worktree MUST be cleaned up\./,
+	);
+});
