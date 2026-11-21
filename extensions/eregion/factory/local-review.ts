@@ -28,7 +28,11 @@ export interface LocalReviewOptions {
 	store: FactoryStore;
 	registry: ProjectRegistry;
 	worktrees: Pick<WorktreeProvisioner, "snapshot">;
-	repos: EnrolledRepo[];
+	repos: readonly EnrolledRepo[] | (() => readonly EnrolledRepo[]);
+	matchesWorker?: (
+		repo: EnrolledRepo,
+		fingerprint: string | undefined,
+	) => boolean;
 	run: RunIntegration;
 	operatorId: string;
 	capacity: number;
@@ -40,6 +44,7 @@ export function createLocalReviewService({
 	store,
 	registry,
 	repos,
+	matchesWorker,
 	worktrees,
 	run,
 	operatorId,
@@ -56,7 +61,7 @@ export function createLocalReviewService({
 		return mkdtempSync(join(root, "snapshot-"));
 	};
 	const enrolled = (key: RepoRunKey) =>
-		repos.find(
+		(typeof repos === "function" ? repos() : repos).find(
 			(repo) => repo.projectId === key.projectId && repo.repoId === key.repoId,
 		);
 	const recipeFor = (task: Task) => {
@@ -79,6 +84,7 @@ export function createLocalReviewService({
 			!sameScope(job.key, key) ||
 			!repo ||
 			!registry.allowsRepo(key.projectId, key.repoId) ||
+			matchesWorker?.(repo, job.configFingerprint) === false ||
 			!job.closed ||
 			job.state !== "completed"
 		)
@@ -275,6 +281,38 @@ export function createLocalReviewService({
 			const scratch = directory();
 			try {
 				return await inspect(await snapshot(key, scratch));
+			} finally {
+				rmSync(scratch, { recursive: true, force: true });
+			}
+		},
+		async withPreviewCandidate<T>(
+			packet: ReviewPacket,
+			use: (checkout: string) => T | Promise<T>,
+		): Promise<T> {
+			const task = store.getTask(packet.taskId);
+			if (
+				!task ||
+				!recipeFor(task) ||
+				packet.candidateSet.length !== 1 ||
+				!store.isCurrentReviewPacket(packet)
+			)
+				throw new Error("Current verified preview packet required");
+			const scratch = directory();
+			try {
+				const candidates = await capture(task.id, scratch);
+				if (
+					candidateSetDigest(revisions(candidates)) !==
+					candidateSetDigest(packet.candidateSet)
+				) {
+					store.invalidateReviewPacket(packet, now());
+					throw new Error("Exact preview candidate changed");
+				}
+				if (!recipeFor(task) || !store.isCurrentReviewPacket(packet))
+					throw new Error("Preview packet changed");
+				const result = await use(candidates[0].checkout);
+				if (!recipeFor(task) || !store.isCurrentReviewPacket(packet))
+					throw new Error("Preview packet changed");
+				return result;
 			} finally {
 				rmSync(scratch, { recursive: true, force: true });
 			}

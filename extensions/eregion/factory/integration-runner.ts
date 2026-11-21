@@ -32,6 +32,7 @@ export function createIntegrationRunner(
 	profile: LinuxSandboxProfile,
 	stateDir: string,
 	command: CommandTransport = execCommand,
+	boundedRecipe = false,
 ): RunIntegration {
 	return async (recipe, candidates, attemptId, signal) => {
 		const uid = process.getuid?.();
@@ -109,8 +110,17 @@ export function createIntegrationRunner(
 				"--userns=keep-id",
 				"--user",
 				`${uid}:${gid}`,
-				"--pids-limit=128",
-				"--memory=2g",
+				...(boundedRecipe
+					? [
+							"--pids-limit=32",
+							"--memory=256m",
+							"--cpu-period=100000",
+							"--cpu-quota=100000",
+							"--unsetenv-all",
+							"--env",
+							"PATH=/usr/bin:/bin",
+						]
+					: ["--pids-limit=128", "--memory=2g"]),
 				"--ulimit",
 				"fsize=16777216:16777216",
 				"--tmpfs",
@@ -162,6 +172,22 @@ export function createIntegrationRunner(
 				host?.Privileged !== false ||
 				host.ReadonlyRootfs !== true ||
 				host.NetworkMode !== "none" ||
+				(boundedRecipe &&
+					(host.PidsLimit !== 32 ||
+						host.Memory !== 256 * 1024 * 1024 ||
+						host.CpuPeriod !== 100000 ||
+						host.CpuQuota !== 100000 ||
+						!Array.isArray(info.Config.Env) ||
+						info.Config.Env.some(
+							(value: unknown) =>
+								typeof value !== "string" ||
+								![
+									"PATH=/usr/bin:/bin",
+									"HOME=/scratch",
+									"container=podman",
+									`EREGION_CANDIDATES=${manifest}`,
+								].includes(value),
+						))) ||
 				!Array.isArray(host.SecurityOpt) ||
 				!host.SecurityOpt.some(
 					(value: unknown) =>

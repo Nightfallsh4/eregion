@@ -98,6 +98,22 @@ else if (options.request.startsWith("Pause:")) {
 		"prompts/factory-planner-guidance.md",
 		`${options.request.slice("Edit guidance:".length).trim()}\n`,
 	);
+} else if (options.request.startsWith("Barrier: static")) {
+	const port = Number(
+		/^Barrier: static preview fixture ([0-9]{1,5})$/.exec(
+			options.request.split("\n", 1)[0],
+		)?.[1],
+	);
+	if (!Number.isInteger(port) || port < 1 || port > 65535)
+		throw new Error("Missing fixture dashboard port");
+	writeFileSync(
+		"public/index.html",
+		'<!doctype html><meta charset="utf-8"><title>Verified preview</title><h1>Verified studio</h1><button type="button">Ready</button><script src="./app.js" defer></script>',
+	);
+	writeFileSync(
+		"public/app.js",
+		`const button=document.querySelector('button'); button.onclick=()=>{button.textContent='Exact verified interaction'}; document.addEventListener('securitypolicyviolation',event=>{ if(event.effectiveDirective==='connect-src') document.body.dataset.remote='blocked'; }); fetch('http://127.0.0.1:${port}/api/portfolio',{credentials:'include'}).then(()=>{document.body.dataset.remote='not isolated';}).catch(()=>{});`,
+	);
 } else {
 	writeFileSync(
 		"contract.txt",

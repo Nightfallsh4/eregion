@@ -1,6 +1,11 @@
 import type { AuthenticatedActor, Task } from "./contracts.js";
 import { chatDigest } from "./conversations.js";
 import type { ProjectRegistry } from "./projects.js";
+import { STATIC_WEB_RECIPE } from "./project-recipes.js";
+import type {
+	ProjectProvisioningService,
+	RequestProject,
+} from "./provisioning.js";
 import type { RepoPlanService } from "./repo-plan.js";
 import type { FactoryStore } from "./store.js";
 import type { TaskService } from "./tasks.js";
@@ -17,6 +22,7 @@ export function createChatCommands(options: {
 	operatorId: string;
 	tasks: TaskService;
 	repoPlans: RepoPlanService;
+	provisioning?: ProjectProvisioningService;
 	now?: () => number;
 }) {
 	const {
@@ -28,6 +34,12 @@ export function createChatCommands(options: {
 		now = Date.now,
 	} = options;
 	return {
+		projectRecipes: options.provisioning ? [STATIC_WEB_RECIPE] : [],
+		requestProject(actor: AuthenticatedActor, input: RequestProject) {
+			if (!options.provisioning)
+				throw new Error("Managed project provisioning is not enrolled");
+			return options.provisioning.requestProject(actor, input);
+		},
 		startTask(actor: AuthenticatedActor, input: StartChatTask): Task {
 			if (actor.role !== "operator" || actor.id !== operatorId)
 				throw new Error("Operator authentication required");
