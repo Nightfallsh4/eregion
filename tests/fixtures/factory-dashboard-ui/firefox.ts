@@ -93,39 +93,63 @@ export async function openFixtureFirefox(executable: string, profile: string) {
 			});
 		}
 		await command("session.new", { capabilities: {} });
+		function tabAt(context: string) {
+			const navigate = (url: string) =>
+				command("browsingContext.navigate", {
+					context,
+					url,
+					wait: "complete",
+				});
+			return {
+				navigate,
+				close: () => command("browsingContext.close", { context }),
+				async evaluate<T>(expression: string) {
+					const result = await command<{
+						type: string;
+						result: { value: T };
+						exceptionDetails?: unknown;
+					}>("script.evaluate", {
+						expression,
+						target: { context },
+						awaitPromise: true,
+					});
+					if (result.type !== "success")
+						throw new Error(
+							`Browser evaluation failed: ${JSON.stringify(result.exceptionDetails)}`,
+						);
+					return result.result.value;
+				},
+			};
+		}
+		const windows = () =>
+			command<{ contexts: { context: string; url: string }[] }>(
+				"browsingContext.getTree",
+				{ maxDepth: 0 },
+			);
 		return {
 			async tab(url: string) {
 				const { context } = await command<{ context: string }>(
 					"browsingContext.create",
 					{ type: "tab" },
 				);
-				const navigate = (url: string) =>
-					command("browsingContext.navigate", {
-						context,
-						url,
-						wait: "complete",
-					});
-				await navigate(url);
-				return {
-					navigate,
-					close: () => command("browsingContext.close", { context }),
-					async evaluate<T>(expression: string) {
-						const result = await command<{
-							type: string;
-							result: { value: T };
-							exceptionDetails?: unknown;
-						}>("script.evaluate", {
-							expression,
-							target: { context },
-							awaitPromise: true,
-						});
-						if (result.type !== "success")
-							throw new Error(
-								`Browser evaluation failed: ${JSON.stringify(result.exceptionDetails)}`,
-							);
-						return result.result.value;
-					},
-				};
+				const tab = tabAt(context);
+				await tab.navigate(url);
+				return tab;
+			},
+			async popup(
+				open: () => Promise<unknown>,
+				matches: (url: string) => boolean,
+			) {
+				const prior = new Set((await windows()).contexts.map((w) => w.context));
+				await open();
+				for (let i = 0; i < 100; i++) {
+					const found = (await windows()).contexts.find(
+						(w) => !prior.has(w.context) && matches(w.url),
+					);
+					if (found) return tabAt(found.context);
+					await Bun.sleep(100);
+				}
+				throw new Error("Expected browser popup did not appear");
 			},
 			async close() {
 				ws.close();

@@ -19,6 +19,7 @@ import { renderProductionLine } from "./dashboard-production-line.js";
 import { decisionHoldsWork, describeRepoJob } from "./dashboard-progress.js";
 import { isFactoryWorkflow } from "./workflow-policy.js";
 import { renderTaskActivity } from "./dashboard-activity.js";
+import { renderPacketPreview } from "./dashboard-previews.js";
 
 type TaskSummary = DashboardSnapshot["tasks"][number];
 type DashboardViewEvent = NonNullable<
@@ -180,7 +181,7 @@ function evidence(task: TaskSummary): string {
 	const review = packet
 		? `<p>Packet <code>${escapeHtml(packet.packetId)}</code> v${packet.version}${packet.stale ? " (stale)" : ""} · ${escapeHtml(packet.evidence.result)}</p><p>${escapeHtml(packet.acceptance.scenario)}</p>${packet.recipe ? `<p>Recipe ${escapeHtml(packet.recipe.id)} v${packet.recipe.version} · exit ${escapeHtml(packet.evidence.exitCode)} (local inspection only)</p><ul>${packet.evidence.artifactIds.map((id) => (packet.missingArtifactIds?.includes(id) ? `<li>Integration output ${id} is unavailable or expired.</li>` : `<li><a href="/api/packets/${encodeURIComponent(packet.packetId)}/artifacts/${id}">Integration output ${id}</a></li>`)).join("")}</ul>` : ""}${packet.linkedPrs.length ? `<ul>${packet.linkedPrs.map((pr) => `<li>${escapeHtml(pr.repoId)}: ${webLink(pr.url)}</li>`).join("")}</ul>` : ""}<details><summary>Candidate refs and evidence details</summary><ul>${packet.candidateSet.map(({ repoId, headSha, baseSha }) => `<li>${escapeHtml(repoId)}: head <code>${escapeHtml(headSha)}</code> · base <code>${escapeHtml(baseSha)}</code></li>`).join("")}</ul><pre>${escapeHtml(JSON.stringify({ evidence: packet.evidence, rollout: packet.rolloutNotes, recovery: packet.recoveryNotes }, null, 2))}</pre></details>`
 		: '<p class="empty">No integration packet recorded.</p>';
-	return `${criteria}${review}${task.releases?.map((release) => `<details><summary>${escapeHtml(release.status)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}</summary><p>${escapeHtml(release.reason)}</p><pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></details>`).join("") ?? ""}`;
+	return `${criteria}${review}${packet?.previewEnabled ? renderPacketPreview(packet.packetId, packet.version, packet.preview, packet.stale) : ""}${task.releases?.map((release) => `<details><summary>${escapeHtml(release.status)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}</summary><p>${escapeHtml(release.reason)}</p><pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></details>`).join("") ?? ""}`;
 }
 
 export function taskDetail(

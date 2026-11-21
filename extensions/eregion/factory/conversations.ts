@@ -2,7 +2,9 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import type {
 	AuthenticatedActor,
+	ConversationBrief,
 	ConversationMessage,
+	NewProjectBrief,
 	ConversationTopic,
 	ConversationView,
 	DecisionScope,
@@ -55,6 +57,10 @@ type Turn = {
 	state: string;
 };
 export type BriefProposal = Omit<TaskBrief, "threadId" | "version">;
+export type NewProjectProposal = Omit<
+	NewProjectBrief,
+	"kind" | "threadId" | "version"
+>;
 export const chatDigest = (value: unknown) =>
 	createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -166,8 +172,14 @@ export class ConversationStore {
 				"SELECT body FROM chat_briefs WHERE thread=?",
 			)
 			.all(id);
+		if (
+			topic.project &&
+			!allowsScope({ projectId: topic.project, taskId: topic.task ?? "" })
+		)
+			throw new Error("Unknown chat topic");
 		for (const { body } of bindings) {
-			const brief = JSON.parse(body) as TaskBrief;
+			const brief = JSON.parse(body) as ConversationBrief;
+			if (brief.kind === "new-project") continue;
 			const scope = { projectId: brief.projectId, taskId: topic.task ?? "" };
 			if (
 				!allowsScope(scope) ||
@@ -334,7 +346,7 @@ export class ConversationStore {
 			)
 			.all(topic.id)
 			.reverse()
-			.map(({ body }) => JSON.parse(body) as TaskBrief);
+			.map(({ body }) => JSON.parse(body) as ConversationBrief);
 		const pending = this.db
 			.query<{ state: string }, [string, number]>(
 				"SELECT state FROM chat_turns WHERE thread=? AND version=? AND state IN ('pending','running','retrying') ORDER BY cursor LIMIT 1",
@@ -406,7 +418,11 @@ export class ConversationStore {
 		return this.db
 			.transaction(() => {
 				const topic = this.topic(threadId);
-				if (topic.version !== expectedVersion || topic.task)
+				if (
+					topic.version !== expectedVersion ||
+					topic.task ||
+					this.store.provisionForThread(threadId)
+				)
 					throw new Error(
 						"Brief changed or topic already started; use a new topic",
 					);
@@ -479,11 +495,81 @@ export class ConversationStore {
 		this.scoped(actor, threadId);
 		return this.proposeBrief(threadId, expectedVersion, proposal, secrets);
 	}
+	proposeNewProjectBrief(
+		actor: AuthenticatedActor,
+		threadId: string,
+		expectedVersion: number,
+		proposal: NewProjectProposal,
+		secrets?: readonly string[],
+	): NewProjectBrief {
+		return this.db
+			.transaction(() => {
+				const topic = this.scoped(actor, threadId);
+				if (
+					topic.version !== expectedVersion ||
+					topic.project ||
+					topic.task ||
+					this.store.provisionForThread(threadId)
+				)
+					throw new Error(
+						"Brief changed or topic is already scoped; use a new topic",
+					);
+				const lines = (value: unknown) => {
+					if (!Array.isArray(value) || !value.length || value.length > 20)
+						throw new Error("Add one to twenty goals and acceptance criteria");
+					return value.map((line) => chatText(line, 512, secrets));
+				};
+				const brief: NewProjectBrief = {
+					kind: "new-project",
+					threadId,
+					version: expectedVersion + 1,
+					title: chatText(proposal.title, 256, secrets),
+					request: chatText(proposal.request, 12000, secrets),
+					goals: lines(proposal.goals),
+					acceptanceCriteria: lines(proposal.acceptanceCriteria),
+				};
+				this.db.run(
+					"UPDATE chat_topics SET version=?,epoch=epoch+1 WHERE id=?",
+					[brief.version, threadId],
+				);
+				this.db.run(
+					"UPDATE chat_turns SET state='superseded',token=NULL WHERE thread=? AND state!='done'",
+					[threadId],
+				);
+				this.db.run("INSERT INTO chat_briefs VALUES (?,?,?)", [
+					threadId,
+					brief.version,
+					JSON.stringify(brief),
+				]);
+				return brief;
+			})
+			.immediate();
+	}
+	newProjectBrief(
+		actor: AuthenticatedActor,
+		threadId: string,
+		version: number,
+	): NewProjectBrief {
+		const brief = this.activeBrief(actor, threadId, version);
+		if (brief.kind !== "new-project")
+			throw new Error("Brief is not a new-project brief");
+		return brief;
+	}
 	startBrief(
 		actor: AuthenticatedActor,
 		threadId: string,
 		version: number,
 	): TaskBrief {
+		const brief = this.activeBrief(actor, threadId, version);
+		if (brief.kind === "new-project")
+			throw new Error("Brief requires Create project and start");
+		return brief;
+	}
+	private activeBrief(
+		actor: AuthenticatedActor,
+		threadId: string,
+		version: number,
+	): ConversationBrief {
 		const topic = this.scoped(actor, threadId);
 		const row = this.db
 			.query<{ body: string }, [string, number]>(
@@ -503,8 +589,13 @@ export class ConversationStore {
 		const topic = this.topic(threadId);
 		if (
 			!this.db.run(
-				"UPDATE chat_topics SET task=? WHERE id=? AND version=? AND task IS NULL",
-				[taskId, threadId, version],
+				"UPDATE chat_topics SET task=?,project=? WHERE id=? AND version=? AND task IS NULL",
+				[
+					taskId,
+					this.store.getTask(taskId)?.projectId ?? topic.project,
+					threadId,
+					version,
+				],
 			).changes
 		)
 			throw new Error("Brief changed before start");
@@ -570,7 +661,9 @@ export class ConversationStore {
 						topic: topicView(topic),
 						token,
 						messages,
-						brief: brief ? (JSON.parse(brief.body) as TaskBrief) : undefined,
+						brief: brief
+							? (JSON.parse(brief.body) as ConversationBrief)
+							: undefined,
 					};
 				});
 			})
@@ -579,7 +672,11 @@ export class ConversationStore {
 	settleTurn(
 		claim: ReturnType<ConversationStore["claimTurns"]>[number],
 		now: number,
-		reply?: { text: string; proposal?: BriefProposal },
+		reply?: {
+			text: string;
+			proposal?: BriefProposal;
+			newProject?: NewProjectProposal;
+		},
 		secrets?: readonly string[],
 	): void {
 		this.db
@@ -614,7 +711,26 @@ export class ConversationStore {
 					reply.text,
 					now,
 				);
-				if (reply.proposal && !topic.task) {
+				if (
+					reply.newProject &&
+					turn.role === "first-mate" &&
+					!topic.project &&
+					!topic.task &&
+					!this.store.provisionForThread(topic.id)
+				) {
+					this.proposeNewProjectBrief(
+						{ role: "operator", id: topic.owner },
+						topic.id,
+						topic.version,
+						reply.newProject,
+						secrets,
+					);
+				} else if (
+					reply.proposal &&
+					!topic.task &&
+					!this.store.provisionForThread(topic.id) &&
+					claim.brief?.kind !== "new-project"
+				) {
 					this.proposeBrief(topic.id, topic.version, reply.proposal, secrets);
 					if (turn.role === "first-mate")
 						this.queue(this.topic(topic.id), turn.cursor);

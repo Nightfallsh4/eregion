@@ -78,9 +78,28 @@ Enroll exactly one trusted, versioned `integrationRecipes` entry for each exact 
 
 Open **Task activity** from a topic to see scoped roles, workflow stages and redacted excerpts. The activity view can be narrowed to one repo or paged from the beginning. It marks output that was truncated or expired; it never substitutes that output for review evidence. After closing and reopening the browser, sign in and return to your topics. The conversation retains its decision links and links to the exact review packet. A passing recipe means the configured check passed for those candidate revisions; inspect the actual changes and test evidence against the brief's product criteria before approving. Reviews still do not merge, publish, or deploy.
 
+## Managed projects and private runnable previews
+
+To opt in, create a new, empty private directory (for example `install -d -m 0700 "$HOME/factory/managed"`). Use its canonical absolute path. It must be separate from existing clones, workspace roots, state, and configuration. Add this to the private configuration:
+
+```json
+"localProjects": {
+  "managedRoot": "/home/factory/managed",
+  "previewPort": 4321,
+  "previewProjects": []
+}
+```
+
+- `managedRoot` enables **Create project and start** with the single supported recipe, `static-web-v1`. Omit it for previews of existing projects only. `previewProjects` is an opt-in list of existing project IDs; each must have a single compatible repository and passing exact-candidate verification. Managed projects enable the preview automatically. `previewPort` defaults to `4321`; `0` picks an available port.
+- Install the owner-reviewed `check-static-web` executable at `/opt/eregion/factory-agent/bin/check-static-web` in the worker/toolchain image and update the pinned local image ID. [The reference implementation](../tests/fixtures/factory-local/check-static-web.mjs) defines the protocol: `--scaffold` emits the fixed seed manifest with no mounts; no arguments checks the local worker checkout (or exact candidate provided in `EREGION_CANDIDATES`); `--preview-bundle` emits the bounded asset bundle from the sole read-only candidate. Keep its runtime installed in the pinned image. Never use the deterministic fixture worker as a production worker. The coordinator does not download a toolchain or execute project scripts on the host.
+- In a new chat topic, ask First Mate to draft a **new static web app**, or use **Draft a new project**. Check the goals and product criteria, choose `static-web-v1`, enter a new slug, then select **Create project and start**. The coordinator reserves that slug, scaffolds and verifies the local base, enrolls it, and starts a normal task. The topic records progress and links to the task. Existing directories and project IDs are never adopted. A blocked request shows its reason; correct the configuration or choose an unused slug in a new topic instead of removing an existing directory.
+- Put `index.html` and local assets in `public/`. The recipe allows HTML, CSS, external JavaScript files, raster images and WOFF2 fonts, up to 128 KiB total. No server, npm install, CDN, remote fetch, inline script or form submission. The review packet must pass its required checks before the preview can be prepared, even while the browser is closed. A passing check does not certify the product criteria.
+- From the exact packet select **Open preview**. It opens a separate tab at `http://p-<preview-id>.localhost:<previewPort>` on the factory host. Use a local browser with `*.localhost` loopback resolution, not a remote dashboard tunnel or proxy. The one-use launch grant lasts 60 seconds and is exchanged for a preview-only cookie. Dashboard credentials and administration remain on `127.0.0.1`. Preview tabs have no opener; the preview cannot embed or call the dashboard. Passive design previews remain separate.
+- At most two previews can be open. A preview stops after 30 minutes without asset requests, after a two-hour maximum session, when explicitly stopped, or when the coordinator stops. **Reopen preview** reuses retained bytes only while the exact packet and evidence remain current. A changed candidate, missing evidence or changed pinned toolchain requires a current packet and eligible artifact. The preview is not verification, and neither opening nor accepting it merges, pushes or deploys.
+
 ### Upgrading an existing pilot
 
-Before first running this version, stop the coordinator cleanly and take a private backup of the state directory (including retained artifacts) and configuration. Run `doctor` before `serve`: it reports the installed and supported schema without migrating data. This version upgrades the Phase 00 schema (14) to 16. Keep the backup together with the prior coordinator revision if you need to roll back; an older binary cannot read the upgraded database. `serve` migrates in a SQLite transaction.
+Before first running this version, stop the coordinator cleanly and take a private backup of the state directory (including retained artifacts) and configuration. Run `doctor` before `serve`: it reports the installed and supported schema without migrating data. This version upgrades earlier state (including schemas 14–17) to schema 18. Keep the backup together with the prior coordinator revision if you need to roll back; an older binary cannot read the upgraded database. `serve` migrates in a SQLite transaction.
 
 ## Disposable smoke (no Git remote)
 
@@ -96,6 +115,16 @@ EREGION_FACTORY_SMOKE_IMAGE="sha256:${id#sha256:}" bun test tests/factory-turnke
 ```
 
 To also exercise First Mate chat in a disposable headless Firefox profile, export `EREGION_FACTORY_SMOKE_BROWSER=/usr/bin/firefox` before running the same test command. The chat smoke covers a one-repo recipe and a linked recipe, parallel progress behind an explicit fixture barrier, closing and reopening the browser before review, and restarting the coordinator with a pending clarification. Without the browser variable, the chat smoke uses the authenticated HTTP API and does not verify browser behavior.
+
+For the managed-project and interactive-preview smoke, run:
+
+```bash
+EREGION_FACTORY_SMOKE_IMAGE="sha256:${id#sha256:}" \
+EREGION_FACTORY_SMOKE_BROWSER=/usr/bin/firefox \
+  bun test tests/factory-phase-02-smoke.test.ts
+```
+
+This verifies live enrollment beside an already running job, browser closure before automated review and artifact preparation, exact static JavaScript interaction, preview restart and stale-candidate rejection. It uses `static-web-v1` and a separate single-repo `contract` recipe; both are pinned in the local fixture image.
 
 The test starts the documented stock CLI and drives the same authenticated form endpoints as the browser. It provisions disposable local Git repos and uses real Worktrunk and Podman. The labelled image substitutes a deterministic worker; the test hosts a fixture chat-completions server and seeds only disposable baseline measurements. Do not deploy this fixture image as a production worker.
 
@@ -133,6 +162,8 @@ Verified with Bun 1.4.0, Worktrunk 0.80.0 (schema 2), and rootless Podman 6.1.4.
 This evidence exercises the stock coordinator, real browser controls, and real local isolation with fixtures. It does not attest to the quality of a production model or image.
 
 **Chat-to-review verification (schema 16):** The Worktrunk implementation based on `a3e3fb8` passed the real-runtime smoke separately from `bun run verify:all`. The six smoke tests used Bun 1.4.0, Worktrunk 0.80.0 (schema 2), rootless Podman 6.1.4, headless Firefox 154.0.1, and disposable single-repo and linked-repo `contract` recipes v1. The browser saw both projects' live stages before the fixture barrier opened, then recovered both exact packet links on reopening. Another task ran while review was pending; restarting `serve` with a pending clarification preserved the decision and work run. Non-chat intake and exact approval still worked, with no merge or publication. No production model, repo, or service was used.
+
+**Managed projects and preview verification (schema 18):** The `static-web-v1` smoke used an offline-built fixture image (`sha256:56efb179c0fdd198060a2168bef6711623a66fdf4a7dd982fea415623f4e520a`), Bun 1.4.0, Worktrunk 0.80.0, rootless Podman 6.1.4 and Firefox 154.0.1. First Mate drafted a brief without starting work; the operator submitted the browser form. A new project and an unrelated existing project both ran, and the coordinator produced the verified bundle after the chat tab closed. The review form opened a no-opener preview tab, its local button worked, and CSP blocked a credentialed fetch to the dashboard. Reopening after coordinator restart served the same candidate; moving the worktree invalidated the packet. No remote, publication, deployment, or host fallback was involved.
 
 ## Troubleshooting
 

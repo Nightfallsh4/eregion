@@ -17,7 +17,7 @@ import {
 	type WorkerOutcome,
 	validQuestions,
 } from "./contracts.js";
-import { readBoundedJson, record } from "./files.js";
+import { readBoundedBytes, readBoundedJson, record } from "./files.js";
 import {
 	DEFAULT_RETENTION,
 	indexJobArtifacts,
@@ -31,7 +31,19 @@ import {
 	WorkerSandbox,
 } from "./sandbox.js";
 import { assertPrivate, FactoryStore } from "./store.js";
-import { ProjectEnrollmentService } from "./project-enrollment.js";
+import {
+	ProjectEnrollmentService,
+	type EnrollmentRecord,
+} from "./project-enrollment.js";
+import { ProjectProvisioningService } from "./provisioning.js";
+import {
+	STATIC_WEB_CHECK,
+	STATIC_WEB_RECIPE,
+	WEB_REPO,
+	staticWebVerification,
+} from "./project-recipes.js";
+import { PreviewBroker } from "./preview-broker.js";
+import { startPreviewServer } from "./dashboard-previews.js";
 import { RuntimeProjectRegistry } from "./runtime-registry.js";
 import {
 	loadProjectRegistry,
@@ -84,6 +96,7 @@ import {
 } from "./improvement.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
 import {
+	gitEnvironment,
 	safeComponent,
 	safeMountPath,
 	WorktreeProvisioner,
@@ -99,6 +112,11 @@ export interface FactoryConfig {
 	model?: string;
 	projectRegistry?: ProjectRegistry;
 	dashboard?: { secret: string; port: number };
+	localProjects?: {
+		managedRoot?: string;
+		previewPort: number;
+		previewProjects: readonly string[];
+	};
 	ingress?: { sources: SourceRegistry; port: number };
 	release?: { targets: ForgeTarget[]; credentialsFile: string };
 	/** Owner-enrolled loopback transport for coordinator management turns. */
@@ -386,8 +404,56 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			throw new Error("Intake source repository is not enrolled for execution");
 		config.ingress = { sources, port };
 	}
-	if (input.release !== undefined)
+	if (input.localProjects !== undefined) {
+		const settings = record(input.localProjects);
+		const previewPort = settings.previewPort ?? 4321;
+		const list = settings.previewProjects ?? [];
+		if (
+			!config.dashboard ||
+			!management ||
+			!projectRegistry ||
+			typeof previewPort !== "number" ||
+			!Number.isSafeInteger(previewPort) ||
+			previewPort < 0 ||
+			previewPort > 65535 ||
+			(previewPort !== 0 &&
+				[config.dashboard.port, config.ingress?.port].includes(previewPort)) ||
+			!Array.isArray(list) ||
+			list.length > 100 ||
+			list.some((id) => typeof id !== "string" || !projectRegistry.project(id))
+		)
+			throw new Error(
+				"Local projects require chartered chat, a distinct preview port and enrolled preview projects",
+			);
+		let managedRoot: string | undefined;
+		if (settings.managedRoot !== undefined) {
+			managedRoot = safeMountPath(
+				text(settings.managedRoot, "managed root", 4096),
+			);
+			assertPrivate(managedRoot, "directory");
+			const root = managedRoot;
+			if (
+				root === "/" ||
+				dirs.some(
+					(dir) =>
+						dir === root ||
+						dir.startsWith(`${root}/`) ||
+						root.startsWith(`${dir}/`),
+				) ||
+				resolve(path).startsWith(`${root}/`)
+			)
+				throw new Error(
+					"Managed root must be separate from configuration, state and existing workers",
+				);
+		}
+		config.localProjects = { managedRoot, previewPort, previewProjects: list };
+	}
+	if (input.release !== undefined) {
 		config.release = releaseEnrollment(input.release, config);
+		const root = config.localProjects?.managedRoot;
+		if (root && config.release.credentialsFile.startsWith(`${root}/`))
+			throw new Error("Release credentials must be outside the managed root");
+	}
 	if (input.improvement !== undefined) {
 		if (!config.management?.models.improvement)
 			throw new Error(
@@ -487,25 +553,72 @@ function allowsRepo(
 	);
 }
 
-function prepareProjectEnrollment(record: {
-	repo: EnrolledRepo;
-	preparedBase: string;
-	workerContext: string;
-}): { workerContext: string } {
-	assertPrivate(record.repo.clonePath, "directory");
-	assertPrivate(record.repo.workspaceRoot, "directory");
-	const base = execFileSync(
-		"git",
-		["rev-parse", `${record.repo.baseRef}^{commit}`],
-		{
-			cwd: record.repo.clonePath,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		},
-	).trim();
-	if (base !== record.preparedBase)
-		throw new Error("Prepared clone base does not match enrollment");
+function prepareProjectEnrollment(
+	config: FactoryConfig,
+	record: EnrollmentRecord,
+): { workerContext: string } {
+	const root = config.localProjects?.managedRoot;
+	const id = record.workerContext.match(/^managed:([a-f0-9-]{36})$/)?.[1];
+	const slug = record.project.id;
+	if (!root || !id || !/^[a-z][a-z0-9-]{0,62}$/.test(slug))
+		throw new Error("Managed project root or ownership is not enrolled");
+	const owned = join(root, slug),
+		marker = join(owned, ".provision");
+	const { repo, project } = record;
+	if (
+		repo.clonePath !== join(owned, "repo") ||
+		repo.workspaceRoot !== join(owned, "workspaces") ||
+		repo.baseRef !== "refs/heads/main" ||
+		repo.repoId !== WEB_REPO ||
+		repo.worktrunkPolicy !== "hooks-disabled" ||
+		record.recipeId !== STATIC_WEB_RECIPE ||
+		project.repos.length !== 1 ||
+		project.actions.join() !== "create-branch" ||
+		project.workflows.join() !== "b" ||
+		project.sources?.length ||
+		repo.qualityProfile.required.join() !== "verify" ||
+		JSON.stringify(repo.qualityProfile.commands) !==
+			JSON.stringify({ verify: STATIC_WEB_CHECK }) ||
+		repo.qualityProfile.timeoutMs !== 15_000 ||
+		JSON.stringify(project.integrationRecipes) !==
+			JSON.stringify([staticWebVerification])
+	)
+		throw new Error("Prepared recipe, paths or worker binding changed");
+	try {
+		for (const dir of [root, owned, repo.clonePath, repo.workspaceRoot])
+			assertPrivate(dir, "directory");
+		assertPrivate(marker, "file");
+		if (readBoundedBytes(marker, 128).toString() !== id) throw new Error();
+		const git = (args: string[]) =>
+			execFileSync("git", ["-c", "core.fsmonitor=false", ...args], {
+				cwd: repo.clonePath,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+				env: gitEnvironment(),
+				timeout: 3000,
+				maxBuffer: 8192,
+			}).trim();
+		if (
+			git(["rev-parse", "--show-toplevel"]) !== repo.clonePath ||
+			git(["rev-parse", "--verify", "refs/heads/main^{commit}"]) !==
+				record.preparedBase
+		)
+			throw new Error();
+	} catch {
+		throw new Error("Prepared clone, owner marker or base cannot be verified");
+	}
 	return { workerContext: record.workerContext };
+}
+function projectEnrollment(config: FactoryConfig, store: FactoryStore) {
+	const ownerRegistry = config.projectRegistry;
+	return ownerRegistry
+		? new ProjectEnrollmentService({
+				store,
+				ownerRegistry,
+				ownerRepos: config.repos ?? [config.repo],
+				prepare: (record) => prepareProjectEnrollment(config, record),
+			})
+		: undefined;
 }
 
 function localReviewService(
@@ -514,15 +627,27 @@ function localReviewService(
 	worktrees = new WorktreeProvisioner(),
 	signal?: AbortSignal,
 	registry: ProjectRegistry | undefined = config.projectRegistry,
-	repos: readonly EnrolledRepo[] = config.repos ?? [config.repo],
+	repos: Parameters<
+		typeof createLocalReviewService
+	>[0]["repos"] = config.repos ?? [config.repo],
 ) {
 	if (!registry) return undefined;
+	const run = createIntegrationRunner(config.sandbox, store.stateDir);
+	const bounded = createIntegrationRunner(
+		config.sandbox,
+		store.stateDir,
+		undefined,
+		true,
+	);
 	return createLocalReviewService({
 		store,
 		registry,
 		worktrees,
-		repos: [...repos],
-		run: createIntegrationRunner(config.sandbox, store.stateDir),
+		repos,
+		matchesWorker: (repo, binding) =>
+			binding === fingerprint({ ...config, repo }),
+		run: (recipe, ...args) =>
+			(recipe.executable === STATIC_WEB_CHECK ? bounded : run)(recipe, ...args),
 		operatorId: config.operatorId,
 		capacity: 2,
 		signal,
@@ -934,7 +1059,7 @@ export async function runFactoryCli(
 	}
 	for (const required of routes[route])
 		if (!flags.has(required)) throw new Error(`Missing --${required}`);
-	const config = loadFactoryConfig(
+	let config = loadFactoryConfig(
 		flags.get("config") ??
 			process.env.EREGION_FACTORY_CONFIG ??
 			join(homedir(), ".config/eregion-factory/config.json"),
@@ -945,6 +1070,15 @@ export async function runFactoryCli(
 	}
 	const store = FactoryStore.open(config.stateDir);
 	try {
+		if (route !== "serve" && config.localProjects) {
+			const active = projectEnrollment(config, store)?.currentRuntime();
+			if (active)
+				config = {
+					...config,
+					projectRegistry: active.registry,
+					repos: active.workers.map(({ repo }) => repo),
+				};
+		}
 		const actor = { id: config.operatorId, role: "operator" } as const;
 		const now = Date.now();
 		switch (route) {
@@ -1162,14 +1296,7 @@ async function serve(
 	const broker = new WorktreeProvisioner();
 	const worktrees = runtime.worktrees ?? broker;
 	const ownerRegistry = config.projectRegistry;
-	const enrollment = ownerRegistry
-		? new ProjectEnrollmentService({
-				store,
-				ownerRegistry,
-				ownerRepos: config.repos ?? [config.repo],
-				prepare: prepareProjectEnrollment,
-			})
-		: undefined;
+	const enrollment = projectEnrollment(config, store);
 	const registry: ProjectRegistry | undefined = enrollment
 		? new RuntimeProjectRegistry(enrollment)
 		: ownerRegistry;
@@ -1188,7 +1315,7 @@ async function serve(
 		broker,
 		controller.signal,
 		registry,
-		runtimeRepos(),
+		runtimeRepos,
 	);
 	const resources = resourceService(config, store, broker, localReview);
 	await resources?.initialise();
@@ -1201,9 +1328,10 @@ async function serve(
 			provider: modelProvider,
 			operatorId: config.operatorId,
 			displaySecrets: config.dashboard ? [config.dashboard.secret] : undefined,
+			managedProjects: Boolean(config.localProjects?.managedRoot),
 			signal: controller.signal,
 		});
-	const workers = runtimeRepos().map((repo) => {
+	const createWorker = (repo: EnrolledRepo) => {
 		const workerConfig = { ...config, repo };
 		const sandbox =
 			runtime.createSandbox?.(repo, store) ??
@@ -1227,16 +1355,45 @@ async function serve(
 					: undefined,
 			}),
 		};
-	});
-	await Promise.all(workers.map(({ sandbox }) => sandbox.verify()));
+	};
+	const workerCache = new Map<string, ReturnType<typeof createWorker>>();
+	const workers = () =>
+		runtimeRepos().flatMap((repo) => {
+			const worker = workerCache.get(fingerprint({ ...config, repo }));
+			return worker ? [worker] : [];
+		});
+	async function prepareWorker(repo: EnrolledRepo) {
+		const key = fingerprint({ ...config, repo });
+		if (workerCache.has(key)) return;
+		const worker = createWorker(repo);
+		await worker.sandbox.verify();
+		workerCache.set(key, worker);
+	}
+	const ownerIds = new Set(
+		(config.repos ?? [config.repo]).map((repo) => repo.projectId),
+	);
+	await Promise.all(
+		runtimeRepos().map(async (repo) => {
+			try {
+				await prepareWorker(repo);
+			} catch (error) {
+				if (ownerIds.has(repo.projectId)) throw error;
+				output(
+					`Managed project ${repo.projectId} blocked: worker preflight failed`,
+				);
+			}
+		}),
+	);
+	for (const blocker of enrollment?.blockers() ?? [])
+		output(`Managed enrollment blocked: ${blocker}`);
 	const tasks =
 		registry &&
 		createTaskService({
 			store,
 			registry,
 			allowsRepo: (projectId, repoId) =>
-				runtimeRepos().some(
-					(repo) => repo.projectId === projectId && repo.repoId === repoId,
+				workers().some(
+					({ repo }) => repo.projectId === projectId && repo.repoId === repoId,
 				),
 		});
 	const repoPlans =
@@ -1246,7 +1403,7 @@ async function serve(
 			registry,
 			prepareJob: (projectId, repoId, request, hint) => {
 				const charter = registry.project(projectId);
-				const worker = workers.find(
+				const worker = workers().find(
 					({ repo }) => repo.projectId === projectId && repo.repoId === repoId,
 				);
 				if (!worker || !charter?.actions.includes("create-branch")) return null;
@@ -1309,7 +1466,7 @@ async function serve(
 			},
 			prepareJob: (task, proposal) => {
 				const charter = registry.project(task.projectId);
-				const enrolled = workers.filter(
+				const enrolled = workers().filter(
 					({ repo }) =>
 						repo.projectId === task.projectId &&
 						charter?.repos.some(({ id }) => id === repo.repoId) &&
@@ -1358,6 +1515,157 @@ async function serve(
 				};
 			},
 		});
+	const settings = config.localProjects;
+	const managedRoot = settings?.managedRoot;
+	const publications: (() => void)[] = [];
+	const runStatic = createIntegrationRunner(
+		config.sandbox,
+		store.stateDir,
+		undefined,
+		true,
+	);
+	const provisioning =
+		managedRoot && enrollment && tasks && repoPlans
+			? new ProjectProvisioningService({
+					store,
+					managedRoot,
+					operatorId: config.operatorId,
+					signal: controller.signal,
+					enrollment,
+					prepareWorker: ({ repo }) => prepareWorker(repo),
+					publish: (activate) =>
+						new Promise<void>((resolve, reject) => {
+							if (controller.signal.aborted)
+								return reject(new Error("Coordinator stopping"));
+							publications.push(() => {
+								try {
+									if (controller.signal.aborted)
+										throw new Error("Coordinator stopping");
+									activate();
+									resolve();
+								} catch (error) {
+									reject(error);
+								}
+							});
+						}),
+					async scaffold() {
+						const result = await runStatic(
+							{ ...staticWebVerification, repoIds: [], args: ["--scaffold"] },
+							[],
+							randomUUID(),
+							controller.signal,
+						);
+						if (result.exitCode !== 0) throw new Error("Scaffold unavailable");
+						return record(JSON.parse(result.logs));
+					},
+					async verify({ repo, preparedBase }) {
+						try {
+							const result = await runStatic(
+								staticWebVerification,
+								[
+									{
+										revision: {
+											repoId: repo.repoId,
+											headSha: preparedBase,
+											baseSha: preparedBase,
+										},
+										checkout: repo.clonePath,
+										changedPaths: [],
+									},
+								],
+								randomUUID(),
+								controller.signal,
+							);
+							if (result.exitCode !== 0)
+								return "Scaffold verification failed in the pinned toolchain";
+						} catch {
+							if (!controller.signal.aborted)
+								return "Scaffold verification runner is unavailable; no host fallback";
+							throw new Error("Coordinator stopping");
+						}
+					},
+					enqueue(row, draft) {
+						const brief = {
+							threadId: draft.threadId,
+							version: draft.version,
+							projectId: row.slug,
+							repoIds: [WEB_REPO],
+							title: draft.title,
+							request: draft.request,
+							acceptanceCriteria: draft.acceptanceCriteria,
+							workflow: "b" as const,
+						};
+						const task = tasks.submitChatTask(
+							brief,
+							`provision:${row.requestId}`,
+						);
+						return repoPlans.attachChatBrief(task, brief, STATIC_WEB_RECIPE).id;
+					},
+				})
+			: undefined;
+	let previewServer: ReturnType<typeof startPreviewServer> | undefined;
+	const previewOrigin = (id: string) =>
+		`http://p-${id}.localhost:${previewServer?.port ?? settings?.previewPort}`;
+	const previewEnabled = (projectId: string) =>
+		Boolean(
+			settings?.previewProjects.includes(projectId) ||
+				enrollment
+					?.currentRuntime()
+					.workers.some(
+						(w) =>
+							w.repo.projectId === projectId &&
+							w.workerContext.startsWith("managed:"),
+					),
+		);
+	const previews =
+		settings && localReview && registry
+			? new PreviewBroker({
+					store,
+					operatorId: config.operatorId,
+					origin: previewOrigin,
+					currentPacket(id) {
+						const packet = store.getReviewPacket(id);
+						const task = packet && store.getTask(packet.taskId);
+						return packet &&
+							task &&
+							previewEnabled(task.projectId) &&
+							currentPlan(registry, task) &&
+							store.isCurrentReviewPacket(packet)
+							? packet
+							: undefined;
+					},
+					withSnapshot: localReview.withPreviewCandidate,
+					toolchainDigest: config.sandbox.image,
+					signal: controller.signal,
+					async build(checkout, packet) {
+						try {
+							const recipe = {
+								...staticWebVerification,
+								repoIds: packet.candidateSet.map((r) => r.repoId),
+								args: ["--preview-bundle"],
+							};
+							const result = await runStatic(
+								recipe,
+								[
+									{
+										revision: packet.candidateSet[0],
+										checkout,
+										changedPaths: [],
+									},
+								],
+								randomUUID(),
+								controller.signal,
+							);
+							if (result.exitCode !== 0) throw new Error();
+							return Buffer.from(result.logs.trimEnd());
+						} catch {
+							throw new Error(
+								"Pinned preview toolchain failed; check the offline recipe image",
+							);
+						}
+					},
+				})
+			: undefined;
 	const release =
 		config.release &&
 		(() => {
@@ -1472,7 +1780,18 @@ async function serve(
 	let resourceTurn: Promise<void> | undefined;
 	let nextResourceCheck = 0;
 	let nextImprovementInbox = 0;
+	let provisionTurn: Promise<unknown> | undefined;
+	let previewTurn: Promise<unknown> | undefined;
+	let nextProvision = 0;
 	try {
+		if (previews && settings) {
+			previewServer = startPreviewServer(
+				previews,
+				settings.previewPort,
+				previewOrigin,
+			);
+			output(`Factory private previews use *.localhost:${previewServer.port}`);
+		}
 		if (config.ingress && tasks) {
 			ingress = startIngress(
 				config.ingress.sources,
@@ -1489,6 +1808,8 @@ async function serve(
 						tasks,
 						registry,
 						management,
+						previews,
+						previewEnabled,
 						chatCommands:
 							management && localReview && registry && tasks && repoPlans
 								? createChatCommands({
@@ -1497,6 +1818,7 @@ async function serve(
 										operatorId: config.operatorId,
 										tasks,
 										repoPlans,
+										provisioning,
 									})
 								: undefined,
 						localReview,
@@ -1511,7 +1833,14 @@ async function serve(
 						sources: config.ingress?.sources,
 						release,
 						actor: { id: config.operatorId, role: "operator" },
-						allowsScope: (scope) => allowsScope(config, scope),
+						allowsScope: (scope) =>
+							!scope.repoId && registry
+								? Boolean(registry.project(scope.projectId))
+								: workers().some(
+										({ repo }) =>
+											repo.projectId === scope.projectId &&
+											(!scope.repoId || repo.repoId === scope.repoId),
+									),
 					}),
 					config.dashboard.port,
 				)
@@ -1528,10 +1857,53 @@ async function serve(
 		while (!controller.signal.aborted) {
 			try {
 				const now = Date.now();
+				for (const publish of publications.splice(0)) publish();
+				if (provisioning && !provisionTurn && now >= nextProvision) {
+					const pending = store
+						.provisions()
+						.find(
+							(row) =>
+								!["implementation-queued", "blocked"].includes(row.phase),
+						);
+					if (pending)
+						provisionTurn = provisioning
+							.reconcileProvision(pending.requestId)
+							.catch(() => {
+								nextProvision = Date.now() + 5000;
+								if (!controller.signal.aborted)
+									output("Managed project reconciliation will retry");
+							})
+							.finally(() => {
+								provisionTurn = undefined;
+							});
+				}
+				if (previews) {
+					previews.sweep();
+					if (!previewTurn) {
+						const packet = store
+							.tasks("review-ready")
+							.filter((t) => previewEnabled(t.projectId))
+							.map((t) => store.latestReviewPacket(t.id))
+							.find(
+								(p) =>
+									p &&
+									store.isCurrentReviewPacket(p) &&
+									(!previews.view(p.packetId) ||
+										previews.view(p.packetId)?.state === "preparing"),
+							);
+						if (packet)
+							previewTurn = previews
+								.preparePreview(packet.packetId, STATIC_WEB_RECIPE)
+								.catch(() => output("Preview preparation failed"))
+								.finally(() => {
+									previewTurn = undefined;
+								});
+					}
+				}
 				if (now >= nextSweep) {
 					nextSweep = now + 86_400_000;
 					for (const job of store.jobs()) {
-						const worker = workers.find(
+						const worker = workers().find(
 							({ fingerprint }) => fingerprint === job.configFingerprint,
 						);
 						if (!job.closed || !worker) continue;
@@ -1661,7 +2033,7 @@ async function serve(
 				await scheduler?.tickScheduler(now);
 				// Wait for every tick, even if one worker reports an error.
 				const results = await Promise.allSettled(
-					workers.map(({ service }) => service.tick()),
+					workers().map(({ service }) => service.tick()),
 				);
 				if (results.some(({ status }) => status === "rejected"))
 					throw new Error("A worker tick failed");
@@ -1676,7 +2048,12 @@ async function serve(
 		stop();
 		ingress?.stop(true);
 		dashboard?.stop(true);
+		previewServer?.stop(true);
+		previews?.close();
+		for (const publish of publications.splice(0)) publish();
 		await Promise.allSettled([
+			provisionTurn,
+			previewTurn,
 			...managementTurns,
 			...verifications.values(),
 			improvementTurn,

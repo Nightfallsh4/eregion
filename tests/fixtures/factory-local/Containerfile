@@ -5,3 +5,4 @@ LABEL org.eregion.factory-fixture=true
 RUN test -x /usr/bin/node || ln -s "$(command -v node)" /usr/bin/node
 COPY worker-entry.mjs /opt/eregion/extensions/eregion/factory/worker-entry.mjs
 COPY --chmod=0755 check-pair.mjs /opt/eregion/factory-agent/bin/check-pair
+COPY --chmod=0755 check-static-web.mjs /opt/eregion/factory-agent/bin/check-static-web

@@ -68,7 +68,16 @@ import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 
 import { conversationMigration, ConversationStore } from "./conversations.js";
 
-export const FACTORY_SCHEMA = 17;
+import type { ProvisionRequest } from "./provisioning.js";
+import type { PreviewRecord } from "./preview-broker.js";
+
+export const FACTORY_SCHEMA = 18;
+const projectPreviewMigration = `
+ CREATE TABLE project_provisions (id TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
+ CREATE TABLE previews (id TEXT PRIMARY KEY, packet TEXT NOT NULL, binding TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
+ CREATE INDEX previews_by_packet ON previews(packet);
+ CREATE TABLE preview_bundles (id TEXT PRIMARY KEY, data BLOB NOT NULL);
+`;
 const enrollmentMigration = `
  CREATE TABLE project_enrollment_revisions (revision INTEGER PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL, blocker TEXT);
  CREATE TABLE project_runtime_generation (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, revision INTEGER);
@@ -441,6 +450,8 @@ export class FactoryStore {
 					db.exec(`${activityMigration} PRAGMA user_version=16;`);
 				if (user_version < 17)
 					db.exec(`${enrollmentMigration} PRAGMA user_version=17;`);
+				if (user_version < 18)
+					db.exec(`${projectPreviewMigration} PRAGMA user_version=18;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -451,6 +462,122 @@ export class FactoryStore {
 
 	close(): void {
 		this.db.close();
+	}
+
+	provisions(): ProvisionRequest[] {
+		return this.db
+			.query<Body, []>("SELECT body FROM project_provisions ORDER BY rowid")
+			.all()
+			.map(({ body }) => JSON.parse(body));
+	}
+	provisionForThread(thread: string): ProvisionRequest | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM project_provisions WHERE thread=?",
+				)
+				.get(thread),
+		);
+	}
+	saveProvision(row: ProvisionRequest): void {
+		this.db
+			.transaction(() => {
+				const before = this.provisionForThread(row.threadId);
+				this.db.run(
+					"INSERT INTO project_provisions VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+					[row.requestId, row.threadId, JSON.stringify(row)],
+				);
+				if (before?.phase !== row.phase)
+					this.event(
+						Date.now(),
+						{ projectId: "", taskId: "" },
+						"provision.changed",
+						"Managed project provisioning advanced",
+					);
+			})
+			.immediate();
+	}
+	previews(packetId?: string): PreviewRecord[] {
+		const rows =
+			packetId === undefined
+				? this.db
+						.query<Body, []>("SELECT body FROM previews ORDER BY rowid")
+						.all()
+				: this.db
+						.query<Body, [string]>(
+							"SELECT body FROM previews WHERE packet=? ORDER BY rowid",
+						)
+						.all(packetId);
+		return rows.map(({ body }) => JSON.parse(body));
+	}
+	getPreview(id: string): PreviewRecord | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>("SELECT body FROM previews WHERE id=?")
+				.get(id),
+		);
+	}
+	savePreview(row: PreviewRecord): void {
+		this.db
+			.transaction(() => {
+				const before = this.getPreview(row.previewId);
+				this.db.run(
+					"INSERT INTO previews VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+					[
+						row.previewId,
+						row.packetId,
+						JSON.stringify([row.packetId, row.packetDigest, row.recipeDigest]),
+						JSON.stringify(row),
+					],
+				);
+				if (before?.state !== row.state || before.expiresAt !== row.expiresAt) {
+					const packet = this.getReviewPacket(row.packetId),
+						task = packet && this.getTask(packet.taskId);
+					if (task)
+						this.event(
+							Date.now(),
+							{ projectId: task.projectId, taskId: task.id },
+							"preview.changed",
+							"Local preview state changed",
+						);
+				}
+			})
+			.immediate();
+	}
+
+	previewBundle(id: string): Uint8Array | undefined {
+		return this.db
+			.query<{ data: Uint8Array }, [string]>(
+				"SELECT data FROM preview_bundles WHERE id=?",
+			)
+			.get(id)?.data;
+	}
+	finishPreview(row: PreviewRecord, data: Uint8Array): void {
+		this.db
+			.transaction(() => {
+				const bytes =
+					this.db
+						.query<{ bytes: number }, []>(
+							"SELECT coalesce(sum(length(data)),0) AS bytes FROM preview_bundles",
+						)
+						.get()?.bytes ?? 0;
+				if (bytes + data.byteLength > 64 * 1024 * 1024)
+					throw new Error("Preview artifact quota exceeded");
+				this.db.run("INSERT INTO preview_bundles VALUES (?,?)", [
+					row.previewId,
+					data,
+				]);
+				this.savePreview(row);
+			})
+			.immediate();
+	}
+	expirePreview(row: PreviewRecord): void {
+		this.db
+			.transaction(() => {
+				this.db.run("DELETE FROM preview_bundles WHERE id=?", [row.previewId]);
+				this.savePreview(row);
+			})
+			.immediate();
 	}
 
 	stageProjectEnrollment(record: unknown): number {
@@ -566,6 +693,14 @@ export class FactoryStore {
 			.immediate();
 	}
 
+	projectEnrollmentBlockers(): string[] {
+		return this.db
+			.query<{ blocker: string }, []>(
+				"SELECT blocker FROM project_enrollment_revisions WHERE state='blocked' ORDER BY revision DESC LIMIT 100",
+			)
+			.all()
+			.map((row) => row.blocker);
+	}
 	blockProjectEnrollment(revision: number, blocker: string): void {
 		this.db.run(
 			"UPDATE project_enrollment_revisions SET state='blocked',blocker=? WHERE revision=?",

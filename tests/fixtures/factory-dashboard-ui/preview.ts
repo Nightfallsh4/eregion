@@ -336,6 +336,7 @@ const chat: NonNullable<
 	import("../../../extensions/eregion/factory/dashboard.js").DashboardServices["chat"]
 > = {
 	enabled: true,
+	projectRecipes: [],
 	getConversation: () => ({
 		id: "fixture-conversation",
 		topics: [chatTopic],
@@ -353,6 +354,7 @@ const chat: NonNullable<
 			nextCursor: chatMessages.length,
 			resetRequired: false,
 			turnStatus: "idle",
+			provision: undefined,
 			decisions: [],
 			briefs: [
 				{

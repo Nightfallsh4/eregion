@@ -7,6 +7,7 @@ export type RepoId = string;
 export type ThreadId = string;
 
 export interface TaskBrief {
+	kind?: "existing-project";
 	threadId: ThreadId;
 	version: number;
 	projectId: string;
@@ -16,6 +17,17 @@ export interface TaskBrief {
 	acceptanceCriteria: string[];
 	workflow?: import("./workflow-policy.js").FactoryWorkflowId;
 }
+
+export interface NewProjectBrief {
+	kind: "new-project";
+	threadId: ThreadId;
+	version: number;
+	title: string;
+	request: string;
+	goals: string[];
+	acceptanceCriteria: string[];
+}
+export type ConversationBrief = TaskBrief | NewProjectBrief;
 
 export interface ConversationMessage {
 	id: string;
@@ -49,7 +61,7 @@ export interface ThreadPage {
 	items: ConversationMessage[];
 	nextCursor: number;
 	resetRequired: boolean;
-	briefs: TaskBrief[];
+	briefs: ConversationBrief[];
 	turnStatus: "pending" | "retrying" | "idle";
 	decisions: {
 		id: string;

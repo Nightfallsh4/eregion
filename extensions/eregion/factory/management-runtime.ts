@@ -21,6 +21,7 @@ import { record } from "./files.js";
 import {
 	chatText,
 	type BriefProposal,
+	type NewProjectProposal,
 	type ConversationStore,
 } from "./conversations.js";
 
@@ -30,6 +31,7 @@ export interface ManagementRuntimeOptions {
 	provider: FactoryModelProvider;
 	operatorId: string;
 	displaySecrets?: readonly string[];
+	managedProjects?: boolean;
 	signal?: AbortSignal;
 	now?: () => number;
 }
@@ -103,6 +105,7 @@ export function createManagementRuntime({
 	provider,
 	operatorId,
 	displaySecrets,
+	managedProjects,
 	signal,
 	now: clock = Date.now,
 }: ManagementRuntimeOptions) {
@@ -287,7 +290,20 @@ export function createManagementRuntime({
 			? registry.project(topic.projectId)
 			: undefined;
 		const revision = contextVersion(topic.projectId ?? "");
-		let answer: { text: string; proposal?: BriefProposal } | undefined;
+		let answer:
+			| {
+					text: string;
+					proposal?: BriefProposal;
+					newProject?: NewProjectProposal;
+			  }
+			| undefined;
+		const mayDraftProject = Boolean(
+			managedProjects &&
+				turn.role === "first-mate" &&
+				!topic.projectId &&
+				!topic.taskId &&
+				!store.provisionForThread(topic.id),
+		);
 		try {
 			if (topic.projectId && !charter)
 				throw new Error("Project no longer enrolled");
@@ -311,9 +327,10 @@ export function createManagementRuntime({
 										.slice(0, 8)
 										.map((goal) => chatText(goal, 4096, displaySecrets)),
 									workflows: charter.workflows,
-									repoIds: brief?.repoIds.length
-										? brief.repoIds
-										: charter.repos.map(({ id }) => id),
+									repoIds:
+										brief?.kind !== "new-project" && brief?.repoIds.length
+											? brief.repoIds
+											: charter.repos.map(({ id }) => id),
 								},
 							}
 						: {
@@ -331,7 +348,10 @@ export function createManagementRuntime({
 									})),
 							}),
 					replyFormat:
-						'Return {"text":"operator-visible reply","proposal"?:{"projectId":"enrolled ID","repoIds":["explicitly selected repo ID"],"title":"…","request":"…","acceptanceCriteria":["…"],"workflow"?:"…"}}. Ask if scope is ambiguous. Never claim that discussion starts work. Do not include reasoning or secrets.',
+						'Return {"text":"operator-visible reply","proposal"?:{"projectId":"enrolled ID","repoIds":["explicitly selected repo ID"],"title":"…","request":"…","acceptanceCriteria":["…"],"workflow"?:"…"}}. Ask if scope is ambiguous. Never claim that discussion starts work. Do not include reasoning or secrets.' +
+						(mayDraftProject
+							? ' For an explicitly new offline static web app, use newProject instead of proposal: {"title":"…","request":"…","goals":["…"],"acceptanceCriteria":["…"]}. Only the operator can choose the recipe and start.'
+							: ""),
 				},
 				(raw) => {
 					const input = record(raw);
@@ -352,7 +372,15 @@ export function createManagementRuntime({
 							throw new Error("Draft is outside the enrolled scope");
 						proposal = p as unknown as BriefProposal;
 					}
-					return { text: chatText(input.text, 4096, displaySecrets), proposal };
+					const newProject =
+						mayDraftProject && !proposal && input.newProject !== undefined
+							? (record(input.newProject) as unknown as NewProjectProposal)
+							: undefined;
+					return {
+						text: chatText(input.text, 4096, displaySecrets),
+						proposal,
+						newProject,
+					};
 				},
 				signal,
 			);

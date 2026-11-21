@@ -59,6 +59,12 @@ import {
 import { isOperatorDecision } from "./dashboard-view-model.js";
 import { readIntegrationLog } from "./retention.js";
 import type { ChatCommands } from "./commands.js";
+import type {
+	PreviewBroker,
+	PreviewLaunch,
+	PreviewView,
+} from "./preview-broker.js";
+import { packetPreviewInput } from "./dashboard-previews.js";
 import {
 	chatRoute,
 	createDashboardChat,
@@ -118,7 +124,12 @@ export interface DashboardSnapshot {
 			| "recipe"
 			| "rolloutNotes"
 			| "recoveryNotes"
-		> & { stale: boolean; missingArtifactIds?: number[] };
+		> & {
+			stale: boolean;
+			missingArtifactIds?: number[];
+			previewEnabled?: boolean;
+			preview?: PreviewView;
+		};
 		releases?: ReleaseOutcome[];
 	}>;
 	events: Array<{ cursor?: unknown; summary?: unknown }>;
@@ -144,11 +155,18 @@ export interface DashboardSnapshot {
 	}[];
 	sources?: (SourceStatus & { projectId: string; kind: string })[];
 }
+type PacketPreviewAction = (
+	packetId: string,
+	previewId: string,
+	version: number,
+	stop: boolean,
+) => Promise<PreviewLaunch | { taskId: string }>;
 export interface DashboardServices {
 	secret: string;
 	snapshot: () => DashboardSnapshot;
 	chat?: DashboardChat;
 	activity?: DashboardActivity;
+	packetPreview?: PacketPreviewAction;
 	currentCursor?: () => number;
 	submitTask?: (input: Record<string, unknown>) => unknown;
 	requestQuestion?: (input: Record<string, unknown>) => DecisionRequest;
@@ -185,6 +203,8 @@ export function createFactoryDashboard(options: {
 	release?: ReleaseService;
 	registry?: ProjectRegistry;
 	chatCommands?: ChatCommands;
+	previews?: PreviewBroker;
+	previewEnabled?: (projectId: string) => boolean;
 	management?: {
 		askManager(
 			input: OperatorQuestion,
@@ -238,6 +258,13 @@ export function createFactoryDashboard(options: {
 							options.registry.project(task.projectId)?.version !==
 								task.charterVersion),
 				),
+			previewEnabled: Boolean(
+				options.previews && options.previewEnabled?.(task.projectId),
+			),
+			preview:
+				options.previews && options.previewEnabled?.(task.projectId)
+					? options.previews.view(packet.packetId)
+					: undefined,
 			missingArtifactIds: packet.evidence.artifactIds.filter(
 				(id) => !store.getArtifact(id),
 			),
@@ -269,6 +296,28 @@ export function createFactoryDashboard(options: {
 			if (task.id !== taskId) throw new Error("Unknown packet for this task");
 			return visibleEvidence(packet, task);
 		},
+		packetPreview: options.previews
+			? async (packetId, id, version, stop) => {
+					const { packet, task } = authorizePacket(packetId);
+					const broker = options.previews;
+					if (
+						!broker ||
+						!options.previewEnabled?.(task.projectId) ||
+						packet.version !== version ||
+						broker.view(packetId)?.previewId !== id
+					)
+						throw new Error("Preview is stale or unavailable");
+					if (stop) {
+						await broker.stopPreview(id);
+						return { taskId: task.id };
+					}
+					return broker.openPreview(actor, {
+						packetId,
+						previewId: id,
+						packetVersion: version,
+					});
+				}
+			: undefined,
 		packetArtifact: (id, artifactId) => {
 			const { packet } = authorizePacket(id);
 			const artifact = store.getArtifact(artifactId);
@@ -980,6 +1029,47 @@ export function createDashboardHandler(
 							{ status: 404, currentPath: "/operations" },
 						)
 					: new Response("Not found", { status: 404 });
+			}
+		}
+		const localPreview =
+			/^\/api\/packets\/([a-zA-Z0-9_-]{1,128})\/preview\/(open|stop)$/.exec(
+				url.pathname,
+			);
+		if (localPreview && request.method === "POST") {
+			if (!services.packetPreview)
+				return new Response("Not found", { status: 404 });
+			try {
+				const body = await packetPreviewInput(request, form);
+				const result = await services.packetPreview(
+					localPreview[1],
+					body.previewId,
+					body.packetVersion,
+					localPreview[2] === "stop",
+				);
+				return form
+					? new Response(null, {
+							status: 303,
+							headers: {
+								location:
+									"url" in result
+										? result.url
+										: `${taskPath(result.taskId)}?packet=${encodeURIComponent(localPreview[1])}`,
+								"cache-control": "no-store",
+								"referrer-policy": "no-referrer",
+							},
+						})
+					: json(result);
+			} catch (error) {
+				const message =
+					error instanceof Error && error.message.startsWith("Two previews")
+						? error.message
+						: "Preview is stale or unavailable. Return to the current packet and try again.";
+				return form
+					? renderDashboardPage(
+							`<h1>Preview not opened</h1><p>${escapeHtml(message)}</p><p><a href="/">Return to the factory</a></p>`,
+							{ status: 409 },
+						)
+					: json({ error: message }, 409);
 			}
 		}
 		const previewRoute = /^\/api\/requests\/([^/]+)\/preview$/.exec(
