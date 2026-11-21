@@ -4,6 +4,8 @@ import type {
 	ParentTask,
 	RepoPlan,
 	RepoRunKey,
+	Task,
+	TaskBrief,
 	TaskId,
 } from "./contracts.js";
 import { recipeBinding, type ProjectRegistry } from "./projects.js";
@@ -184,6 +186,35 @@ export class RepoPlanService {
 			(this.options.now ?? Date.now)(),
 			recipe && recipeBinding(recipe),
 			charter.version,
+		);
+	}
+
+	/** Coordinator-owned PM admission for an operator-confirmed brief. This
+	 * deterministic plan delegates only the selected repos, never model text
+	 * as an authorization, and still uses the canonical PM recipe checks. */
+	attachChatBrief(task: Task, brief: TaskBrief, recipeId: string): ParentTask {
+		const recipe = this.options.registry.recipe(task.projectId, recipeId);
+		if (
+			!recipe ||
+			task.projectId !== brief.projectId ||
+			task.chatBrief?.threadId !== brief.threadId ||
+			task.chatBrief.version !== brief.version
+		)
+			throw new Error("Brief and enrolled repository plan no longer match");
+		const request = `${brief.request}\n\nProduct acceptance criteria (not the verification recipe):\n${brief.acceptanceCriteria.map((item) => `- ${item}`).join("\n")}`;
+		return this.attachRepoPlan(
+			task.id,
+			{
+				jobs: brief.repoIds.map((repoId) => ({
+					repoId,
+					request,
+					dependsOn: [],
+					workflow: brief.workflow,
+				})),
+				acceptance: { repoIds: brief.repoIds, scenario: recipe.scenario },
+			},
+			{ role: "project-manager", id: `project-manager:${task.projectId}` },
+			recipeId,
 		);
 	}
 

@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
+	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -8,17 +11,25 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type {
 	EnrolledRepo,
 	IntegrationRecipeConfig,
 } from "../extensions/eregion/factory/contracts.js";
+import {
+	createDashboardHandler,
+	createFactoryDashboard,
+} from "../extensions/eregion/factory/dashboard.js";
 import { createLocalReviewService } from "../extensions/eregion/factory/local-review.js";
 import {
 	ProjectRegistry,
 	recipeBinding,
 } from "../extensions/eregion/factory/projects.js";
-import { FactoryStore } from "../extensions/eregion/factory/store.js";
+import {
+	FACTORY_SCHEMA,
+	FactoryStore,
+} from "../extensions/eregion/factory/store.js";
+import { readIntegrationLog } from "../extensions/eregion/factory/retention.js";
 import { createTaskService } from "../extensions/eregion/factory/tasks.js";
 import { WorktreeProvisioner } from "../extensions/eregion/factory/worktrees.js";
 
@@ -215,6 +226,192 @@ test("uncommitted_work_is_bound_without_changing_operator_checkout; review_holds
 			first.packetId,
 		);
 		expect(runs()).toBe(1);
+	});
+});
+
+test("populated v14 and v15 upgrades preserve a paused decision, exact review and retained evidence", async () => {
+	await exercise(async ({ service, store, taskId }) => {
+		const packet = await service.verifyLocalTask(taskId);
+		if (!packet) throw new Error("Missing fixture review packet");
+		const review = service.requestLocalReview(packet.packetId);
+		const now = Date.now();
+		const task = {
+			id: "beta-paused",
+			projectId: "beta",
+			title: "Beta fixture",
+			request: "Pause here",
+			source: { kind: "manual" as const, externalId: "beta-paused" },
+			state: "queued" as const,
+			version: 0,
+			createdAt: now,
+			charterVersion: 1,
+		};
+		store.submitTask(task, now);
+		store.reserveTask(task.id, 1, now, 2, () => ({
+			repoId: "api",
+			configFingerprint: "fixture",
+			options: {
+				request: task.request,
+				qualityProfile: {
+					required: ["unit"],
+					commands: { unit: "true" },
+					timeoutMs: 1000,
+				},
+			},
+		}));
+		const job = store.jobsForTask(task.id)[0];
+		const lease = store.reserveJob(job.key, now);
+		if (!lease) throw new Error("Could not reserve the waiting fixture");
+		store.reconcileJob(
+			job.key,
+			lease.version,
+			"dead",
+			{
+				status: "paused",
+				checkpointId: "beta-checkpoint",
+				request: {
+					kind: "clarification",
+					payload: {
+						questions: [
+							{ id: "choice", text: "Which output?", options: ["A", "B"] },
+						],
+					},
+				},
+			},
+			now,
+			operator.id,
+		);
+		const decision = store
+			.decisions()
+			.find(({ scope }) => scope.taskId === task.id);
+		if (!decision) throw new Error("No paused decision found");
+		const threadId = store.conversations.createTopic(operator, {
+			submissionId: "migration",
+			title: "An existing Phase 01 discussion",
+		});
+		store.conversations.postMessage(operator, {
+			submissionId: "question",
+			threadId,
+			text: "Will my messages survive?",
+		});
+		for (const version of [14, 15]) {
+			const dir = join(dirname(store.stateDir), `version-${version}`);
+			mkdirSync(dir, { mode: 0o700 });
+			const source = new Database(join(store.stateDir, "factory.sqlite"), {
+				readonly: true,
+			});
+			const file = join(dir, "factory.sqlite");
+			try {
+				source.run("VACUUM INTO ?", [file]);
+			} finally {
+				source.close();
+			}
+			chmodSync(file, 0o600);
+			const fixture = new Database(file);
+			try {
+				fixture.exec(
+					"DROP TABLE worker_activity; DROP TABLE worker_activity_cursor; DROP INDEX events_task_cursor; ALTER TABLE chat_messages DROP COLUMN packet;",
+				);
+				if (version === 14)
+					fixture.exec(
+						"DROP TABLE chat_topics; DROP TABLE chat_briefs; DROP TABLE chat_messages; DROP TABLE chat_submissions; DROP TABLE chat_turns;",
+					);
+				fixture.exec(
+					`PRAGMA user_version=${version}; PRAGMA wal_checkpoint(TRUNCATE);`,
+				);
+			} finally {
+				fixture.close();
+			}
+			const recovery = join(dir, "before-migration.sqlite");
+			copyFileSync(file, recovery);
+			chmodSync(recovery, 0o600);
+			for (let restart = 0; restart < 2; restart++) {
+				const migrated = FactoryStore.open(dir);
+				try {
+					expect(migrated.getTask(task.id)?.state).toBe("waiting");
+					expect(migrated.getDecision(decision.requestId)).toEqual(decision);
+					expect(migrated.latestReviewPacket(taskId)).toEqual(packet);
+					expect(migrated.getDecision(review.requestId)).toEqual(review);
+					const artifact = migrated.getArtifact(packet.evidence.artifactIds[0]);
+					if (!artifact)
+						throw new Error("Evidence index did not survive migration");
+					expect(readIntegrationLog(artifact)).toBe("Integration output");
+					expect(
+						migrated.conversations.getConversation(operator).topics,
+					).toHaveLength(version === 14 ? 0 : 1);
+					if (version === 15)
+						expect(
+							migrated.conversations.getThread(operator, threadId).turnStatus,
+						).toBe("pending");
+				} finally {
+					migrated.close();
+				}
+			}
+			expect(readFileSync(recovery).readUInt32BE(60)).toBe(version);
+			expect(readFileSync(file).readUInt32BE(60)).toBe(FACTORY_SCHEMA);
+			const tooNew = new Database(file);
+			try {
+				tooNew.exec(`PRAGMA user_version=${FACTORY_SCHEMA + 1};`);
+			} finally {
+				tooNew.close();
+			}
+			expect(() => FactoryStore.open(dir)).toThrow(
+				"Unsupported factory schema",
+			);
+		}
+	});
+});
+
+test("an exact historical packet page never offers approval for a newer packet", async () => {
+	await exercise(async ({ service, store, taskId, registry }) => {
+		const old = await service.verifyLocalTask(taskId);
+		const workspace = store.jobsForTask(taskId)[0].workspace;
+		if (!old || !workspace) throw new Error("Fixture evidence unavailable");
+		service.requestLocalReview(old.packetId);
+		for (const { workspace } of store.jobsForTask(taskId)) {
+			if (!workspace) throw new Error("Missing fixture workspace");
+			writeFileSync(
+				join(workspace.path, "contract.txt"),
+				"revised candidate\n",
+			);
+		}
+		const current = await service.verifyLocalTask(taskId);
+		if (!current) throw new Error("Missing current packet");
+		service.requestLocalReview(current.packetId);
+		const origin = "http://127.0.0.1:4318",
+			secret = "fixture-only";
+		const handle = createDashboardHandler(
+			createFactoryDashboard({
+				secret,
+				store,
+				registry,
+				actor: operator,
+				allowsScope: () => true,
+				localReview: service,
+			}),
+			() => origin,
+		);
+		const session = await handle(
+			new Request(`${origin}/session`, {
+				method: "POST",
+				headers: { origin },
+				body: JSON.stringify({ secret }),
+			}),
+		);
+		const cookie = session.headers.get("set-cookie")?.split(";")[0] ?? "";
+		async function page(packetId: string) {
+			return (
+				await handle(
+					new Request(`${origin}/tasks/${taskId}?packet=${packetId}`, {
+						headers: { cookie },
+					}),
+				)
+			).text();
+		}
+		expect(await page(current.packetId)).toContain("Accept exact packet");
+		const history = await page(old.packetId);
+		expect(history).toContain(`${old.packetId}</code> v1 (stale)`);
+		expect(history).not.toContain("Accept exact packet");
 	});
 });
 

@@ -70,6 +70,18 @@ Stock local review uses the passing automated recipe, not screenshots or manual 
 
 Logs for successful closed runs normally expire after 14 days, failures/cancellations after 30 days, with a 512 MiB cap on tracked raw files. Holds and pending evidence take precedence. Compact outcomes use a separate 180-day telemetry policy. Download needed integration evidence via the authenticated packet link while retained; source, branches and worktrees are outside this sweep.
 
+## First Mate chat and exact local review
+
+Open **First Mate chat** on the dashboard and create a topic for each change. Describe the request there; First Mate can hand the topic to its Project Manager without making you repeat the brief. Discussion alone never queues work. Review the current brief's project, exact repository IDs, request, acceptance criteria, and optional workflow. Correct the scope with **Draft or edit brief** if necessary, then select **Start task from brief**. Superseded briefs cannot start work. Ordinary starts do not ask for another approval; clarifications, permissions, and opted-in design sign-off still do.
+
+Enroll exactly one trusted, versioned `integrationRecipes` entry for each exact repository set you intend to start from chat. A one-repo recipe uses the same schema as the `pair` recipe above, with a single `repoIds` entry and an executable that checks that candidate. Start is blocked if there is no unique matching recipe. Correct the enrollment, restart `serve` if configuration changed, and save a new brief version before retrying. Chat plans run the selected repository jobs independently; use the existing PM-led task intake for custom repository dependencies. If model-backed management or local review is unavailable, continue to use **New task** or the CLI.
+
+Open **Task activity** from a topic to see scoped roles, workflow stages and redacted excerpts. The activity view can be narrowed to one repo or paged from the beginning. It marks output that was truncated or expired; it never substitutes that output for review evidence. After closing and reopening the browser, sign in and return to your topics. The conversation retains its decision links and links to the exact review packet. A passing recipe means the configured check passed for those candidate revisions; inspect the actual changes and test evidence against the brief's product criteria before approving. Reviews still do not merge, publish, or deploy.
+
+### Upgrading an existing pilot
+
+Before first running this version, stop the coordinator cleanly and take a private backup of the state directory (including retained artifacts) and configuration. Run `doctor` before `serve`: it reports the installed and supported schema without migrating data. This version upgrades the Phase 00 schema (14) to 16. Keep the backup together with the prior coordinator revision if you need to roll back; an older binary cannot read the upgraded database. `serve` migrates in a SQLite transaction.
+
 ## Disposable smoke (no Git remote)
 
 Use an already-present Node 22.19+ image (shell, Git and curl available), then run from the Eregion checkout:
@@ -83,6 +95,8 @@ id=$(< /tmp/eregion-local-smoke.iid)
 EREGION_FACTORY_SMOKE_IMAGE="sha256:${id#sha256:}" bun test tests/factory-turnkey-serve.test.ts
 ```
 
+To also exercise First Mate chat in a disposable headless Firefox profile, export `EREGION_FACTORY_SMOKE_BROWSER=/usr/bin/firefox` before running the same test command. The chat smoke covers a one-repo recipe and a linked recipe, parallel progress behind an explicit fixture barrier, closing and reopening the browser before review, and restarting the coordinator with a pending clarification. Without the browser variable, the chat smoke uses the authenticated HTTP API and does not verify browser behavior.
+
 The test starts the documented stock CLI and drives the same authenticated form endpoints as the browser. It provisions disposable local Git repos and uses real Worktrunk and Podman. The labelled image substitutes a deterministic worker; the test hosts a fixture chat-completions server and seeds only disposable baseline measurements. Do not deploy this fixture image as a production worker.
 
 ### Dashboard review scenes
@@ -91,7 +105,7 @@ The test starts the documented stock CLI and drives the same authenticated form 
 bun tests/fixtures/factory-dashboard-ui/preview.ts busy
 ```
 
-Sign in with the printed **fixture-only secret**. Restart with `working` (no decisions owed), `waiting`, `idle` (completed history and a backlog), `fresh`, `disconnected`, or `stale` instead of `busy` to replay those states. The fixture uses loopback and in-memory data; it never opens your factory state directory or calls a forge.
+Sign in with the printed **fixture-only secret**. Open **First Mate chat → Invoice exports** to inspect the fixture handoff, versioned brief, and start control. Restart with `working` (no decisions owed), `waiting`, `idle` (completed history and a backlog), `fresh`, `disconnected`, or `stale` instead of `busy` to replay those states. The fixture uses loopback and in-memory data; it never opens your factory state directory or calls a forge.
 
 To replay live changes, set `origin` and `secret` to the two printed values and run one command at a time while the browser is open:
 
@@ -117,6 +131,8 @@ Verified with Bun 1.4.0, Worktrunk 0.80.0 (schema 2), and rootless Podman 6.1.4.
 | Browser | A separate headless Firefox check confirmed sign-in, HTML submission and detail navigation, live manager replies, and a clarification answered through the form before the job resumed. |
 
 This evidence exercises the stock coordinator, real browser controls, and real local isolation with fixtures. It does not attest to the quality of a production model or image.
+
+**Chat-to-review verification (schema 16):** The Worktrunk implementation based on `a3e3fb8` passed the real-runtime smoke separately from `bun run verify:all`. The six smoke tests used Bun 1.4.0, Worktrunk 0.80.0 (schema 2), rootless Podman 6.1.4, headless Firefox 154.0.1, and disposable single-repo and linked-repo `contract` recipes v1. The browser saw both projects' live stages before the fixture barrier opened, then recovered both exact packet links on reopening. Another task ran while review was pending; restarting `serve` with a pending clarification preserved the decision and work run. Non-chat intake and exact approval still worked, with no merge or publication. No production model, repo, or service was used.
 
 ## Troubleshooting
 

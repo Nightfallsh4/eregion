@@ -304,6 +304,7 @@ export async function runBuildWorkflow(
 			permissionWorkflow: "B",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
+				factory?.activity?.(event);
 				appendProgress(cwd, state, event);
 				saveState(cwd, state, pi, false);
 				updateUI(ctx, state);
@@ -376,6 +377,13 @@ export async function runBuildWorkflow(
 			state.phase = "build quality";
 			state.status = "running";
 			state.latestOutput = `Running required project quality commands: ${qualityConfig.required.join(", ")}`;
+			factory?.activity?.({
+				timestamp: Date.now(),
+				agent: "quality",
+				phase: "build quality",
+				kind: "started",
+				message: "",
+			});
 			appendProgress(cwd, state, {
 				timestamp: Date.now(),
 				agent: "quality",
@@ -406,6 +414,20 @@ export async function runBuildWorkflow(
 				};
 				results.push(qualityRun);
 				state.qualityRuns = [...(state.qualityRuns || []), qualityRun];
+				factory?.activity?.({
+					timestamp: qualityRun.completedAt,
+					agent: "quality",
+					phase: "build quality",
+					kind: result.exitCode === 0 ? "completed" : "failed",
+					message: "",
+				});
+				factory?.activity?.({
+					timestamp: qualityRun.completedAt,
+					agent: "quality",
+					phase: "build quality",
+					kind: "stderr",
+					message: result.stderr || result.stdout,
+				});
 				appendProgress(cwd, state, {
 					timestamp: qualityRun.completedAt,
 					agent: "quality",

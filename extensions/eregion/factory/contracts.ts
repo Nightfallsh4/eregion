@@ -4,6 +4,63 @@ import type { ReviewerCandidate } from "./reviewer-candidate.js";
 
 export type ProjectId = string;
 export type RepoId = string;
+export type ThreadId = string;
+
+export interface TaskBrief {
+	threadId: ThreadId;
+	version: number;
+	projectId: string;
+	repoIds: string[];
+	title: string;
+	request: string;
+	acceptanceCriteria: string[];
+	workflow?: import("./workflow-policy.js").FactoryWorkflowId;
+}
+
+export interface ConversationMessage {
+	id: string;
+	cursor: number;
+	threadId: ThreadId;
+	role: "operator" | ManagerRole | "coordinator";
+	actorId: string;
+	text: string;
+	at: number;
+	packetId?: string;
+}
+
+export interface ConversationTopic {
+	id: ThreadId;
+	title: string;
+	version: number;
+	projectId?: string;
+	taskId?: string;
+}
+
+export interface ConversationView {
+	id: string;
+	topics: ConversationTopic[];
+	items: ConversationMessage[];
+	nextCursor: number;
+	resetRequired: boolean;
+}
+
+export interface ThreadPage {
+	topic: ConversationTopic;
+	items: ConversationMessage[];
+	nextCursor: number;
+	resetRequired: boolean;
+	briefs: TaskBrief[];
+	turnStatus: "pending" | "retrying" | "idle";
+	decisions: {
+		id: string;
+		role: string;
+		via: ManagerRole[];
+		kind: DecisionRequest["kind"];
+		status: string;
+	}[];
+	review?: { taskId: string; packetId: string; stale: boolean };
+}
+
 export type TaskId = string;
 export type JobId = string;
 export type RequestId = string;
@@ -225,7 +282,18 @@ export interface ApprovedDesign {
 	previewDir: string;
 	scope: DesignScope;
 }
+export interface WorkerActivity {
+	attempt: number;
+	sequence: number;
+	role: string;
+	stage: string;
+	kind: string;
+	text?: string;
+	expired?: boolean;
+}
+
 export interface FactoryWorkflowInvocation {
+	activity?: (event: import("../one-for-all/types.js").ProgressEvent) => void;
 	key: RepoRunKey;
 	runId: RunId;
 	version: number;
@@ -448,6 +516,9 @@ export interface Task {
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
 	recipe?: RecipeBinding;
+	/** Product intent; a passing trusted recipe does not certify every criterion. */
+	acceptanceCriteria?: string[];
+	chatBrief?: { threadId: ThreadId; version: number };
 	blocker?: string;
 	waitingReason?: "triage" | "capacity" | "decision" | "blocker";
 }

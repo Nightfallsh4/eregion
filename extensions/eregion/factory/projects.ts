@@ -63,7 +63,6 @@ function recipes(
 			typeof raw.version !== "number" ||
 			!Number.isSafeInteger(raw.version) ||
 			raw.version <= 0 ||
-			repoIds.length < 2 ||
 			repoIds.length > 20 ||
 			new Set(repoIds).size !== repoIds.length ||
 			repoIds.some((repoId) => !repos.includes(repoId)) ||

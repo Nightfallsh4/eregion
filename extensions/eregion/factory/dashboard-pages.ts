@@ -18,6 +18,7 @@ import type { DashboardServices, DashboardSnapshot } from "./dashboard.js";
 import { renderProductionLine } from "./dashboard-production-line.js";
 import { decisionHoldsWork, describeRepoJob } from "./dashboard-progress.js";
 import { isFactoryWorkflow } from "./workflow-policy.js";
+import { renderTaskActivity } from "./dashboard-activity.js";
 
 type TaskSummary = DashboardSnapshot["tasks"][number];
 type DashboardViewEvent = NonNullable<
@@ -28,6 +29,8 @@ interface Context {
 	services: DashboardServices;
 	now: number;
 	projectId?: string;
+	activityRepo?: string;
+	activityAfter?: number;
 }
 
 function projectFilter({ snapshot, projectId }: Context, path: string): string {
@@ -170,11 +173,14 @@ function webLink(value: string): string {
 }
 
 function evidence(task: TaskSummary): string {
+	const criteria = task.acceptanceCriteria?.length
+		? `<h3>Product acceptance criteria</h3><p>The pinned recipe below does not by itself prove these criteria. Review the candidate revisions and <a href="#workflow-activity">test and quality activity</a>.</p><ul>${task.acceptanceCriteria.map((criterion) => `<li>${escapeHtml(criterion)}</li>`).join("")}</ul>`
+		: "";
 	const packet = task.packet;
 	const review = packet
-		? `<p>Packet <code>${escapeHtml(packet.packetId)}</code> v${packet.version}${packet.stale ? " (stale)" : ""} · ${escapeHtml(packet.evidence.result)}</p><p>${escapeHtml(packet.acceptance.scenario)}</p>${packet.recipe ? `<p>Recipe ${escapeHtml(packet.recipe.id)} v${packet.recipe.version} · exit ${escapeHtml(packet.evidence.exitCode)} (local inspection only)</p><ul>${packet.evidence.artifactIds.map((id) => `<li><a href="/api/packets/${encodeURIComponent(packet.packetId)}/artifacts/${id}">Integration output ${id}</a></li>`).join("")}</ul>` : ""}${packet.linkedPrs.length ? `<ul>${packet.linkedPrs.map((pr) => `<li>${escapeHtml(pr.repoId)}: ${webLink(pr.url)}</li>`).join("")}</ul>` : ""}<details><summary>Candidate refs and evidence details</summary><ul>${packet.candidateSet.map(({ repoId, headSha, baseSha }) => `<li>${escapeHtml(repoId)}: head <code>${escapeHtml(headSha)}</code> · base <code>${escapeHtml(baseSha)}</code></li>`).join("")}</ul><pre>${escapeHtml(JSON.stringify({ evidence: packet.evidence, rollout: packet.rolloutNotes, recovery: packet.recoveryNotes }, null, 2))}</pre></details>`
+		? `<p>Packet <code>${escapeHtml(packet.packetId)}</code> v${packet.version}${packet.stale ? " (stale)" : ""} · ${escapeHtml(packet.evidence.result)}</p><p>${escapeHtml(packet.acceptance.scenario)}</p>${packet.recipe ? `<p>Recipe ${escapeHtml(packet.recipe.id)} v${packet.recipe.version} · exit ${escapeHtml(packet.evidence.exitCode)} (local inspection only)</p><ul>${packet.evidence.artifactIds.map((id) => (packet.missingArtifactIds?.includes(id) ? `<li>Integration output ${id} is unavailable or expired.</li>` : `<li><a href="/api/packets/${encodeURIComponent(packet.packetId)}/artifacts/${id}">Integration output ${id}</a></li>`)).join("")}</ul>` : ""}${packet.linkedPrs.length ? `<ul>${packet.linkedPrs.map((pr) => `<li>${escapeHtml(pr.repoId)}: ${webLink(pr.url)}</li>`).join("")}</ul>` : ""}<details><summary>Candidate refs and evidence details</summary><ul>${packet.candidateSet.map(({ repoId, headSha, baseSha }) => `<li>${escapeHtml(repoId)}: head <code>${escapeHtml(headSha)}</code> · base <code>${escapeHtml(baseSha)}</code></li>`).join("")}</ul><pre>${escapeHtml(JSON.stringify({ evidence: packet.evidence, rollout: packet.rolloutNotes, recovery: packet.recoveryNotes }, null, 2))}</pre></details>`
 		: '<p class="empty">No integration packet recorded.</p>';
-	return `${review}${task.releases?.map((release) => `<details><summary>${escapeHtml(release.status)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}</summary><p>${escapeHtml(release.reason)}</p><pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></details>`).join("") ?? ""}`;
+	return `${criteria}${review}${task.releases?.map((release) => `<details><summary>${escapeHtml(release.status)}${release.uncertainOrder ? ` · uncertain action ${release.uncertainOrder}` : ""}</summary><p>${escapeHtml(release.reason)}</p><pre>${escapeHtml(JSON.stringify(release.applied, null, 2))}</pre></details>`).join("") ?? ""}`;
 }
 
 export function taskDetail(
@@ -199,6 +205,44 @@ export function taskDetail(
 	};
 	const view = buildDashboardView(scoped, { now, actorId: services.actorId });
 	const event = view.recentActivity[0];
+	let activity:
+		| ReturnType<NonNullable<DashboardServices["activity"]>>
+		| undefined;
+	try {
+		if (typeof task.id === "string")
+			activity = services.activity?.(
+				task.id,
+				context.activityAfter,
+				context.activityRepo,
+			);
+	} catch {
+		return page(
+			'<h1>Unknown activity scope</h1><p><a href="/">Return to Overview</a></p>',
+			context,
+			"detail",
+			404,
+		);
+	}
+	const activityPath = (after?: number) => {
+		const search = new URLSearchParams();
+		if (projectId !== undefined) search.set("project", projectId);
+		if (context.activityRepo !== undefined)
+			search.set("repo", context.activityRepo);
+		if (after !== undefined) search.set("after", String(after));
+		return `${taskPath(task.id)}${search.size ? `?${escapeHtml(search.toString())}` : ""}#workflow-activity`;
+	};
+	const activityHistory = activity
+		? context.activityAfter === undefined || activity.resetRequired
+			? activity.items.length === 50
+				? `<a href="${activityPath(0)}">Read activity from the beginning</a>`
+				: ""
+			: `<a href="${activityPath()}">Latest activity</a>${activity.items.length === 50 ? ` · <a href="${activityPath(activity.nextCursor)}">Next activity page</a>` : ""}`
+		: "";
+	const repos = [...new Set(task.jobs?.map(({ repoId }) => repoId))];
+	const activityFilter =
+		activity && repos.length
+			? `<nav aria-label="Filter workflow activity"><a href="${scopedPath(taskPath(task.id), projectId)}#workflow-activity">All repositories</a>${repos.map((repo) => ` · <a href="${scopedPath(taskPath(task.id), projectId)}${projectId === undefined ? "?" : "&amp;"}repo=${encodeURIComponent(repo)}#workflow-activity"${repo === context.activityRepo ? ' aria-current="page"' : ""}>${escapeHtml(repo)}</a>`).join("")}</nav>`
+			: "";
 	const { status, progress } = projectDashboardTask(
 		task,
 		event,
@@ -222,7 +266,7 @@ export function taskDetail(
 					return `<article class="work-row" data-live-key="detail-job-${identity}" data-progress-job="${identity}" data-job-state="${escapeHtml(job.state)}" data-event-cursor="${progress.lastObserved?.cursor ?? ""}"><div class="work-row__title"><strong>${escapeHtml(job.repoId)}</strong><span class="status status--${tone}">${label}</span></div><span class="meta">Workflow ${escapeHtml(job.workflow || "not recorded")}</span><details><summary>Repository refs</summary><p>Run <code>${escapeHtml(job.runId)}</code>${job.branch ? ` · branch <code>${escapeHtml(job.branch)}</code>` : ""}${job.baseSha ? ` · base <code>${escapeHtml(job.baseSha)}</code>` : ""}${job.reviewCommitSha ? ` · candidate <code>${escapeHtml(job.reviewCommitSha)}</code>` : ""}</p></details></article>`;
 				})
 				.join("") || '<p class="empty">No jobs started.</p>'
-		}</div></section><section class="detail-section"><h2>Integration evidence</h2><div data-live-key="task-evidence">${evidence(task)}</div></section><section class="detail-section"><h2>Decision and activity history</h2><div data-live-key="task-activity">${event ? `<p>${timestamp(event.timestamp)} · ${escapeHtml(event.summary)}</p><details><summary>Recent event history (newest first)</summary><ol>${view.recentActivity.map((item) => `<li>${timestamp(item.timestamp)} · ${escapeHtml(item.summary)}</li>`).join("")}</ol></details>` : '<p class="empty">No recent recorded activity</p>'}</div>${renderDecisionInbox(view, services, projectId, true, "history")}</section><details><summary>Task request${task.sourceContext ? " and source context" : ""}</summary><p class="meta">Task <code>${escapeHtml(task.id)}</code> · source ${escapeHtml(task.source || "not recorded")}${task.workflow ? ` · workflow ${escapeHtml(task.workflow)}` : ""}</p><pre>${escapeHtml(task.request)}</pre>${task.sourceContext ? `<p>Untrusted source context:</p><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p>` : ""}</details><section class="detail-section"><h2>Ask a manager</h2>${ask}</section>`,
+		}</div></section>${task.chatBrief ? `<p><a href="/chat?thread=${encodeURIComponent(task.chatBrief.threadId)}">Open conversation brief v${task.chatBrief.version}</a></p>` : ""}${activityFilter}${renderTaskActivity(activity)}<p data-live-key="workflow-history-navigation">${activityHistory}</p><section class="detail-section" id="integration-evidence"><h2>Integration evidence</h2><div data-live-key="task-evidence">${evidence(task)}</div></section><section class="detail-section"><h2>Decision and activity history</h2><div data-live-key="task-activity">${event ? `<p>${timestamp(event.timestamp)} · ${escapeHtml(event.summary)}</p><details><summary>Recent event history (newest first)</summary><ol>${view.recentActivity.map((item) => `<li>${timestamp(item.timestamp)} · ${escapeHtml(item.summary)}</li>`).join("")}</ol></details>` : '<p class="empty">No recent recorded activity</p>'}</div>${renderDecisionInbox(view, services, projectId, true, "history")}</section><details><summary>Task request${task.sourceContext ? " and source context" : ""}</summary><p class="meta">Task <code>${escapeHtml(task.id)}</code> · source ${escapeHtml(task.source || "not recorded")}${task.workflow ? ` · workflow ${escapeHtml(task.workflow)}` : ""}</p><pre>${escapeHtml(task.request)}</pre>${task.sourceContext ? `<p>Untrusted source context:</p><pre>${escapeHtml(task.sourceContext.text)}</pre><p>${escapeHtml(task.sourceContext.url)}</p>` : ""}</details><section class="detail-section"><h2>Ask a manager</h2>${ask}</section>`,
 		context,
 		"detail",
 		draft ? 400 : 200,

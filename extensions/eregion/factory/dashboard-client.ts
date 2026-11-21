@@ -179,6 +179,12 @@ export function decisionUpdate(
 function initializeDashboard() {
 	const root = document.querySelector<HTMLElement>("main[data-cursor]");
 	if (!root) return;
+	const chatComposer = root.querySelector<HTMLFormElement>(
+		"[data-chat-composer]",
+	);
+	// Chat replies have their own durable cursor, not job events. Refresh keyed
+	// snapshots while retaining the composer (including selection and focus).
+	const chatRefreshMs = 4000;
 	const label = document.getElementById("factory-connection-label");
 	const last = document.querySelector<HTMLTimeElement>("#factory-confirmed");
 	const signIn = document.getElementById("factory-sign-in-again");
@@ -602,14 +608,23 @@ function initializeDashboard() {
 		});
 	});
 	function deadline(snapshot: HTMLElement): number {
-		return snapshot.dataset.nextExpiry === undefined
-			? Infinity
-			: performance.now() +
-					Math.max(
+		const ttl =
+			snapshot.dataset.nextExpiry === undefined
+				? Infinity
+				: Math.max(
 						0,
 						Number(snapshot.dataset.nextExpiry) -
 							Number(snapshot.dataset.renderedAt),
 					);
+		return (
+			performance.now() +
+			Math.min(
+				ttl,
+				chatComposer || location.pathname === "/chat"
+					? chatRefreshMs
+					: Infinity,
+			)
+		);
 	}
 	const poll = createDashboardPoll({
 		cursor: Number(root.dataset.cursor),
@@ -656,9 +671,14 @@ function initializeDashboard() {
 	window.addEventListener("pageshow", (event) => {
 		if (event.persisted) resyncVisibility();
 	});
+	let pollDelay = 2000;
 	async function tick() {
 		if (!document.hidden) await poll();
-		setTimeout(tick, 2000);
+		pollDelay =
+			connection === "Reconnecting" || connection === "Session expired"
+				? Math.min(8000, pollDelay * 2)
+				: 2000;
+		setTimeout(tick, pollDelay);
 	}
 	setTimeout(tick, 2000);
 }

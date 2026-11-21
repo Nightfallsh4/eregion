@@ -621,6 +621,7 @@ export async function runWorkflow(
 			permissionWorkflow: useDesignReview ? "DPBT" : "PBT",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
+				factory?.activity?.(event);
 				appendProgress(cwd, state, event);
 				saveState(cwd, state, pi, false);
 				updateUI(ctx, state);
@@ -644,6 +645,13 @@ export async function runWorkflow(
 				state.phase = phase;
 				state.status = "running";
 				state.latestOutput = `Running required project quality commands: ${qualityConfig.required.join(", ")}`;
+				factory?.activity?.({
+					timestamp: Date.now(),
+					agent: "quality",
+					phase,
+					kind: "started",
+					message: "",
+				});
 				appendProgress(cwd, state, {
 					timestamp: Date.now(),
 					agent: "quality",
@@ -674,6 +682,20 @@ export async function runWorkflow(
 					};
 					results.push(qualityRun);
 					state.qualityRuns = [...(state.qualityRuns || []), qualityRun];
+					factory?.activity?.({
+						timestamp: qualityRun.completedAt,
+						agent: "quality",
+						phase,
+						kind: result.exitCode === 0 ? "completed" : "failed",
+						message: "",
+					});
+					factory?.activity?.({
+						timestamp: qualityRun.completedAt,
+						agent: "quality",
+						phase,
+						kind: "stderr",
+						message: result.stderr || result.stdout,
+					});
 					appendProgress(cwd, state, {
 						timestamp: qualityRun.completedAt,
 						agent: "quality",

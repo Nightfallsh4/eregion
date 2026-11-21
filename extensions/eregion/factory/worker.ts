@@ -39,6 +39,7 @@ import {
 } from "./workflow-policy.js";
 import { createReviewerCandidate } from "./reviewer-candidate.js";
 import { invocationGuidance } from "./resource-guidance.js";
+import { appendWorkerActivity } from "./worker-activity.js";
 
 const stateLimit = 16 * 1024 * 1024;
 const token = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -304,7 +305,11 @@ async function dispatch(
 			: runtime.ctx.modelRegistry.getAvailable()[0];
 	if (!model || !runtime.ctx.modelRegistry.hasConfiguredAuth(model))
 		throw new Error("Pinned factory model is not configured");
+	const attempt = runtime.attemptDir;
 	const factory: FactoryWorkflowInvocation = {
+		activity: attempt
+			? (event) => appendWorkerActivity(attempt, event)
+			: undefined,
 		key: input.key,
 		runId: input.runId,
 		version: runtime.version,

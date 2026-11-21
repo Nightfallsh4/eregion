@@ -18,12 +18,18 @@ import type { FactoryModelProvider } from "./model-provider.js";
 import type { ProjectRegistry } from "./projects.js";
 import type { FactoryStore } from "./store.js";
 import { record } from "./files.js";
+import {
+	chatText,
+	type BriefProposal,
+	type ConversationStore,
+} from "./conversations.js";
 
 export interface ManagementRuntimeOptions {
 	store: FactoryStore;
 	registry: ProjectRegistry;
 	provider: FactoryModelProvider;
 	operatorId: string;
+	displaySecrets?: readonly string[];
 	signal?: AbortSignal;
 	now?: () => number;
 }
@@ -96,6 +102,7 @@ export function createManagementRuntime({
 	registry,
 	provider,
 	operatorId,
+	displaySecrets,
 	signal,
 	now: clock = Date.now,
 }: ManagementRuntimeOptions) {
@@ -272,6 +279,93 @@ export function createManagementRuntime({
 		);
 	}
 
+	async function discuss(
+		claim: ReturnType<ConversationStore["claimTurns"]>[number],
+	) {
+		const { topic, turn, messages, brief } = claim;
+		const charter = topic.projectId
+			? registry.project(topic.projectId)
+			: undefined;
+		const revision = contextVersion(topic.projectId ?? "");
+		let answer: { text: string; proposal?: BriefProposal } | undefined;
+		try {
+			if (topic.projectId && !charter)
+				throw new Error("Project no longer enrolled");
+			answer = await provider.complete(
+				turn.role,
+				{
+					purpose: "conversation-discussion",
+					messages,
+					brief,
+					...(charter
+						? {
+								project: {
+									id: charter.id,
+									version: charter.version,
+									productContext: chatText(
+										charter.productContext,
+										8192,
+										displaySecrets,
+									),
+									goals: charter.goals
+										.slice(0, 8)
+										.map((goal) => chatText(goal, 4096, displaySecrets)),
+									workflows: charter.workflows,
+									repoIds: brief?.repoIds.length
+										? brief.repoIds
+										: charter.repos.map(({ id }) => id),
+								},
+							}
+						: {
+								projects: [...registry.projects.values()]
+									.filter(({ actions }) => actions.includes("create-branch"))
+									.slice(0, 50)
+									.map(({ id, goals, repos }) => ({
+										id,
+										goals: goals
+											.slice(0, 3)
+											.map((goal) =>
+												chatText(goal, 4096, displaySecrets).slice(0, 256),
+											),
+										repoIds: repos.map(({ id }) => id),
+									})),
+							}),
+					replyFormat:
+						'Return {"text":"operator-visible reply","proposal"?:{"projectId":"enrolled ID","repoIds":["explicitly selected repo ID"],"title":"…","request":"…","acceptanceCriteria":["…"],"workflow"?:"…"}}. Ask if scope is ambiguous. Never claim that discussion starts work. Do not include reasoning or secrets.',
+				},
+				(raw) => {
+					const input = record(raw);
+					let proposal: BriefProposal | undefined;
+					if (input.proposal !== undefined && !topic.taskId) {
+						const p = record(input.proposal);
+						if (
+							typeof p.projectId !== "string" ||
+							!registry.project(p.projectId) ||
+							(topic.projectId && topic.projectId !== p.projectId) ||
+							!Array.isArray(p.repoIds) ||
+							p.repoIds.some(
+								(id) =>
+									typeof id !== "string" ||
+									!registry.allowsRepo(p.projectId as string, id),
+							)
+						)
+							throw new Error("Draft is outside the enrolled scope");
+						proposal = p as unknown as BriefProposal;
+					}
+					return { text: chatText(input.text, 4096, displaySecrets), proposal };
+				},
+				signal,
+			);
+			if (
+				!signal?.aborted &&
+				contextVersion(topic.projectId ?? "") === revision
+			)
+				store.conversations.settleTurn(claim, clock(), answer, displaySecrets);
+		} catch {
+			if (!signal?.aborted) store.conversations.settleTurn(claim, clock());
+		}
+	}
+
 	return {
 		askManager(
 			input: OperatorQuestion,
@@ -306,7 +400,9 @@ export function createManagementRuntime({
 			);
 		},
 		async tick(now: number): Promise<void> {
-			const turns: (Promise<void> | undefined)[] = [];
+			const turns: (Promise<void> | undefined)[] = signal?.aborted
+				? []
+				: store.conversations.claimTurns(operatorId, now).map(discuss);
 			for (const request of store.decisions()) {
 				const stage = request.thread?.stage;
 				if (

@@ -7,7 +7,7 @@ import {
 	readSync,
 	unlinkSync,
 } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { inOwnedRoot } from "./files.js";
 import type { RepoRunKey } from "./contracts.js";
 import {
 	type ArtifactLocator,
@@ -41,37 +41,6 @@ export const DEFAULT_RETENTION: Readonly<RetentionPolicy> = {
 	maxBytes: 512 * 1024 * 1024,
 };
 
-// Pin each directory while opening its child. Never resolve an untrusted
-// parent to a different tree before opening or unlinking the leaf.
-function inOwnedRoot<T>(
-	root: string,
-	file: string,
-	use: (anchored: string) => T,
-): T {
-	if (
-		process.platform !== "linux" ||
-		!isAbsolute(root) ||
-		root !== resolve(root) ||
-		!/^[a-z.-]+$/.test(file) ||
-		file === "." ||
-		file === ".."
-	)
-		throw new Error("Unsafe artifact locator");
-	const flags =
-		constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
-	let directory = openSync("/", flags);
-	try {
-		for (const part of root.slice(1).split("/")) {
-			if (!part || part === ".git") throw new Error("Unsafe artifact parent");
-			const child = openSync(`/proc/self/fd/${directory}/${part}`, flags);
-			closeSync(directory);
-			directory = child;
-		}
-		return use(`/proc/self/fd/${directory}/${file}`);
-	} finally {
-		closeSync(directory);
-	}
-}
 function observe(path: string): ArtifactObservation {
 	const info = lstatSync(path, { bigint: true });
 	if (
@@ -217,6 +186,12 @@ export async function sweepRetention(
 		].every((value) => Number.isSafeInteger(value) && value >= 0)
 	)
 		throw new Error("Invalid retention policy");
+	store.compactWorkerActivity(
+		now,
+		policy.successMs,
+		policy.failureMs,
+		Math.min(policy.maxBytes, 16 * 1024 * 1024),
+	);
 	let removed = 0;
 	let reclaimedBytes = 0;
 	let unsafe = 0;

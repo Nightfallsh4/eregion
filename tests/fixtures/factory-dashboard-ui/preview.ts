@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type {
 	DecisionRequest,
 	FactoryEvent,
+	ThreadPage,
 } from "../../../extensions/eregion/factory/contracts.js";
 import {
 	createDashboardHandler,
@@ -295,10 +296,141 @@ const source = {
 	backlogFull: 0,
 	archivedReceipts: 0,
 };
+const topicId = "fixture-export-topic";
+const chatMessages: ThreadPage["items"] = [
+	{
+		id: "fixture-chat-1",
+		cursor: 1,
+		threadId: topicId,
+		role: "operator",
+		actorId: owner.id,
+		text: "Let's discuss including the currency on each export.",
+		at: now,
+	},
+	{
+		id: "fixture-chat-2",
+		cursor: 2,
+		threadId: topicId,
+		role: "first-mate",
+		actorId: "first-mate",
+		text: "I’ll bring the Atlas Project Manager into this topic.",
+		at: now,
+	},
+	{
+		id: "fixture-chat-3",
+		cursor: 3,
+		threadId: topicId,
+		role: "project-manager",
+		actorId: "project-manager:atlas",
+		text: "The Atlas app is the target. Compare the exported totals against the ledger.",
+		at: now,
+	},
+];
+const chatTopic: ThreadPage["topic"] = {
+	id: topicId,
+	title: "Invoice exports",
+	version: 1,
+	projectId: "atlas",
+};
+const chat: NonNullable<
+	import("../../../extensions/eregion/factory/dashboard.js").DashboardServices["chat"]
+> = {
+	enabled: true,
+	getConversation: () => ({
+		id: "fixture-conversation",
+		topics: [chatTopic],
+		items: chatMessages,
+		nextCursor: chatMessages.length,
+		resetRequired: false,
+		enabled: true,
+		projects,
+	}),
+	getThread(id, after) {
+		if (id !== topicId) throw new Error("Unknown fixture topic");
+		return {
+			topic: chatTopic,
+			items: chatMessages.filter(({ cursor }) => cursor > (after ?? 0)),
+			nextCursor: chatMessages.length,
+			resetRequired: false,
+			turnStatus: "idle",
+			decisions: [],
+			briefs: [
+				{
+					threadId: topicId,
+					version: 1,
+					projectId: "atlas",
+					repoIds: ["app"],
+					title: "Add currency to exports",
+					request: "Display the currency and period on invoice exports.",
+					acceptanceCriteria: ["Export contains the currency and period"],
+					workflow: "b",
+				},
+			],
+		};
+	},
+	getStatus: () => "Queued",
+	mutate(action, input) {
+		if (
+			action === "messages" &&
+			input.threadId === topicId &&
+			typeof input.text === "string"
+		) {
+			const message = {
+				id: randomUUID(),
+				cursor: chatMessages.length + 1,
+				threadId: topicId,
+				role: "operator",
+				actorId: owner.id,
+				text: input.text,
+				at: Date.now(),
+			} as const;
+			chatMessages.push(message);
+			return message;
+		}
+		if (
+			action === "start" &&
+			input.threadId === topicId &&
+			input.briefVersion === 1
+		) {
+			chatTopic.taskId = String(invoice.id);
+			return { threadId: topicId, taskId: chatTopic.taskId, status: "Queued" };
+		}
+		throw new Error("Unsupported fixture action");
+	},
+};
 const handle = createDashboardHandler(
 	{
 		secret,
 		actorId: owner.id,
+		chat,
+		activity(taskId, after, repoId) {
+			const task = tasks.find(({ id }) => id === taskId);
+			if (!task) throw new Error("Unknown fixture task");
+			const items = events
+				.filter(
+					({ scope, cursor }) =>
+						scope.taskId === taskId &&
+						cursor > (after ?? 0) &&
+						(!repoId || scope.repoId === repoId),
+				)
+				.map(({ cursor, timestamp, type, scope, summary }) => ({
+					cursor,
+					timestamp,
+					type,
+					repoId: scope.repoId,
+					role: "coordinator",
+					stage: undefined,
+					attempt: undefined,
+					expired: undefined,
+					text: summary,
+				}));
+			return {
+				items,
+				nextCursor: items.at(-1)?.cursor ?? after ?? 0,
+				resetRequired: false,
+				status: String(task.state),
+			};
+		},
 		snapshot: () => ({
 			projects,
 			tasks,

@@ -195,6 +195,7 @@ export function createIntegrationRunner(
 		await run(["start", id]);
 		let exitCode: number | undefined;
 		let timedOut = false;
+		let stoppedDeadline: number | undefined;
 		for (;;) {
 			const info = await inspect();
 			if (
@@ -203,6 +204,16 @@ export function createIntegrationRunner(
 			) {
 				exitCode = info.State.ExitCode;
 				break;
+			}
+			// Podman can report stopped before conmon publishes the final exit
+			// code. Keep the lease; do not accept that state as verification.
+			if (info.State?.Status === "stopped") {
+				stoppedDeadline ??= Date.now() + 2_000;
+				if (signal?.aborted) timedOut = true;
+				if (Date.now() < stoppedDeadline) {
+					await delay(100);
+					continue;
+				}
 			}
 			if (timedOut || info.State?.Status !== "running")
 				throw new Error("Verification exit could not be confirmed");

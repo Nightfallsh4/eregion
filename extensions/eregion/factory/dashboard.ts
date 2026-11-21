@@ -58,6 +58,18 @@ import {
 } from "./dashboard-pages.js";
 import { isOperatorDecision } from "./dashboard-view-model.js";
 import { readIntegrationLog } from "./retention.js";
+import type { ChatCommands } from "./commands.js";
+import {
+	chatRoute,
+	createDashboardChat,
+	type DashboardChat,
+} from "./dashboard-chat.js";
+import {
+	createDashboardActivity,
+	readCursor,
+	type DashboardActivity,
+} from "./dashboard-activity.js";
+import { displayText } from "./display-text.js";
 
 function jobSummary(job: FactoryJob) {
 	return {
@@ -88,6 +100,8 @@ export interface DashboardSnapshot {
 		workflow?: string;
 		source?: string;
 		request?: string;
+		acceptanceCriteria?: Task["acceptanceCriteria"];
+		chatBrief?: Task["chatBrief"];
 		improvement?: Task["improvement"];
 		sourceContext?: Task["sourceContext"];
 		jobs?: ReturnType<typeof jobSummary>[];
@@ -104,7 +118,7 @@ export interface DashboardSnapshot {
 			| "recipe"
 			| "rolloutNotes"
 			| "recoveryNotes"
-		> & { stale: boolean };
+		> & { stale: boolean; missingArtifactIds?: number[] };
 		releases?: ReleaseOutcome[];
 	}>;
 	events: Array<{ cursor?: unknown; summary?: unknown }>;
@@ -133,6 +147,9 @@ export interface DashboardSnapshot {
 export interface DashboardServices {
 	secret: string;
 	snapshot: () => DashboardSnapshot;
+	chat?: DashboardChat;
+	activity?: DashboardActivity;
+	currentCursor?: () => number;
 	submitTask?: (input: Record<string, unknown>) => unknown;
 	requestQuestion?: (input: Record<string, unknown>) => DecisionRequest;
 	eventsAfter?: (after: number) => {
@@ -142,6 +159,10 @@ export interface DashboardServices {
 	};
 	actorId?: string;
 	packetArtifact?: (packetId: string, artifactId: number) => string;
+	exactPacket?: (
+		taskId: string,
+		packetId: string,
+	) => NonNullable<DashboardSnapshot["tasks"][number]["packet"]>;
 	applyRelease?: (requestId: string) => Promise<ReleaseOutcome>;
 	designPreview?: (requestId: string) => DesignPreview | undefined;
 	setSourcePaused?: (sourceId: string, paused: boolean) => SourceStatus;
@@ -163,6 +184,7 @@ export function createFactoryDashboard(options: {
 	sources?: SourceRegistry;
 	release?: ReleaseService;
 	registry?: ProjectRegistry;
+	chatCommands?: ChatCommands;
 	management?: {
 		askManager(
 			input: OperatorQuestion,
@@ -197,13 +219,58 @@ export function createFactoryDashboard(options: {
 			)
 		)
 			throw new Error("Unknown review packet in this enrollment");
+		return { packet, task };
+	};
+	const visibleEvidence = (packet: ReviewPacket, task: Task) => {
+		const recipe =
+			packet.recipe &&
+			options.registry?.recipe(task.projectId, packet.recipe.id);
+		return {
+			...packet,
+			stale:
+				!store.isCurrentReviewPacket(packet) ||
+				packet.recipe?.digest !== task.recipe?.digest ||
+				Boolean(
+					packet.recipe &&
+						options.registry &&
+						(!recipe ||
+							recipeBinding(recipe).digest !== packet.recipe.digest ||
+							options.registry.project(task.projectId)?.version !==
+								task.charterVersion),
+				),
+			missingArtifactIds: packet.evidence.artifactIds.filter(
+				(id) => !store.getArtifact(id),
+			),
+		};
 	};
 	return {
 		secret: options.secret,
+		chat:
+			actor.role === "operator"
+				? createDashboardChat({
+						store,
+						actor,
+						secret: options.secret,
+						allowsScope,
+						commands: options.chatCommands,
+						registry: options.registry,
+					})
+				: undefined,
+		activity: createDashboardActivity({
+			store,
+			actor,
+			allowsScope,
+			secrets: [options.secret],
+		}),
+		currentCursor: () => store.eventCursor(),
 		actorId: actor.role === "operator" ? actor.id : undefined,
+		exactPacket: (taskId, packetId) => {
+			const { packet, task } = authorizePacket(packetId);
+			if (task.id !== taskId) throw new Error("Unknown packet for this task");
+			return visibleEvidence(packet, task);
+		},
 		packetArtifact: (id, artifactId) => {
-			authorizePacket(id);
-			const packet = store.getReviewPacket(id);
+			const { packet } = authorizePacket(id);
 			const artifact = store.getArtifact(artifactId);
 			if (
 				!packet?.recipe ||
@@ -213,7 +280,7 @@ export function createFactoryDashboard(options: {
 				!allowsScope(artifact.key)
 			)
 				throw new Error("Unknown packet artifact");
-			return readIntegrationLog(artifact);
+			return displayText(readIntegrationLog(artifact), [options.secret]);
 		},
 		eventsAfter: (after) => {
 			const cursor = store.eventCursor();
@@ -419,19 +486,7 @@ export function createFactoryDashboard(options: {
 					allowsScope({ projectId, taskId: id, repoId }),
 				);
 				const visiblePacket =
-					packet && canViewPacket
-						? {
-								...packet,
-								stale:
-									!store.isCurrentReviewPacket(packet) ||
-									packet.recipe?.digest !== task.recipe?.digest ||
-									Boolean(
-										packet.recipe &&
-											options.registry &&
-											!bindingIsCurrent(task),
-									),
-							}
-						: undefined;
+					packet && canViewPacket ? visibleEvidence(packet, task) : undefined;
 				const summary = {
 					id,
 					projectId,
@@ -442,6 +497,8 @@ export function createFactoryDashboard(options: {
 					workflow: task.workflow,
 					source: task.source.kind,
 					request: task.request,
+					acceptanceCriteria: task.acceptanceCriteria,
+					chatBrief: task.chatBrief,
 					improvement,
 					sourceContext: task.sourceContext,
 					jobs: entries.map(jobSummary),
@@ -888,6 +945,7 @@ export function createDashboardHandler(
 			url.pathname === "/" ||
 			url.pathname === "/decisions" ||
 			url.pathname === "/operations" ||
+			url.pathname === "/chat" ||
 			url.pathname.startsWith("/tasks/");
 		if (!authenticated(request)) {
 			if (dashboardPage && request.method === "GET") return signInPage();
@@ -951,6 +1009,39 @@ export function createDashboardHandler(
 				return new Response("Invalid cursor", { status: 400 });
 			return json(services.eventsAfter(after));
 		}
+		if (url.pathname === "/chat" || url.pathname.startsWith("/api/chat")) {
+			const response = await chatRoute(
+				services.chat,
+				request,
+				url,
+				form,
+				services.currentCursor ?? (() => services.snapshot().cursor ?? 0),
+			);
+			if (response) return response;
+		}
+		const scopeActivity =
+			/^\/api\/tasks\/([a-zA-Z0-9_-]{1,128})\/activity$/.exec(url.pathname);
+		if (scopeActivity && request.method === "GET") {
+			let after: number | undefined;
+			try {
+				after = readCursor(url);
+			} catch {
+				return new Response("Invalid cursor", { status: 400 });
+			}
+			try {
+				if (!services.activity || url.searchParams.getAll("repo").length > 1)
+					throw new Error("Unknown scope");
+				return json(
+					services.activity(
+						scopeActivity[1],
+						after,
+						url.searchParams.get("repo") ?? undefined,
+					),
+				);
+			} catch {
+				return new Response("Not found", { status: 404 });
+			}
+		}
 		const snapshot = services.snapshot();
 		if (url.pathname === "/api/portfolio" && request.method === "GET")
 			return json(snapshot);
@@ -988,8 +1079,49 @@ export function createDashboardHandler(
 							taskPath(item.id) === url.pathname &&
 							(projectId === undefined || item.projectId === projectId),
 					);
+					let activityAfter: number | undefined;
+					try {
+						activityAfter = readCursor(url);
+					} catch {
+						return new Response("Invalid activity cursor", { status: 400 });
+					}
+					const activityContext = {
+						...scoped,
+						activityAfter,
+						activityRepo: url.searchParams.get("repo") ?? undefined,
+					};
+					const packetId = url.searchParams.get("packet");
+					if (task && packetId !== null) {
+						try {
+							if (
+								typeof task.id !== "string" ||
+								!services.exactPacket ||
+								url.searchParams.getAll("packet").length !== 1
+							)
+								throw new Error("Unknown packet");
+							const packet = services.exactPacket(task.id, packetId);
+							// A historical evidence link must never put a newer packet's
+							// approval controls beside the older candidate revisions.
+							const requests = snapshot.requests?.filter(
+								(request) =>
+									(request.kind !== "local_review" &&
+										request.kind !== "release") ||
+									(request.payload.packetId === packet.packetId &&
+										(!packet.stale || request.status !== "pending")),
+							);
+							return taskDetail(
+								{ ...activityContext, snapshot: { ...snapshot, requests } },
+								{ ...task, packet },
+							);
+						} catch {
+							return renderDashboardPage(
+								"<h1>Exact packet unavailable</h1><p>Its evidence is not available in this task scope.</p>",
+								{ status: 404, currentPath: "detail" },
+							);
+						}
+					}
 					return task
-						? taskDetail(scoped, task)
+						? taskDetail(activityContext, task)
 						: renderDashboardPage(
 								`<h1>Task not found</h1><p class="alert">This task is not available in the selected project.</p><p><a href="${scopedPath("/", projectId)}">Return to Overview</a></p>`,
 								{ status: 404, projectId, currentPath: "detail" },

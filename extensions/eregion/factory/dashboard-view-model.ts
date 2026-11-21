@@ -93,7 +93,8 @@ export function isOperatorDecision(
 	);
 }
 
-function displayRole(role: string): string {
+export function displayRole(role: string): string {
+	if (role === "getDocs" || role === "get-docs") return "Documentation";
 	return role
 		.split("-")
 		.map((part) => part.charAt(0).toUpperCase() + part.slice(1))

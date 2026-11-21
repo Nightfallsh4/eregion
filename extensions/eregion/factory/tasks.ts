@@ -4,6 +4,7 @@ import type {
 	SourceBinding,
 	SourceEvent,
 	Task,
+	TaskBrief,
 	TaskSubmission,
 } from "./contracts.js";
 import type { ProjectRegistry } from "./projects.js";
@@ -152,7 +153,24 @@ export class TaskService {
 		);
 	}
 
+	submitChatTask(brief: TaskBrief, externalId: string): Task {
+		return this.persistTask(
+			{ ...brief, source: { kind: "manual", externalId } },
+			{
+				acceptanceCriteria: brief.acceptanceCriteria,
+				chatBrief: { threadId: brief.threadId, version: brief.version },
+			},
+		);
+	}
+
 	submitTask(input: TaskSubmission): Task {
+		return this.persistTask(input);
+	}
+
+	private persistTask(
+		input: TaskSubmission,
+		context?: Pick<Task, "acceptanceCriteria" | "chatBrief">,
+	): Task {
 		const submission = validate(
 			input,
 			this.options.registry,
@@ -164,6 +182,7 @@ export class TaskService {
 			{
 				id: randomUUID(),
 				...submission,
+				...context,
 				state: "queued",
 				createdAt: (this.options.now ?? Date.now)(),
 				version: 0,

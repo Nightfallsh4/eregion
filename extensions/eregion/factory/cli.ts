@@ -47,7 +47,9 @@ import {
 } from "./workflow-policy.js";
 import { ManagerService } from "./managers.js";
 import { createManagementRuntime } from "./management-runtime.js";
+import { ingestWorkerActivity } from "./worker-activity.js";
 import { createRepoPlanService } from "./repo-plan.js";
+import { createChatCommands } from "./commands.js";
 import { createLocalReviewService } from "./local-review.js";
 import { createIntegrationRunner } from "./integration-runner.js";
 import { factoryDoctor, factoryImagePresent } from "./doctor.js";
@@ -688,6 +690,18 @@ export class FactoryCoordinator {
 			} else {
 				if (worker !== this.sandbox.identity(running)) return;
 				const live = await this.sandbox.liveness(worker);
+				const secrets = this.config.dashboard
+					? [this.config.dashboard.secret]
+					: undefined;
+				for (let page = 0; page < (live === "dead" ? 5 : 1); page++) {
+					const result = ingestWorkerActivity(
+						this.store,
+						running.key,
+						running.version,
+						{ now, secrets, final: live === "dead" },
+					);
+					if (!result.imported || result.truncated) break;
+				}
 				if (live === "live" && running.cancelRequested)
 					await this.sandbox.cancel(worker);
 				if (live !== "dead") return;
@@ -1144,6 +1158,7 @@ async function serve(
 			registry,
 			provider: modelProvider,
 			operatorId: config.operatorId,
+			displaySecrets: config.dashboard ? [config.dashboard.secret] : undefined,
 			signal: controller.signal,
 		});
 	const workers = (config.repos ?? [config.repo]).map((repo) => {
@@ -1429,6 +1444,16 @@ async function serve(
 						tasks,
 						registry,
 						management,
+						chatCommands:
+							management && localReview && registry && tasks && repoPlans
+								? createChatCommands({
+										store,
+										registry,
+										operatorId: config.operatorId,
+										tasks,
+										repoPlans,
+									})
+								: undefined,
 						localReview,
 						resources,
 						resourceEnrollments: config.improvement?.localResources,

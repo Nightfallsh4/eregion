@@ -6,7 +6,38 @@ import {
 	readSync,
 	realpathSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
+
+/** Pin every ancestor before opening an owner-controlled known leaf. */
+export function inOwnedRoot<T>(
+	root: string,
+	file: string,
+	use: (anchored: string) => T,
+): T {
+	if (
+		process.platform !== "linux" ||
+		!isAbsolute(root) ||
+		root !== resolve(root) ||
+		!/^[a-z.-]+$/.test(file) ||
+		file === "." ||
+		file === ".."
+	)
+		throw new Error("Unsafe artifact locator");
+	const flags =
+		constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+	let directory = openSync("/", flags);
+	try {
+		for (const part of root.slice(1).split("/")) {
+			if (!part || part === ".git") throw new Error("Unsafe artifact parent");
+			const child = openSync(`/proc/self/fd/${directory}/${part}`, flags);
+			closeSync(directory);
+			directory = child;
+		}
+		return use(`/proc/self/fd/${directory}/${file}`);
+	} finally {
+		closeSync(directory);
+	}
+}
 
 /** Read a bounded regular file, not a symlink, device, FIFO or hard link. */
 export function readBoundedBytes(path: string, limit: number): Buffer {

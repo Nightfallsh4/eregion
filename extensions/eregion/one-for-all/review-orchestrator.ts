@@ -95,8 +95,16 @@ async function runRequiredQuality(
 	state: WorkflowState,
 	stage: "review" | "final-review",
 	iteration: number,
+	activity?: FactoryWorkflowInvocation["activity"],
 ): Promise<void> {
 	const failures: string[] = [];
+	activity?.({
+		timestamp: Date.now(),
+		agent: "quality",
+		phase: stage,
+		kind: "started",
+		message: "",
+	});
 	for (const name of config.required) {
 		const result = await runQualityCommand(
 			cwd,
@@ -114,6 +122,20 @@ async function runRequiredQuality(
 			iterationCycle: state.iterationCycle || 0,
 		};
 		state.qualityRuns = [...(state.qualityRuns || []), qualityRun];
+		activity?.({
+			timestamp: qualityRun.completedAt,
+			agent: "quality",
+			phase: stage,
+			kind: result.exitCode === 0 ? "completed" : "failed",
+			message: "",
+		});
+		activity?.({
+			timestamp: qualityRun.completedAt,
+			agent: "quality",
+			phase: stage,
+			kind: "stderr",
+			message: result.stderr || result.stdout,
+		});
 		if (result.exitCode !== 0)
 			failures.push(`${name} exited ${result.exitCode}`);
 	}
@@ -294,6 +316,7 @@ export async function runReviewWorkflow(
 		permissionWorkflow: useDesignReview ? "DPBR" : "PBR",
 		activityLogPath: state.activityLogPath!,
 		onProgress: (event: ProgressEvent) => {
+			factory?.activity?.(event);
 			appendProgress(cwd, state, event);
 			saveState(cwd, state, pi, false);
 			updateUI(ctx, state);
@@ -563,6 +586,7 @@ export async function runReviewWorkflow(
 					state,
 					"final-review",
 					iteration,
+					factory?.activity,
 				);
 				if (candidate && review.commitSha) candidate.export(review.commitSha);
 				state.status = "completed";

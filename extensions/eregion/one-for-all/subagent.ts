@@ -492,6 +492,8 @@ async function runSubagentHeadless(
 	};
 
 	const current = emptyAgentResult();
+	if (options.factoryEntrypoint)
+		emitProgress({ kind: "started", message: "Agent phase started" });
 
 	await new Promise<void>((resolve) => {
 		const invocation = options.factoryEntrypoint
@@ -556,7 +558,8 @@ async function runSubagentHeadless(
 			try {
 				event = asRecord(JSON.parse(line));
 			} catch {
-				emitProgress({ kind: "stderr", message: line });
+				if (!options.factoryEntrypoint)
+					emitProgress({ kind: "stderr", message: line });
 				return;
 			}
 			if (event?.type === "tool_execution_start") {
@@ -610,7 +613,7 @@ async function runSubagentHeadless(
 					Math.max(0, 64 * 1024 - current.stderr.length),
 				);
 				current.stderr += remainder;
-				if (remainder) emitProgress({ kind: "stderr", message: remainder });
+				// Keep raw provider diagnostics out of the factory progress channel.
 			} else {
 				current.stderr += text;
 				emitProgress({ kind: "stderr", message: text });

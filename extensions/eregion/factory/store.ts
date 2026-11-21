@@ -35,6 +35,7 @@ import {
 	type Task,
 	type TaskState,
 	type VerificationEvidence,
+	type WorkerActivity,
 	type WorkerOutcome,
 	type WorktreeLease,
 	sameScope,
@@ -65,7 +66,23 @@ import {
 import { isDesignWorkflow, isReviewWorkflow } from "./workflow-policy.js";
 import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 
-export const FACTORY_SCHEMA = 14;
+import { conversationMigration, ConversationStore } from "./conversations.js";
+
+export const FACTORY_SCHEMA = 16;
+const activityMigration = `
+ ALTER TABLE chat_messages ADD COLUMN packet TEXT;
+ CREATE TABLE worker_activity_cursor (job TEXT NOT NULL, attempt INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(job,attempt));
+ CREATE TABLE worker_activity (cursor INTEGER PRIMARY KEY, job TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL);
+ CREATE INDEX worker_activity_by_job ON worker_activity(job,kind);
+ CREATE INDEX events_task_cursor ON events(json_extract(scope,'$.projectId'),json_extract(scope,'$.taskId'),cursor);
+`;
+type WorkerActivityCursor = {
+	identity: string;
+	offset: number;
+	digest: string;
+	sequence: number;
+	sealed: boolean;
+};
 const resourceMigration = `
  CREATE TABLE local_resources (project TEXT NOT NULL, resource TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project, resource));
  CREATE TABLE resource_decisions (request TEXT PRIMARY KEY, dedupe TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
@@ -223,6 +240,7 @@ export const JOB_ARTIFACTS = [
 	"result.json",
 	"result.tmp",
 	"worker.log",
+	"live-activity.jsonl",
 	REVIEW_BUNDLE,
 ] as const;
 export const ENGINE_ARTIFACTS = [
@@ -336,10 +354,13 @@ export function assertPrivate(path: string, kind: "file" | "directory"): void {
 }
 
 export class FactoryStore {
+	readonly conversations: ConversationStore;
 	private constructor(
 		readonly stateDir: string,
 		private readonly db: Database,
-	) {}
+	) {
+		this.conversations = new ConversationStore(db, this);
+	}
 
 	static open(stateDir: string): FactoryStore {
 		const dir = resolve(stateDir);
@@ -368,6 +389,11 @@ export class FactoryStore {
 		}
 		try {
 			db.exec("PRAGMA busy_timeout=5000");
+			const version = db
+				.query<{ user_version: number }, []>("PRAGMA user_version")
+				.get()?.user_version;
+			if (version === undefined || version > FACTORY_SCHEMA)
+				throw new Error("Unsupported factory schema");
 			db.exec("PRAGMA journal_mode=WAL");
 			db.exec("PRAGMA synchronous=FULL");
 			db.transaction(() => {
@@ -405,6 +431,10 @@ export class FactoryStore {
 					db.exec(`${localVerificationMigration} PRAGMA user_version=13;`);
 				if (user_version < 14)
 					db.exec(`${resourceMigration} PRAGMA user_version=14;`);
+				if (user_version < 15)
+					db.exec(`${conversationMigration} PRAGMA user_version=15;`);
+				if (user_version < 16)
+					db.exec(`${activityMigration} PRAGMA user_version=16;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -551,6 +581,147 @@ export class FactoryStore {
 			)
 			.all(cursor, limit)
 			.map((row) => ({ ...row, scope: JSON.parse(row.scope) }));
+	}
+	workerActivityCursor(
+		jobId: string,
+		attempt: number,
+	): WorkerActivityCursor | undefined {
+		return decode<WorkerActivityCursor>(
+			this.db
+				.query<Body, [string, number]>(
+					"SELECT body FROM worker_activity_cursor WHERE job=? AND attempt=?",
+				)
+				.get(jobId, attempt),
+		);
+	}
+	commitWorkerActivity(
+		key: RepoRunKey,
+		attempt: number,
+		prior: WorkerActivityCursor | undefined,
+		next: WorkerActivityCursor,
+		entries: Omit<WorkerActivity, "attempt">[],
+		now: number,
+	): boolean {
+		return this.db
+			.transaction(() => {
+				const job = this.getJob(key);
+				if (
+					job?.state !== "running" ||
+					job.version !== attempt ||
+					JSON.stringify(prior) !==
+						JSON.stringify(this.workerActivityCursor(key.jobId, attempt))
+				)
+					return false;
+				for (const entry of entries) {
+					const cursor = this.event(
+						now,
+						key,
+						`workflow.${entry.kind}`,
+						entry.kind === "truncated"
+							? "Worker activity truncated"
+							: "Worker workflow activity",
+					);
+					this.db.run("INSERT INTO worker_activity VALUES (?,?,?,?)", [
+						cursor,
+						key.jobId,
+						entry.kind,
+						JSON.stringify({ ...entry, attempt }),
+					]);
+				}
+				this.db.run(
+					"INSERT INTO worker_activity_cursor VALUES (?,?,?) ON CONFLICT(job,attempt) DO UPDATE SET body=excluded.body",
+					[key.jobId, attempt, JSON.stringify(next)],
+				);
+				return true;
+			})
+			.immediate();
+	}
+	// Filtering is performed before paging, so unrelated scopes cannot affect replay.
+	taskActivity(
+		projectId: string,
+		taskId: string,
+		repoId: string | undefined,
+		after: number,
+		limit: number,
+		recent = false,
+		allowedRepos?: readonly string[],
+	): (FactoryEvent & { activity?: WorkerActivity })[] {
+		return this.db
+			.query<
+				Omit<FactoryEvent, "scope"> & { scope: string; body: string | null },
+				[
+					string,
+					string,
+					number,
+					string | null,
+					string | null,
+					string | null,
+					string | null,
+					number,
+				]
+			>(`SELECT e.*, w.body FROM events e LEFT JOIN worker_activity w ON e.cursor=w.cursor
+		 WHERE json_extract(scope,'$.projectId')=? AND json_extract(scope,'$.taskId')=? AND e.cursor>?
+		 AND (? IS NULL OR json_extract(scope,'$.repoId')=?)
+		 AND (? IS NULL OR json_extract(scope,'$.repoId') IS NULL OR json_extract(scope,'$.repoId') IN (SELECT value FROM json_each(?)))
+		 ORDER BY e.cursor ${recent ? "DESC" : "ASC"} LIMIT ?`)
+			.all(
+				projectId,
+				taskId,
+				after,
+				repoId ?? null,
+				repoId ?? null,
+				allowedRepos ? JSON.stringify(allowedRepos) : null,
+				allowedRepos ? JSON.stringify(allowedRepos) : null,
+				limit,
+			)
+			.map(({ scope, body, ...event }) => ({
+				...event,
+				scope: JSON.parse(scope),
+				activity: body ? JSON.parse(body) : undefined,
+			}));
+	}
+	activityCursorScope(cursor: number): DecisionScope | undefined {
+		const row = this.db
+			.query<{ scope: string }, [number]>(
+				"SELECT scope FROM events WHERE cursor=?",
+			)
+			.get(cursor);
+		return row ? (JSON.parse(row.scope) as DecisionScope) : undefined;
+	}
+	compactWorkerActivity(
+		now: number,
+		successMs: number,
+		failureMs: number,
+		maxBytes: number,
+	): void {
+		this.db
+			.transaction(() => {
+				const unindexed = this.db
+					.query<{ job: string; bytes: number }, []>(
+						"SELECT job, sum(length(cast(body as blob))) AS bytes FROM worker_activity WHERE json_type(body,'$.text')='text' GROUP BY job",
+					)
+					.all();
+				let bytes = unindexed.reduce((sum, row) => sum + row.bytes, 0);
+				const jobs = this.jobs()
+					.filter((job) => job.closed && job.terminalAt !== undefined)
+					.sort((a, b) => (a.terminalAt ?? 0) - (b.terminalAt ?? 0));
+				for (const job of jobs) {
+					const row = unindexed.find(({ job: id }) => id === job.key.jobId);
+					if (
+						!row ||
+						(now - (job.terminalAt ?? now) <
+							(job.state === "completed" ? successMs : failureMs) &&
+							bytes <= maxBytes)
+					)
+						continue;
+					this.db.run(
+						"UPDATE worker_activity SET body=json_set(json_remove(body,'$.text'),'$.expired',json('true')) WHERE job=? AND json_type(body,'$.text')='text'",
+						[row.job],
+					);
+					bytes -= row.bytes;
+				}
+			})
+			.immediate();
 	}
 	recentEvents(limit: number): FactoryEvent[] {
 		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
@@ -1914,6 +2085,11 @@ export class FactoryStore {
 					{ projectId: task.projectId, taskId: task.id },
 					"review.packet_ready",
 					"Review packet recorded",
+				);
+				this.conversations.recordReview(
+					task.id,
+					packet.packetId,
+					packet.createdAt,
 				);
 				return packet;
 			})
