@@ -57,6 +57,10 @@ export function resolveOperatorDecision(
 	)
 		throw new Error("Design sign-off requires the authenticated preview inbox");
 	const input = { requestId, version, decision, scope: request.scope };
+	if (request.kind === "update_install" && decision.action === "approve")
+		throw new Error(
+			"Update approval requires the authenticated exact-build inbox",
+		);
 	if (request.kind === "canary" && verifiedResource)
 		return store.resolveVerifiedResourceDecision(input, actor, now);
 	return request.kind === "local_review" && verifiedLocalPacketId

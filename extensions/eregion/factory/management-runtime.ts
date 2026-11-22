@@ -651,6 +651,54 @@ export function createManagementRuntime({
 	}
 
 	return {
+		async considerSelfFix(
+			input: {
+				projectId: string;
+				subjectId: string;
+				policyRevision: number;
+				stage: "sponsor" | "install";
+				summary: string;
+			},
+			now = clock(),
+		): Promise<boolean> {
+			if (!registry.project(input.projectId)) return false;
+			const id = key(
+				"first-mate-self-fix",
+				input.projectId,
+				input.subjectId,
+				input.policyRevision,
+				input.stage,
+			);
+			await turn(
+				id,
+				now,
+				() =>
+					provider.complete(
+						"first-mate",
+						{
+							purpose: `quick-fix-${input.stage}`,
+							subjectId: input.subjectId,
+							projectId: input.projectId,
+							summary: input.summary.slice(0, 1024),
+							instruction:
+								"Evaluate only this already scoped display-copy self-fix. Return { approve: true } to approve or { approve: false } for operator attention. Do not propose another command or change policy.",
+						},
+						(value) => {
+							const reply = record(value);
+							if (
+								Object.keys(reply).length !== 1 ||
+								typeof reply.approve !== "boolean"
+							)
+								throw new Error("Invalid First Mate self-fix response");
+							return reply.approve;
+						},
+						signal,
+						profile("first-mate", input.projectId, id),
+					),
+				false,
+			);
+			return store.managementTurn<boolean>(id)?.result === true;
+		},
 		askManager(
 			input: OperatorQuestion,
 			actor: AuthenticatedActor,

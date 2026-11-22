@@ -80,12 +80,20 @@ export function createIntegrationRunner(
 	profile: LinuxSandboxProfile,
 	stateDir: string,
 	command: CommandTransport = execCommand,
-	boundedRecipe = false,
+	boundedRecipe: boolean | "update-probation" = false,
 	lease?: {
 		starting(attemptId: string): void;
 		exited(attemptId: string): void;
 	},
 ): RunIntegration {
+	// The full Bun coordinator imports the local model client and needs more
+	// runtime threads than the small pre-enrolled verification recipes.
+	const pids = boundedRecipe === "update-probation" ? 128 : 32;
+	const memory = boundedRecipe === "update-probation" ? 512 : 256;
+	const runtimeEnv =
+		boundedRecipe === "update-probation"
+			? ["BUN_RUNTIME_TRANSPILER_CACHE_PATH=0"]
+			: [];
 	return async (recipe, candidates, attemptId, signal) => {
 		const uid = process.getuid?.();
 		const gid = process.getgid?.();
@@ -150,13 +158,14 @@ export function createIntegrationRunner(
 				`${uid}:${gid}`,
 				...(boundedRecipe
 					? [
-							"--pids-limit=32",
-							"--memory=256m",
+							`--pids-limit=${pids}`,
+							`--memory=${memory}m`,
 							"--cpu-period=100000",
 							"--cpu-quota=100000",
 							"--unsetenv-all",
 							"--env",
 							"PATH=/usr/bin:/bin",
+							...runtimeEnv.flatMap((value) => ["--env", value]),
 						]
 					: ["--pids-limit=128", "--memory=2g"]),
 				"--ulimit",
@@ -211,8 +220,8 @@ export function createIntegrationRunner(
 				host.ReadonlyRootfs !== true ||
 				host.NetworkMode !== "none" ||
 				(boundedRecipe &&
-					(host.PidsLimit !== 32 ||
-						host.Memory !== 256 * 1024 * 1024 ||
+					(host.PidsLimit !== pids ||
+						host.Memory !== memory * 1024 * 1024 ||
 						host.CpuPeriod !== 100000 ||
 						host.CpuQuota !== 100000 ||
 						!Array.isArray(info.Config.Env) ||
@@ -224,6 +233,7 @@ export function createIntegrationRunner(
 									"HOME=/scratch",
 									"container=podman",
 									`EREGION_CANDIDATES=${manifest}`,
+									...runtimeEnv,
 								].includes(value),
 						))) ||
 				!Array.isArray(host.SecurityOpt) ||

@@ -118,6 +118,8 @@ function scopeSummary(request: DecisionRequest): string {
 			return request.payload.actions
 				.map(({ operation, target }) => `${operation} ${target}`)
 				.join(", ");
+		case "update_install":
+			return `update ${request.payload.candidateId}`;
 		case "local_review":
 			return `packet ${request.payload.packetId}`;
 		case "agent_permission":

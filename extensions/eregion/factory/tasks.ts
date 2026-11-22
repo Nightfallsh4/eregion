@@ -163,12 +163,17 @@ export class TaskService {
 		);
 	}
 
-	submitChatTask(brief: TaskBrief, externalId: string): Task {
+	submitChatTask(
+		brief: TaskBrief,
+		externalId: string,
+		selfUpdate?: Task["selfUpdate"],
+	): Task {
 		return this.persistTask(
 			{ ...brief, source: { kind: "manual", externalId } },
 			{
 				acceptanceCriteria: brief.acceptanceCriteria,
 				chatBrief: { threadId: brief.threadId, version: brief.version },
+				selfUpdate,
 			},
 		);
 	}
@@ -221,7 +226,7 @@ export class TaskService {
 
 	private persistTask(
 		input: TaskSubmission,
-		context?: Pick<Task, "acceptanceCriteria" | "chatBrief">,
+		context?: Pick<Task, "acceptanceCriteria" | "chatBrief" | "selfUpdate">,
 		scheduled = false,
 	): Task {
 		const submission = validate(

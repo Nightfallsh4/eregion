@@ -1,5 +1,6 @@
 import { DEFAULT_RETENTION } from "./retention.js";
 import { PREVIEW_CAPACITY, PREVIEW_IDLE_MS } from "./preview-broker.js";
+import { parseQuickFixPolicy } from "./quick-fix-policy.js";
 import { FACTORY_WORKFLOWS } from "./workflow-policy.js";
 
 export type ApplyMode = "live" | "new-run" | "restart" | "supervisor";
@@ -171,6 +172,11 @@ export const SETTINGS: readonly SettingDescriptor[] = Object.freeze([
 		...writeOnly,
 		reason:
 			"Replace with a private credentials-file reference outside state and worker roots; the contents never enter settings",
+	}),
+	setting("delegation.quickFix", "live", parseQuickFixPolicy, {
+		defaultValue: { enabled: false },
+		reason:
+			"Optional bounded First Mate display-copy installation authority for one enrolled target",
 	}),
 	restart("delegation.firstMateProjects", json, {
 		reason:

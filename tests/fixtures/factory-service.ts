@@ -62,12 +62,20 @@ export function serviceFixture() {
 	};
 	let origin: string | undefined;
 	let launches = 0;
-	const start = (supervised = true, scheduleNow?: () => number) => {
+	const start = (
+		supervised = true,
+		scheduleNow?: () => number,
+		generation?: { run: typeof runFactoryCli; configPath: string },
+	) => {
 		origin = undefined;
 		const abort = new AbortController();
 		let error: unknown;
-		const ended = runFactoryCli(
-			[supervised ? "serve-supervised" : "serve", "--config", file],
+		const ended = (generation?.run ?? runFactoryCli)(
+			[
+				supervised ? "serve-supervised" : "serve",
+				"--config",
+				generation?.configPath ?? file,
+			],
 			(line) => {
 				if (line.startsWith("Factory coordinator started; dashboard at "))
 					origin = line.split(" ").at(-1);

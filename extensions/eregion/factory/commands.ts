@@ -1,4 +1,9 @@
-import type { AuthenticatedActor, Task } from "./contracts.js";
+import {
+	DISPLAY_COPY_PATH,
+	isFirstMate,
+	quickFixPolicyAt,
+} from "./quick-fix-policy.js";
+import type { AuthenticatedActor, Task, TaskBrief } from "./contracts.js";
 import type { FactoryAgentCatalog, ProfileEdit } from "./agent-catalog.js";
 import {
 	agentCapabilities,
@@ -29,6 +34,10 @@ export interface StartChatTask {
 	submissionId: string;
 }
 
+export interface StartSelfUpdate extends StartChatTask {
+	targetInstallationId: string;
+}
+
 export function createChatCommands(options: {
 	store: FactoryStore;
 	registry: ProjectRegistry;
@@ -36,6 +45,10 @@ export function createChatCommands(options: {
 	tasks: TaskService;
 	repoPlans: RepoPlanService;
 	provisioning?: ProjectProvisioningService;
+	updateInstallation?: (
+		id: string,
+	) => import("./update-build.js").TrustedInstallation | undefined;
+	updateInstallationIds?: string[];
 	now?: () => number;
 }) {
 	const {
@@ -48,6 +61,7 @@ export function createChatCommands(options: {
 	} = options;
 	return {
 		projectRecipes: options.provisioning ? [STATIC_WEB_RECIPE] : [],
+		updateInstallationIds: options.updateInstallationIds ?? [],
 		requestProject(actor: AuthenticatedActor, input: RequestProject) {
 			if (!options.provisioning)
 				throw new Error("Managed project provisioning is not enrolled");
@@ -106,6 +120,179 @@ export function createChatCommands(options: {
 			if ("blocked" in result) throw new Error(result.blocked);
 			return result.task;
 		},
+		sponsorSelfFix(
+			actor: AuthenticatedActor,
+			input: {
+				proposalId: string;
+				proposalVersion: number;
+				submissionId: string;
+			},
+		): Task {
+			if (
+				!isFirstMate(actor) ||
+				!/^[a-zA-Z0-9_-]{1,128}$/.test(input.submissionId)
+			)
+				throw new Error("First Mate sponsorship is required");
+			return store.settingsTransaction(() => {
+				const proposal = store.getImprovementProposal(input.proposalId);
+				if (
+					proposal?.subject?.kind !== "self-fix" ||
+					proposal.version !== input.proposalVersion
+				)
+					throw new Error("A current self-fix proposal is required");
+				const previous = store
+					.tasks()
+					.find((task) => task.selfUpdate?.proposalId === proposal.proposalId);
+				if (previous) return previous;
+				const { revision, policy } = quickFixPolicyAt(store);
+				if (
+					!revision ||
+					!policy.enabled ||
+					proposal.projectId !== policy.projectId
+				)
+					throw new Error(
+						"An explicit operator start is required for this proposal",
+					);
+				const enrollment = options.updateInstallation?.(policy.installationId);
+				if (!enrollment || enrollment.projectId !== proposal.projectId)
+					throw new Error("Self-fix installation is not enrolled");
+				const used = store
+					.tasks()
+					.filter(
+						(task) => task.selfUpdate?.sponsorship?.policyRevision === revision,
+					);
+				if (
+					used.some(
+						(task) =>
+							task.selfUpdate?.sponsorship?.submissionId === input.submissionId,
+					) ||
+					used.length >= policy.maxStarts
+				)
+					throw new Error(
+						"First Mate self-fix start budget exhausted or replayed",
+					);
+				const charter = registry.project(proposal.projectId);
+				const recipes = charter?.integrationRecipes?.filter(
+					(recipe) =>
+						recipe.repoIds.length === 1 &&
+						recipe.repoIds[0] === enrollment.repoId,
+				);
+				if (
+					!charter?.actions.includes("create-branch") ||
+					recipes?.length !== 1
+				)
+					throw new Error(
+						"Self-fix needs one owner-approved verification recipe",
+					);
+				const brief: TaskBrief = {
+					threadId: proposal.proposalId,
+					version: proposal.version,
+					projectId: proposal.projectId,
+					repoIds: [enrollment.repoId],
+					title: "Self-fix: dashboard display copy",
+					request: `Improve visible plain-text labels in ${DISPLAY_COPY_PATH}. Observed issue: ${proposal.observedPattern}`,
+					acceptanceCriteria: [
+						"Preserve the existing JSON keys and use plain text only",
+						"The enrolled verification recipe passes",
+					],
+				};
+				const task = tasks.submitChatTask(
+					brief,
+					`self-fix:${proposal.proposalId}`,
+					{
+						targetInstallationId: enrollment.installationId,
+						threadId: brief.threadId,
+						briefVersion: brief.version,
+						baseReleaseId: enrollment.activeRelease.releaseId,
+						baseSourceCommit: enrollment.activeRelease.localSourceCommit,
+						proposalId: proposal.proposalId,
+						sponsorship: {
+							policyRevision: revision,
+							submissionId: input.submissionId,
+						},
+					},
+				);
+				const planned = repoPlans.attachChatBrief(task, brief, recipes[0].id);
+				store.recordCommandEvent(
+					now(),
+					proposal.projectId,
+					"update.self-fix.sponsor",
+					"applied",
+				);
+				return planned;
+			});
+		},
+		startSelfUpdate(actor: AuthenticatedActor, input: StartSelfUpdate): Task {
+			if (actor.role !== "operator" || actor.id !== operatorId)
+				throw new Error("Operator authentication required");
+			if (
+				!Number.isSafeInteger(input.briefVersion) ||
+				input.briefVersion <= 0 ||
+				typeof input.targetInstallationId !== "string" ||
+				!/^[a-zA-Z0-9_-]{1,100}$/.test(input.targetInstallationId)
+			)
+				throw new Error("Invalid self-update request");
+			const { threadId, briefVersion, targetInstallationId, submissionId } =
+				input;
+			const chat = store.conversations;
+			const result = chat.idempotent<{ task: Task } | { blocked: string }>(
+				actor,
+				submissionId,
+				["self-update", threadId, briefVersion, targetInstallationId],
+				() => {
+					const brief = chat.startBrief(actor, threadId, briefVersion);
+					const block = (reason: string) => {
+						chat.recordStartBlock(brief.threadId, reason, now());
+						return { blocked: reason };
+					};
+					const charter = registry.project(brief.projectId);
+					const enrollment = options.updateInstallation?.(targetInstallationId);
+					if (
+						!enrollment ||
+						enrollment.projectId !== brief.projectId ||
+						enrollment.repoId !== brief.repoIds[0] ||
+						!charter?.actions.includes("create-branch") ||
+						brief.repoIds.length !== 1 ||
+						brief.repoIds.some(
+							(repoId) => !registry.allowsRepo(brief.projectId, repoId),
+						)
+					)
+						return block(
+							"Self-update blocked: select one enrolled Eregion repository in a current brief",
+						);
+					const recipes = (charter.integrationRecipes ?? []).filter(
+						(recipe) =>
+							recipe.repoIds.length === 1 &&
+							recipe.repoIds[0] === brief.repoIds[0],
+					);
+					if (recipes.length !== 1)
+						return block(
+							"Self-update blocked: enroll exactly one trusted Eregion verification recipe before starting",
+						);
+					const task = tasks.submitChatTask(
+						brief,
+						`self-update:${chatDigest([
+							actor.id,
+							threadId,
+							briefVersion,
+							targetInstallationId,
+						])}`,
+						{
+							targetInstallationId,
+							threadId,
+							briefVersion,
+							baseReleaseId: enrollment.activeRelease.releaseId,
+							baseSourceCommit: enrollment.activeRelease.localSourceCommit,
+						},
+					);
+					const parent = repoPlans.attachChatBrief(task, brief, recipes[0].id);
+					chat.linkTask(threadId, briefVersion, parent.id, now());
+					return { task: parent };
+				},
+			);
+			if ("blocked" in result) throw new Error(result.blocked);
+			return result.task;
+		},
 	};
 }
 export type ChatCommands = ReturnType<typeof createChatCommands>;
@@ -116,6 +303,7 @@ export type OperatorOperation =
 	| "chat.briefs"
 	| "chat.new-project-brief"
 	| "chat.start"
+	| "chat.self-update"
 	| "chat.create-project"
 	| "task.submit"
 	| "task.cancel"

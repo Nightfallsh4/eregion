@@ -74,6 +74,13 @@ function lock(path: string) {
 	}
 }
 
+/** Stable per-installation lock shared by independent updater invocations. */
+export function acquireUpdateOperationLock(root: string): () => void {
+	assertPrivate(root, "directory");
+	const fd = lock(join(root, ".update-operation.lock"));
+	return () => closeSync(fd);
+}
+
 export function writePrivateControl(
 	path: string,
 	value: unknown,

@@ -233,6 +233,15 @@ export type DecisionPayload =
 			};
 	  }
 	| {
+			kind: "update_install";
+			payload: {
+				candidateId: string;
+				targetInstallationId: string;
+				artifactDigest: string;
+				baseReleaseId: string;
+			};
+	  }
+	| {
 			kind: "local_review";
 			payload: {
 				packetId: PacketId;
@@ -559,6 +568,16 @@ export interface Task {
 		version: number;
 		targetResource: string;
 	};
+	/** Explicitly marks an ordinary Eregion task as an installation candidate. */
+	selfUpdate?: {
+		targetInstallationId: string;
+		threadId: ThreadId;
+		briefVersion: number;
+		baseReleaseId?: string;
+		baseSourceCommit?: string;
+		proposalId?: string;
+		sponsorship?: { policyRevision: number; submissionId: string };
+	};
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
 	recipe?: RecipeBinding;
@@ -635,6 +654,55 @@ export interface VerificationEvidence {
 	artifactIds: number[];
 	exitCode?: number;
 }
+export interface ReleaseManifest {
+	releaseId: string;
+	baseReleaseId: string;
+	coordinatorPackageDigest: string;
+	localSourceCommit: string;
+	localSourceTree: string;
+	schema: { minimum: number; maximum: number };
+	checkpointCompatibility: string;
+	invocationCompatibility: string;
+	workerImageIds: string[];
+}
+
+export interface UpdateCandidate {
+	candidateId: string;
+	status: "staged" | "blocked";
+	packetId: PacketId;
+	packetVersion: number;
+	taskId: TaskId;
+	targetInstallationId: string;
+	candidateSetDigest: string;
+	artifactDigest: string;
+	artifactPath: string;
+	buildRecipeDigest: string;
+	baseReleaseId: string;
+	currentReleaseId: string;
+	manifest: ReleaseManifest;
+	verifiedAt: number;
+	verificationRecipeDigest?: string;
+	provenance?: VerificationEvidence["provenance"];
+	blocker?: string;
+}
+
+export interface UpdateInstallIntent {
+	intentId: string;
+	requestId: RequestId;
+	candidateId: string;
+	targetInstallationId: string;
+	artifactDigest: string;
+	baseReleaseId: string;
+	status: "queued" | "delivered" | "withdrawn" | "stale" | "settled";
+	createdAt: number;
+	acknowledgedAt?: number;
+	policyRevision?: number;
+	packetId?: PacketId;
+	packetVersion?: number;
+	candidateSetDigest?: string;
+	buildRecipeDigest?: string;
+}
+
 export interface ReviewPacket {
 	packetId: PacketId;
 	version: number;
