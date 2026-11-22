@@ -559,6 +559,12 @@ export interface Task {
 		version: number;
 		targetResource: string;
 	};
+	/** Explicitly marks an ordinary Eregion task as an installation candidate. */
+	selfUpdate?: {
+		targetInstallationId: string;
+		threadId: ThreadId;
+		briefVersion: number;
+	};
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
 	recipe?: RecipeBinding;
@@ -635,6 +641,36 @@ export interface VerificationEvidence {
 	artifactIds: number[];
 	exitCode?: number;
 }
+export interface ReleaseManifest {
+	releaseId: string;
+	baseReleaseId: string;
+	coordinatorPackageDigest: string;
+	localSourceCommit: string;
+	localSourceTree: string;
+	schema: { minimum: number; maximum: number };
+	checkpointCompatibility: string;
+	invocationCompatibility: string;
+	workerImageIds: string[];
+}
+
+export interface UpdateCandidate {
+	candidateId: string;
+	status: "staged" | "blocked";
+	packetId: PacketId;
+	packetVersion: number;
+	taskId: TaskId;
+	targetInstallationId: string;
+	candidateSetDigest: string;
+	artifactDigest: string;
+	artifactPath: string;
+	buildRecipeDigest: string;
+	baseReleaseId: string;
+	currentReleaseId: string;
+	manifest: ReleaseManifest;
+	verifiedAt: number;
+	blocker?: string;
+}
+
 export interface ReviewPacket {
 	packetId: PacketId;
 	version: number;

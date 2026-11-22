@@ -29,6 +29,10 @@ export interface StartChatTask {
 	submissionId: string;
 }
 
+export interface StartSelfUpdate extends StartChatTask {
+	targetInstallationId: string;
+}
+
 export function createChatCommands(options: {
 	store: FactoryStore;
 	registry: ProjectRegistry;
@@ -99,6 +103,68 @@ export function createChatCommands(options: {
 						`chat:${chatDigest([actor.id, threadId, briefVersion])}`,
 					);
 					const parent = repoPlans.attachChatBrief(task, brief, recipe.id);
+					chat.linkTask(threadId, briefVersion, parent.id, now());
+					return { task: parent };
+				},
+			);
+			if ("blocked" in result) throw new Error(result.blocked);
+			return result.task;
+		},
+		startSelfUpdate(actor: AuthenticatedActor, input: StartSelfUpdate): Task {
+			if (actor.role !== "operator" || actor.id !== operatorId)
+				throw new Error("Operator authentication required");
+			if (
+				!Number.isSafeInteger(input.briefVersion) ||
+				input.briefVersion <= 0 ||
+				typeof input.targetInstallationId !== "string" ||
+				!/^[a-zA-Z0-9_-]{1,100}$/.test(input.targetInstallationId)
+			)
+				throw new Error("Invalid self-update request");
+			const { threadId, briefVersion, targetInstallationId, submissionId } =
+				input;
+			const chat = store.conversations;
+			const result = chat.idempotent<{ task: Task } | { blocked: string }>(
+				actor,
+				submissionId,
+				["self-update", threadId, briefVersion, targetInstallationId],
+				() => {
+					const brief = chat.startBrief(actor, threadId, briefVersion);
+					const block = (reason: string) => {
+						chat.recordStartBlock(brief.threadId, reason, now());
+						return { blocked: reason };
+					};
+					const charter = registry.project(brief.projectId);
+					if (
+						brief.projectId !== "eregion" ||
+						!charter?.actions.includes("create-branch") ||
+						brief.repoIds.length !== 1 ||
+						brief.repoIds.some(
+							(repoId) => !registry.allowsRepo(brief.projectId, repoId),
+						)
+					)
+						return block(
+							"Self-update blocked: select one enrolled Eregion repository in a current brief",
+						);
+					const recipes = (charter.integrationRecipes ?? []).filter(
+						(recipe) =>
+							recipe.repoIds.length === 1 &&
+							recipe.repoIds[0] === brief.repoIds[0],
+					);
+					if (recipes.length !== 1)
+						return block(
+							"Self-update blocked: enroll exactly one trusted Eregion verification recipe before starting",
+						);
+					const task = tasks.submitChatTask(
+						brief,
+						`self-update:${chatDigest([
+							actor.id,
+							threadId,
+							briefVersion,
+							targetInstallationId,
+						])}`,
+						{ targetInstallationId, threadId, briefVersion },
+					);
+					const parent = repoPlans.attachChatBrief(task, brief, recipes[0].id);
 					chat.linkTask(threadId, briefVersion, parent.id, now());
 					return { task: parent };
 				},

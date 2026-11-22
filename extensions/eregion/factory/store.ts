@@ -36,6 +36,7 @@ import {
 	type Task,
 	type TaskState,
 	type VerificationEvidence,
+	type UpdateCandidate,
 	type WorkerActivity,
 	type WorkerOutcome,
 	type WorktreeLease,
@@ -79,10 +80,14 @@ import type {
 
 import type { Schedule, OccurrenceResult } from "./schedules.js";
 
-export const FACTORY_SCHEMA = 23;
+export const FACTORY_SCHEMA = 24;
 const scheduleMigration = `
  CREATE TABLE schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE schedule_occurrences (schedule TEXT NOT NULL, minute TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(schedule,minute));
+`;
+const updateBuildMigration = `
+ CREATE TABLE update_candidates (id TEXT PRIMARY KEY, installation TEXT NOT NULL, packet TEXT NOT NULL, body TEXT NOT NULL);
+ CREATE INDEX update_candidates_by_installation ON update_candidates(installation);
 `;
 const delegationMigration = `
  CREATE TABLE factory_commands (actor TEXT NOT NULL, nonce TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(actor,nonce));
@@ -490,6 +495,8 @@ export class FactoryStore {
 					db.exec(`${maintenanceMigration} PRAGMA user_version=22;`);
 				if (user_version < 23)
 					db.exec(`${scheduleMigration} PRAGMA user_version=23;`);
+				if (user_version < 24)
+					db.exec(`${updateBuildMigration} PRAGMA user_version=24;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -869,6 +876,55 @@ export class FactoryStore {
 							"Local preview state changed",
 						);
 				}
+			})
+			.immediate();
+	}
+
+	updateCandidate(id: string): UpdateCandidate | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>("SELECT body FROM update_candidates WHERE id=?")
+				.get(id),
+		);
+	}
+	updateCandidates(installationId?: string): UpdateCandidate[] {
+		const rows = installationId
+			? this.db
+					.query<Body, [string]>(
+						"SELECT body FROM update_candidates WHERE installation=? ORDER BY rowid DESC",
+					)
+					.all(installationId)
+			: this.db
+					.query<Body, []>(
+						"SELECT body FROM update_candidates ORDER BY rowid DESC",
+					)
+					.all();
+		return rows.map(({ body }) => JSON.parse(body) as UpdateCandidate);
+	}
+	saveUpdateCandidate(candidate: UpdateCandidate): UpdateCandidate {
+		return this.db
+			.transaction(() => {
+				const existing = this.updateCandidate(candidate.candidateId);
+				if (existing && JSON.stringify(existing) !== JSON.stringify(candidate))
+					throw new Error("Update candidate identity already exists");
+				if (!existing)
+					this.db.run("INSERT INTO update_candidates VALUES (?,?,?,?)", [
+						candidate.candidateId,
+						candidate.targetInstallationId,
+						candidate.packetId,
+						JSON.stringify(candidate),
+					]);
+				const task = this.getTask(candidate.taskId);
+				if (task)
+					this.event(
+						candidate.verifiedAt,
+						{ projectId: task.projectId, taskId: task.id },
+						candidate.status === "staged" ? "update.staged" : "update.blocked",
+						candidate.status === "staged"
+							? "Exact self-update package staged"
+							: (candidate.blocker ?? "Self-update packaging blocked"),
+					);
+				return candidate;
 			})
 			.immediate();
 	}
