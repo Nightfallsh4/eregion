@@ -97,6 +97,8 @@ Missed minutes are skipped, not replayed. A prior task waiting on a decision or 
 
 ## Self-updates (disposable acceptance only by default)
 
+The first start of a Phase 05 coordinator upgrades a Phase 04 database from schema 23 to 26 even when self-updates are not enrolled. Before restarting a Phase 04 installation on Phase 05, stop the coordinator and preserve a verified SQLite backup and the matching configuration. Phase 04 will not open the migrated database. A Git rollback alone is not a database rollback; do not restore the backup over a database that has accepted new work without first reconciling that work.
+
 Ordinary Eregion work does not carry installation authority. With an enrolled updater and one matching Eregion verification recipe, **Start self-update from this brief** targets a named installation and its currently selected local source commit. The exact verified commit is archived as inert regular files; the factory does not run candidate build hooks, fetch packages, push refs, or swap worker images. The owner pins Bun and the local dependencies for both probation and the running release. Changes to the packaging/dependency contract, worker protocol, database schema, or updater trust root require a separate owner upgrade in this implementation.
 
 The **Updates** page shows whether installation is available. Approve the exact versioned decision once; closing the browser does not cancel it. The updater rechecks scope, package digest, and base, then waits for protected work to settle. Queued work and pending decisions do not block a drain. An operator can withdraw an operation while it is queued or safely deferred. An independently retained history shows the approving identity, evidence, and disposition.
