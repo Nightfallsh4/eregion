@@ -27,6 +27,7 @@ function validate(
 	input: TaskSubmission,
 	registry: ProjectRegistry,
 	allowsRepo?: TaskServiceOptions["allowsRepo"],
+	scheduled = false,
 ): TaskSubmission {
 	const projectId = text(input?.projectId, "project ID", 100);
 	const charter = registry.project(projectId);
@@ -35,7 +36,9 @@ function validate(
 	const request = text(input.request, "task request", 24_000);
 	if (
 		!input.source ||
-		(input.source.kind !== "manual" && input.source.kind !== "cli")
+		(scheduled
+			? input.source.kind !== "schedule"
+			: input.source.kind !== "manual" && input.source.kind !== "cli")
 	)
 		throw new Error("Invalid task source");
 	const externalId = text(input.source.externalId, "source external ID", 256);
@@ -75,7 +78,14 @@ function validate(
 		projectId,
 		title,
 		request,
-		source: { kind: input.source.kind, externalId },
+		source: {
+			kind: scheduled
+				? "schedule"
+				: input.source.kind === "cli"
+					? "cli"
+					: "manual",
+			externalId,
+		},
 		priority: input.priority,
 		repoIds: repoIds && [...repoIds].sort(),
 		workflow: input.workflow,
@@ -167,14 +177,58 @@ export class TaskService {
 		return this.persistTask(input);
 	}
 
+	validateScheduleTemplate(
+		template: Omit<TaskSubmission, "source" | "priority">,
+	) {
+		const { registry, allowsRepo } = this.options;
+		const charter = registry.project(template.projectId);
+		if (!charter?.actions.includes("create-branch"))
+			throw new Error("Project charter does not allow ordinary task starts");
+		const eligible = charter.repos.filter(
+			({ id }) => allowsRepo?.(template.projectId, id) !== false,
+		);
+		const repoIds = template.repoIds ?? eligible.map(({ id }) => id);
+		if (repoIds.length !== 1)
+			throw new Error(
+				"Select exactly one enrolled repository for scheduled work",
+			);
+		const { source: _, ...validated } = validate(
+			{
+				...template,
+				repoIds,
+				source: { kind: "schedule", externalId: "validation" },
+			},
+			registry,
+			allowsRepo,
+			true,
+		);
+		return validated;
+	}
+
+	submitScheduleTask(
+		template: Omit<TaskSubmission, "source" | "priority">,
+		externalId: string,
+	): Task {
+		return this.persistTask(
+			{
+				...this.validateScheduleTemplate(template),
+				source: { kind: "schedule", externalId },
+			},
+			undefined,
+			true,
+		);
+	}
+
 	private persistTask(
 		input: TaskSubmission,
 		context?: Pick<Task, "acceptanceCriteria" | "chatBrief">,
+		scheduled = false,
 	): Task {
 		const submission = validate(
 			input,
 			this.options.registry,
 			this.options.allowsRepo,
+			scheduled,
 		);
 		const charter = this.options.registry.project(submission.projectId);
 		if (!charter) throw new Error("Unknown project");

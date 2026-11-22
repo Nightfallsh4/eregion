@@ -310,6 +310,8 @@ test("populated v14 through v18 upgrades preserve a paused decision, exact revie
 			const fixture = new Database(file);
 			try {
 				fixture.exec(`
+          DROP TABLE schedule_occurrences; DROP TABLE schedules;
+          DROP TABLE maintenance_control;
           DROP TABLE factory_commands;
           DROP TABLE agent_turn_profiles; DROP TABLE agent_revisions;
           DROP TABLE settings_control_manifest; DROP TABLE settings_revisions; DROP TABLE settings_secrets;

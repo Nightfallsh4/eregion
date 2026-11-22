@@ -84,11 +84,16 @@ export class PreviewBroker {
 			limits?: () => { capacity: number; idleMs: number };
 			signal?: AbortSignal;
 			now?: () => number;
+			readOnly?: () => boolean;
 		},
 	) {
-		for (const row of options.store.previews())
+		if (!options.readOnly?.()) this.recoverSessions();
+	}
+	recoverSessions(): void {
+		const { store } = this.options;
+		for (const row of store.previews())
 			if (row.state === "running")
-				options.store.savePreview({
+				store.savePreview({
 					...row,
 					state: "stopped",
 					expiresAt: undefined,
@@ -372,6 +377,9 @@ export class PreviewBroker {
 		}
 	}
 	close(): void {
-		for (const id of this.#sessions.keys()) void this.stopPreview(id);
+		for (const id of this.#sessions.keys()) {
+			if (this.options.readOnly?.()) this.revoke(id);
+			else void this.stopPreview(id);
+		}
 	}
 }

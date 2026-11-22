@@ -118,11 +118,19 @@ export function startPreviewServer(
 	broker: PreviewBroker,
 	port: number,
 	origin: (previewId: string) => string,
+	admitted: () => boolean = () => true,
 ) {
+	const handler = previewHandler(broker, origin);
 	return Bun.serve({
 		hostname: "127.0.0.1",
 		port,
-		fetch: previewHandler(broker, origin),
+		fetch: (request) =>
+			admitted()
+				? handler(request)
+				: new Response("Factory maintenance; retry later", {
+						status: 503,
+						headers: { "retry-after": "5" },
+					}),
 		maxRequestBodySize: 4096,
 	});
 }

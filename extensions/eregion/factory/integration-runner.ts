@@ -28,11 +28,63 @@ export type RunIntegration = (
 	signal?: AbortSignal,
 ) => Promise<IntegrationResult>;
 
+function integrationCommand(
+	profile: LinuxSandboxProfile,
+	stateDir: string,
+	command: CommandTransport,
+) {
+	const {
+		PATH,
+		HOME,
+		XDG_RUNTIME_DIR,
+		XDG_CONFIG_HOME,
+		DBUS_SESSION_BUS_ADDRESS,
+	} = process.env;
+	return (args: string[]) =>
+		command(safeMountPath(profile.runner), args, stateDir, {
+			PATH,
+			HOME,
+			XDG_RUNTIME_DIR,
+			XDG_CONFIG_HOME,
+			DBUS_SESSION_BUS_ADDRESS,
+		});
+}
+
+/** Missing or ambiguous runner evidence is not proof of exit. Never adopt the output of an interrupted attempt. */
+export async function confirmedIntegrationExit(
+	profile: LinuxSandboxProfile,
+	stateDir: string,
+	attemptId: string,
+	command: CommandTransport = execCommand,
+): Promise<boolean> {
+	if (!safeComponent(attemptId)) return false;
+	const run = integrationCommand(profile, stateDir, command);
+	try {
+		const name = `eregion-verification-${attemptId}`;
+		const info = JSON.parse(await run(["container", "inspect", name]));
+		if (!Array.isArray(info) || info.length !== 1) return false;
+		const [container] = info;
+		return (
+			container.Name === name &&
+			container.Config?.Labels?.["org.eregion.verification"] === attemptId &&
+			container.State?.Status === "exited" &&
+			container.State.Running === false &&
+			Number.isSafeInteger(container.State.ExitCode)
+		);
+	} catch {
+		return false;
+	}
+}
+
 export function createIntegrationRunner(
 	profile: LinuxSandboxProfile,
 	stateDir: string,
 	command: CommandTransport = execCommand,
 	boundedRecipe = false,
+	lease?: {
+		starting(attemptId: string): void;
+		exited(attemptId: string): void;
+	},
 ): RunIntegration {
 	return async (recipe, candidates, attemptId, signal) => {
 		const uid = process.getuid?.();
@@ -47,21 +99,7 @@ export function createIntegrationRunner(
 			throw new BoundaryRejectedError(
 				"Local verification requires a pinned rootless Linux runner",
 			);
-		const {
-			PATH,
-			HOME,
-			XDG_RUNTIME_DIR,
-			XDG_CONFIG_HOME,
-			DBUS_SESSION_BUS_ADDRESS,
-		} = process.env;
-		const run = (args: string[]) =>
-			command(safeMountPath(profile.runner), args, stateDir, {
-				PATH,
-				HOME,
-				XDG_RUNTIME_DIR,
-				XDG_CONFIG_HOME,
-				DBUS_SESSION_BUS_ADDRESS,
-			});
+		const run = integrationCommand(profile, stateDir, command);
 		if (
 			(
 				await run(["info", "--format", "{{.Host.Security.Rootless}}"])
@@ -218,6 +256,7 @@ export function createIntegrationRunner(
 			throw new BoundaryRejectedError("Verification stopped before start");
 		}
 		const startedAt = Date.now();
+		lease?.starting(attemptId);
 		await run(["start", id]);
 		let exitCode: number | undefined;
 		let timedOut = false;
@@ -250,6 +289,7 @@ export function createIntegrationRunner(
 		}
 		if (exitCode === undefined)
 			throw new Error("Verification exit code was not confirmed");
+		lease?.exited(attemptId);
 		const output = await run(["logs", id]).catch(
 			() => "Integration output unavailable or exceeded the capture limit",
 		);

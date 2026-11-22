@@ -420,6 +420,18 @@ export class ReleaseService {
 		);
 	}
 
+	/** During drain, reconcile effects already reserved; never start a new release or suffix. */
+	async reconcileReserved(requestId: string): Promise<void> {
+		const run = this.options.store.releaseRun(requestId);
+		const request = this.options.store.getDecision(requestId);
+		if (
+			run &&
+			request?.kind === "release" &&
+			(run.status === "partial" || processLiveness(run.owner) === "dead")
+		)
+			await this.recover(run, request);
+	}
+
 	private async recover(
 		run: ReleaseRun,
 		request: ReleaseDecision,

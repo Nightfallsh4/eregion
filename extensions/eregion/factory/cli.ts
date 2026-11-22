@@ -55,9 +55,19 @@ import {
 import { FactorySettingsService } from "./settings-service.js";
 import {
 	acquireCoordinatorWriterLock,
+	type CoordinatorWriterLock,
 	readServiceStatus,
+	requestServiceSettings,
+	WriterBusyError,
 } from "./service-control.js";
-import { FactoryMaintenance } from "./maintenance.js";
+import { FactoryMaintenance, MutationWithheldError } from "./maintenance.js";
+import { sendLocalCommand, startLocalControl } from "./local-control.js";
+import { ScheduleService } from "./schedules.js";
+import {
+	activateStateRoot,
+	prepareStateRelocation,
+	selectedStateRoot,
+} from "./state-relocation.js";
 import { startPreviewServer } from "./dashboard-previews.js";
 import { RuntimeProjectRegistry } from "./runtime-registry.js";
 import {
@@ -85,7 +95,10 @@ import {
 	dispatchOperatorOperation,
 } from "./commands.js";
 import { createLocalReviewService } from "./local-review.js";
-import { createIntegrationRunner } from "./integration-runner.js";
+import {
+	confirmedIntegrationExit,
+	createIntegrationRunner,
+} from "./integration-runner.js";
 import {
 	factoryDoctor,
 	factoryImagePresent,
@@ -674,13 +687,20 @@ function prepareProjectEnrollment(
 	}
 	return { workerContext: record.workerContext };
 }
-function projectEnrollment(config: FactoryConfig, store: FactoryStore) {
+function projectEnrollment(
+	config: FactoryConfig,
+	store: FactoryStore,
+	readOnly = false,
+	strictRecovery = false,
+) {
 	const ownerRegistry = config.projectRegistry;
 	return ownerRegistry
 		? new ProjectEnrollmentService({
 				store,
 				ownerRegistry,
 				ownerRepos: config.repos ?? [config.repo],
+				readOnly,
+				strictRecovery,
 				prepare: (record) => prepareProjectEnrollment(config, record),
 			})
 		: undefined;
@@ -847,6 +867,15 @@ interface CoordinatorOptions {
 
 interface FactoryRuntimeOptions {
 	signal?: AbortSignal;
+	/** In-process startup/heartbeat hooks owned by the service adapter. */
+	onReady?: () => void;
+	onHealth?: (healthy: boolean) => void;
+	serviceStatus?: () => ReturnType<typeof readServiceStatus>;
+	applyServiceSettings?: (revision: number, staged: number) => unknown;
+	trial?: boolean;
+	relocated?: boolean;
+	onTick?: () => void;
+	scheduleNow?: () => number;
 	worktrees?: Provisioner & Pick<WorktreeProvisioner, "validate">;
 	createSandbox?: (repo: EnrolledRepo, store: FactoryStore) => Sandbox;
 	/** Injected coordinator integration; its context is redacted by ImprovementService. */
@@ -1034,6 +1063,7 @@ export class FactoryCoordinator {
 			this.store.blockUnstartedJob(job.key, now);
 			throw error;
 		}
+		if (this.options.canStart?.(job) === false) return;
 		const lease = this.store.reserveJob(
 			job.key,
 			now,
@@ -1108,6 +1138,12 @@ export class FactoryCoordinator {
 const routes: Record<string, string[]> = {
 	doctor: [],
 	serve: [],
+	"serve-supervised": [],
+	"service-status": [],
+	"service-apply": ["revision", "staged"],
+	"maintenance-drain": ["operation"],
+	"maintenance-freeze": ["operation"],
+	"maintenance-resume": ["operation"],
 	submit: ["project", "title", "request"],
 	status: [],
 	cancel: ["task"],
@@ -1121,7 +1157,7 @@ export async function runFactoryCli(
 	const [route, ...args] = argv[0] === "--" ? argv.slice(1) : argv;
 	if (!Object.hasOwn(routes, route))
 		throw new Error(
-			"Usage: factory <doctor|serve|submit|status|cancel|resolve> [--config FILE]",
+			"Usage: factory <doctor|serve|submit|status|cancel|resolve|service-status|service-apply|maintenance-drain|maintenance-freeze|maintenance-resume> [--config FILE]",
 		);
 	const flags = new Map<string, string>();
 	for (let index = 0; index < args.length; index += 2) {
@@ -1144,7 +1180,8 @@ export async function runFactoryCli(
 		process.env.EREGION_FACTORY_CONFIG ??
 		join(homedir(), ".config/eregion-factory/config.json");
 	const legacy = privateJson(path);
-	const stateDir = configStateDir(legacy);
+	const bootstrapRoot = configStateDir(legacy);
+	const stateDir = selectedStateRoot(path, bootstrapRoot);
 	if (route === "doctor") {
 		const snapshot = inspectSettingsForDoctor(stateDir, legacy);
 		output(
@@ -1162,283 +1199,690 @@ export async function runFactoryCli(
 		);
 		return;
 	}
-	const writer = (
-		["serve", "submit", "cancel", "resolve"] as string[]
-	).includes(route)
-		? (() => {
-				parseFactoryConfig(legacy, path);
-				return acquireCoordinatorWriterLock({
-					stateDir,
-					installationPath: dirname(resolve(path)),
-				});
-			})()
-		: undefined;
-	const store = (() => {
+	if (route === "service-status") {
+		output(JSON.stringify(readServiceStatus({ stateDir, legacy }), null, 2));
+		return;
+	}
+	if (route === "status") {
+		const store = FactoryStore.readOnly(stateDir);
 		try {
-			return FactoryStore.open(stateDir);
-		} catch (error) {
-			writer?.release();
-			throw error;
+			const snapshot = inspectSettingsForDoctor(stateDir, legacy);
+			if (snapshot.report.status === "unavailable")
+				throw new Error(snapshot.report.reason);
+			const config = parseFactoryConfig(snapshot.document ?? legacy, path);
+			const effective = store ? includeEnrollments(config, store) : config;
+			output(
+				JSON.stringify(
+					store && store.schemaVersion() >= 1
+						? statusJobs(store, effective)
+						: [],
+					null,
+					2,
+				),
+			);
+		} finally {
+			store?.close();
 		}
-	})();
+		return;
+	}
+	const coordinator = route === "serve" || route === "serve-supervised";
+	const fields = Object.fromEntries(flags);
+	delete fields.config;
+	const decision =
+		route === "resolve" ? privateJson(fields.decision) : undefined;
+	delete fields.decision;
+	const input = { route, fields, decision };
+	const forward = async () => {
+		for (const line of await sendLocalCommand(path, input)) output(line);
+	};
+	if (!coordinator && !["submit", "cancel", "resolve"].includes(route))
+		return forward();
+	let writer: CoordinatorWriterLock;
 	try {
+		writer = acquireCoordinatorWriterLock({
+			stateDir,
+			installationPath: dirname(resolve(path)),
+			coordinator,
+			supervised: route === "serve-supervised",
+		});
+	} catch (error) {
+		if (!coordinator && error instanceof WriterBusyError) return forward();
+		throw error;
+	}
+	let store: FactoryStore | undefined;
+	try {
+		if (selectedStateRoot(path, bootstrapRoot) !== stateDir)
+			throw new Error("State root changed during startup; retry");
+		store = FactoryStore.open(stateDir);
+		const maintenance = new FactoryMaintenance(store);
+		if (!coordinator) maintenance.admit("cli");
 		const settingsService = new FactorySettingsService({
 			store,
 			legacy,
 			validate: (raw) => parseFactoryConfig(raw, path),
 			bootstrapPath: resolve(path),
 		});
-		const maintenance = new FactoryMaintenance(store);
-		if (settingsService.legacyConflict && route === "serve")
-			output(
-				"Legacy settings differ from the recorded import; using the active settings revision",
-			);
-		let config = settingsService.effective();
+		const config = settingsService.effective();
 		if (config.stateDir !== stateDir)
 			throw new Error(
 				"Active settings do not match the bootstrap state directory",
 			);
-		if (route !== "serve" && config.localProjects) {
-			const active = projectEnrollment(config, store)?.currentRuntime();
-			if (active)
-				config = {
-					...config,
-					projectRegistry: active.registry,
-					repos: active.workers.map(({ repo }) => repo),
-				};
+		if (coordinator) {
+			if (settingsService.legacyConflict)
+				output(
+					"Legacy settings differ from the recorded import; using the active settings revision",
+				);
+			await runService({
+				config,
+				store,
+				output,
+				runtime,
+				settingsService,
+				maintenance,
+				writer,
+				supervised: route === "serve-supervised",
+				legacy,
+				bootstrapRoot,
+				configPath: path,
+			});
+		} else {
+			await runMutation(
+				route,
+				flags,
+				decision,
+				includeEnrollments(config, store),
+				store,
+				output,
+			);
 		}
-		const actor = { id: config.operatorId, role: "operator" } as const;
-		const now = Date.now();
-		if (["submit", "cancel", "resolve"].includes(route))
-			maintenance.admit("cli");
-		switch (route) {
-			case "submit": {
-				dispatchOperatorOperation(
-					actor,
-					config.operatorId,
-					"task.submit",
-					() => {
-						const project = flags.get("project") ?? "";
-						const title = text(flags.get("title"), "title", 256);
-						const request = text(flags.get("request"), "request", 24_000);
-						const workflow = flags.get("workflow");
-						const repoIds = flags.get("repos")?.split(",");
-						if (repoIds && !config.projectRegistry)
-							throw new Error(
-								"Repository hints require an enrolled project registry",
-							);
-						if (
-							workflow !== undefined &&
-							(!config.projectRegistry || !isFactoryWorkflow(workflow))
-						)
-							throw new Error("Invalid portfolio workflow");
-						if (config.projectRegistry) {
-							const task = createTaskService({
-								store,
-								registry: config.projectRegistry,
-								allowsRepo: (projectId, repoId) =>
-									allowsRepo(config, projectId, repoId),
-							}).submitTask({
-								projectId: project,
-								title,
-								request,
-								repoIds,
-								workflow: isFactoryWorkflow(workflow) ? workflow : undefined,
-								source: {
-									kind: "cli",
-									externalId:
-										flags.get("source") ??
-										createHash("sha256")
-											.update(
-												[
-													project,
-													title,
-													request,
-													...(repoIds
-														? [workflow ?? "", ...[...repoIds].sort()]
-														: workflow
-															? [workflow]
-															: []),
-												].join("\0"),
-											)
-											.digest("hex"),
-								},
-							});
-							output(
-								JSON.stringify({ taskId: task.id, projectId: task.projectId }),
-							);
-							return;
-						}
-						if (project !== config.repo.projectId)
-							throw new Error("Project is not enrolled");
-						const key: RepoRunKey = {
-							projectId: config.repo.projectId,
-							repoId: config.repo.repoId,
-							taskId: randomUUID(),
-							jobId: randomUUID(),
-						};
-						store.submitJob(
-							key,
-							text(flags.get("title"), "title", 256),
-							{
-								request: text(flags.get("request"), "request", 24_000),
-								qualityProfile: config.repo.qualityProfile,
-								model: config.model,
-							},
-							fingerprint(config),
-							now,
-						);
-						output(JSON.stringify(key));
-					},
-				);
-				break;
+	} finally {
+		try {
+			store?.close();
+		} finally {
+			writer.release();
+		}
+	}
+}
+
+function includeEnrollments(
+	config: FactoryConfig,
+	store: FactoryStore,
+): FactoryConfig {
+	const active =
+		config.localProjects &&
+		store.schemaVersion() >= 17 &&
+		projectEnrollment(config, store, true)?.currentRuntime();
+	return active
+		? {
+				...config,
+				projectRegistry: active.registry,
+				repos: active.workers.map(({ repo }) => repo),
 			}
-			case "status":
-				output(
-					JSON.stringify(
-						store
-							.jobs()
-							.filter((job) => allowsScope(config, job.key))
-							.map((job) => {
-								const request =
-									job.state === "waiting" && job.requestId
-										? store.getDecision(job.requestId)
-										: undefined;
-								return {
-									...job.key,
-									title: job.title,
-									state: job.state,
-									cancelRequested: job.cancelRequested,
-									workerId: job.state === "running" ? job.workerId : undefined,
-									runId: job.runId,
-									retention: store.artifactTotals(job.key.jobId),
-									...(request
-										? {
-												request: {
-													requestId: request.requestId,
-													kind: request.kind,
-													status: request.status,
-													version: request.version,
-													expiresAt: request.expiresAt,
-													payload: request.payload,
-												},
-											}
-										: {}),
-								};
-							}),
-						null,
-						2,
-					),
-				);
-				break;
-			case "cancel": {
-				dispatchOperatorOperation(
-					actor,
-					config.operatorId,
-					"task.cancel",
-					() => {
-						const jobs = store
-							.jobs()
-							.filter(
-								(job) =>
-									allowsScope(config, job.key) &&
-									job.key.taskId === flags.get("task") &&
-									!job.closed,
-							);
-						if (jobs.length)
-							for (const job of jobs) store.cancelJob(job.key, now);
-						else {
-							const task = store.getTask(flags.get("task") ?? "");
-							if (
-								!task ||
-								!allowsScope(config, {
-									projectId: task.projectId,
-									taskId: task.id,
-								}) ||
-								!store.cancelUnstartedTask(task.id, now)
-							)
-								throw new Error("Unknown or already started task");
-						}
-					},
-				);
-				break;
-			}
-			case "resolve": {
-				const version = flags.get("version") ?? "";
-				if (!/^[1-9][0-9]*$/.test(version))
-					throw new Error("Invalid displayed version");
-				const decision = privateJson(flags.get("decision") ?? "") as Decision;
-				const request = store.getDecision(flags.get("request") ?? "");
-				let verifiedPacketId: string | undefined;
-				if (
-					request?.kind === "local_review" &&
-					allowsScope(config, request.scope) &&
-					request.assignee === actor.id
-				) {
-					const local = localReviewService(config, store);
-					if (!local) throw new Error("Local review is disabled");
-					await local.validateApproval(request);
-					verifiedPacketId = request.payload.packetId;
-				}
-				let verifiedResource = false;
-				if (
-					request?.kind === "canary" &&
-					decision.action === "approve" &&
-					store.resourceDecision(request.requestId) &&
-					request.assignee === actor.id &&
-					allowsScope(config, request.scope)
-				) {
-					const resources = resourceService(
-						config,
-						store,
-						new WorktreeProvisioner(),
+		: config;
+}
+function statusJobs(store: FactoryStore, config: FactoryConfig) {
+	const schema = store.schemaVersion();
+	return store
+		.jobs()
+		.filter((job) => allowsScope(config, job.key))
+		.map((job) => {
+			const request =
+				job.state === "waiting" && job.requestId
+					? store.getDecision(job.requestId)
+					: undefined;
+			return {
+				...job.key,
+				title: job.title,
+				state: job.state,
+				cancelRequested: job.cancelRequested,
+				workerId: job.state === "running" ? job.workerId : undefined,
+				runId: job.runId,
+				retention:
+					schema >= 2 ? store.artifactTotals(job.key.jobId) : undefined,
+				request: request && {
+					requestId: request.requestId,
+					kind: request.kind,
+					status: request.status,
+					version: request.version,
+					expiresAt: request.expiresAt,
+					payload: request.payload,
+				},
+			};
+		});
+}
+
+async function runMutation(
+	route: string,
+	flags: ReadonlyMap<string, string>,
+	decisionInput: Record<string, unknown> | undefined,
+	config: FactoryConfig,
+	store: FactoryStore,
+	output: (line: string) => void,
+) {
+	const actor = { id: config.operatorId, role: "operator" } as const;
+	const now = Date.now();
+	switch (route) {
+		case "submit": {
+			dispatchOperatorOperation(actor, config.operatorId, "task.submit", () => {
+				const project = flags.get("project") ?? "";
+				const title = text(flags.get("title"), "title", 256);
+				const request = text(flags.get("request"), "request", 24_000);
+				const workflow = flags.get("workflow");
+				const repoIds = flags.get("repos")?.split(",");
+				if (repoIds && !config.projectRegistry)
+					throw new Error(
+						"Repository hints require an enrolled project registry",
 					);
-					if (!resources)
-						throw new Error("Local resource activation is disabled");
-					await resources.validateApproval(request);
-					verifiedResource = true;
+				if (
+					workflow !== undefined &&
+					(!config.projectRegistry || !isFactoryWorkflow(workflow))
+				)
+					throw new Error("Invalid portfolio workflow");
+				if (config.projectRegistry) {
+					const task = createTaskService({
+						store,
+						registry: config.projectRegistry,
+						allowsRepo: (projectId, repoId) =>
+							allowsRepo(config, projectId, repoId),
+					}).submitTask({
+						projectId: project,
+						title,
+						request,
+						repoIds,
+						workflow: isFactoryWorkflow(workflow) ? workflow : undefined,
+						source: {
+							kind: "cli",
+							externalId:
+								flags.get("source") ??
+								createHash("sha256")
+									.update(
+										[
+											project,
+											title,
+											request,
+											...(repoIds
+												? [workflow ?? "", ...[...repoIds].sort()]
+												: workflow
+													? [workflow]
+													: []),
+										].join("\0"),
+									)
+									.digest("hex"),
+						},
+					});
+					output(
+						JSON.stringify({ taskId: task.id, projectId: task.projectId }),
+					);
+					return;
 				}
-				const resolved = dispatchOperatorOperation(
-					actor,
-					config.operatorId,
-					"decision.resolve",
-					() =>
-						resolveOperatorDecision(
-							store,
-							flags.get("request") ?? "",
-							Number(version),
-							decision,
-							actor,
-							(scope) => allowsScope(config, scope),
-							Date.now(),
-							"cli",
-							verifiedPacketId,
-							verifiedResource,
-						),
+				if (project !== config.repo.projectId)
+					throw new Error("Project is not enrolled");
+				const key: RepoRunKey = {
+					projectId: config.repo.projectId,
+					repoId: config.repo.repoId,
+					taskId: randomUUID(),
+					jobId: randomUUID(),
+				};
+				store.submitJob(
+					key,
+					text(flags.get("title"), "title", 256),
+					{
+						request: text(flags.get("request"), "request", 24_000),
+						qualityProfile: config.repo.qualityProfile,
+						model: config.model,
+					},
+					fingerprint(config),
+					now,
 				);
-				output(
-					JSON.stringify({
-						requestId: resolved.requestId,
-						status: resolved.status,
-						version: resolved.version,
-					}),
-				);
-				break;
+				output(JSON.stringify(key));
+			});
+			break;
+		}
+		case "cancel": {
+			dispatchOperatorOperation(actor, config.operatorId, "task.cancel", () => {
+				const jobs = store
+					.jobs()
+					.filter(
+						(job) =>
+							allowsScope(config, job.key) &&
+							job.key.taskId === flags.get("task") &&
+							!job.closed,
+					);
+				if (jobs.length) for (const job of jobs) store.cancelJob(job.key, now);
+				else {
+					const task = store.getTask(flags.get("task") ?? "");
+					if (
+						!task ||
+						!allowsScope(config, {
+							projectId: task.projectId,
+							taskId: task.id,
+						}) ||
+						!store.cancelUnstartedTask(task.id, now)
+					)
+						throw new Error("Unknown or already started task");
+				}
+			});
+			break;
+		}
+		case "resolve": {
+			const version = flags.get("version") ?? "";
+			if (!/^[1-9][0-9]*$/.test(version))
+				throw new Error("Invalid displayed version");
+			const decision = record(decisionInput) as Decision;
+			const request = store.getDecision(flags.get("request") ?? "");
+			let verifiedPacketId: string | undefined;
+			if (
+				request?.kind === "local_review" &&
+				allowsScope(config, request.scope) &&
+				request.assignee === actor.id
+			) {
+				const local = localReviewService(config, store);
+				if (!local) throw new Error("Local review is disabled");
+				await local.validateApproval(request);
+				verifiedPacketId = request.payload.packetId;
 			}
-			case "serve":
-				await serve(
+			let verifiedResource = false;
+			if (
+				request?.kind === "canary" &&
+				decision.action === "approve" &&
+				store.resourceDecision(request.requestId) &&
+				request.assignee === actor.id &&
+				allowsScope(config, request.scope)
+			) {
+				const resources = resourceService(
 					config,
 					store,
+					new WorktreeProvisioner(),
+				);
+				if (!resources)
+					throw new Error("Local resource activation is disabled");
+				await resources.validateApproval(request);
+				verifiedResource = true;
+			}
+			const resolved = dispatchOperatorOperation(
+				actor,
+				config.operatorId,
+				"decision.resolve",
+				() =>
+					resolveOperatorDecision(
+						store,
+						flags.get("request") ?? "",
+						Number(version),
+						decision,
+						actor,
+						(scope) => allowsScope(config, scope),
+						Date.now(),
+						"cli",
+						verifiedPacketId,
+						verifiedResource,
+					),
+			);
+			output(
+				JSON.stringify({
+					requestId: resolved.requestId,
+					status: resolved.status,
+					version: resolved.version,
+				}),
+			);
+			break;
+		}
+		default:
+			throw new Error("Unknown local mutation");
+	}
+}
+
+function validateCandidateBindings(
+	config: FactoryConfig,
+	store: FactoryStore,
+	enrollment: ProjectEnrollmentService | undefined,
+) {
+	const active = enrollment?.currentRuntime();
+	const repos = active?.workers.map((w) => w.repo) ??
+		config.repos ?? [config.repo];
+	const registry = active?.registry;
+	const scoped = { ...config, repos, projectRegistry: registry };
+	for (const row of store.jobs()) {
+		if (row.closed) continue;
+		const repo = repos.find(
+			(r) => r.projectId === row.key.projectId && r.repoId === row.key.repoId,
+		);
+		if (!repo || fingerprint({ ...config, repo }) !== row.configFingerprint)
+			throw new Error("Candidate would remap an open job or checkpoint");
+	}
+	for (const request of store.decisions()) {
+		if (
+			request.status === "pending" &&
+			(!allowsScope(scoped, request.scope) ||
+				(request.assignee !== config.operatorId &&
+					request.assignee !== "first-mate" &&
+					request.assignee !== "project-manager"))
+		)
+			throw new Error("Candidate would orphan a pending decision");
+	}
+	for (const task of store.tasks()) {
+		if (["completed", "cancelled", "failed", "released"].includes(task.state))
+			continue;
+		if (
+			!allowsScope(scoped, { projectId: task.projectId, taskId: task.id }) ||
+			task.repoIds?.some(
+				(repoId) => !allowsRepo(scoped, task.projectId, repoId),
+			)
+		)
+			throw new Error("Candidate would orphan a nonterminal task");
+	}
+}
+
+async function runService(options: {
+	config: FactoryConfig;
+	store: FactoryStore;
+	output: (line: string) => void;
+	runtime: FactoryRuntimeOptions;
+	settingsService: FactorySettingsService;
+	maintenance: FactoryMaintenance;
+	writer: CoordinatorWriterLock;
+	supervised: boolean;
+	legacy: Record<string, unknown>;
+	bootstrapRoot: string;
+	configPath: string;
+}) {
+	const { output, runtime } = options;
+	let { store, settingsService, maintenance, writer } = options;
+	const disposeExtra = (target: FactoryStore, lock: CoordinatorWriterLock) => {
+		// The original writer also owns the installation lock until the process stops.
+		if (target === options.store) {
+			lock.publish("stopped");
+			return;
+		}
+		try {
+			target.close();
+		} finally {
+			lock.release();
+		}
+	};
+	const shutdown = new AbortController();
+	const stop = () => shutdown.abort();
+	const abort = runtime.signal
+		? AbortSignal.any([runtime.signal, shutdown.signal])
+		: shutdown.signal;
+	let config = options.config;
+	let generation = new AbortController();
+	let ready = false;
+	let queued: { operationId: string; config: FactoryConfig } | undefined;
+	let switching = false;
+	let lastHealth = -Infinity;
+	const serviceStatus = () => {
+		const status = readServiceStatus({ stateDir: store.stateDir });
+		const head = store.settingsManifest();
+		return {
+			...status,
+			maintenance: maintenance.status(),
+			activeRevision: head?.activeRevision,
+			stagedRevision: head?.serviceChange?.stagedRevision,
+		};
+	};
+	const queueServiceChange = (revision: number, stagedRevision: number) => {
+		if (!ready || switching || abort.aborted)
+			throw new Error("Coordinator is starting or switching; retry shortly");
+		if (!options.supervised)
+			throw new Error("Service settings require supervised serve");
+		maintenance.admit("service settings");
+		const staged = store.settingsManifest()?.serviceChange;
+		if (
+			!Number.isSafeInteger(revision) ||
+			!staged ||
+			staged.stagedRevision !== stagedRevision
+		)
+			throw new Error("Review the current staged revision before applying");
+		let candidate: FactoryConfig | undefined;
+		const operationId = requestServiceSettings({
+			store,
+			actor: { id: config.operatorId, role: "operator" },
+			operatorId: config.operatorId,
+			expectedRevision: revision,
+			preflight: () => {
+				try {
+					candidate = settingsService.serviceCandidate(staged.operationId);
+					return {
+						ok: Boolean(!config.dashboard || candidate.dashboard),
+					};
+				} catch {
+					return { ok: false };
+				}
+			},
+		});
+		if (!candidate) throw new Error("Staged configuration unavailable");
+		maintenance.requestDrain(operationId);
+		queued = { operationId, config: candidate };
+		return maintenance.status();
+	};
+	const control = startLocalControl(options.configPath, async (input) => {
+		if (!ready || abort.aborted || switching)
+			throw new Error("Coordinator is starting or switching; retry shortly");
+		const command = record(input);
+		const { route, decision } = command;
+		if (
+			typeof route !== "string" ||
+			!Object.hasOwn(routes, route) ||
+			Object.keys(command).some(
+				(key) => !["route", "fields", "decision"].includes(key),
+			)
+		)
+			throw new Error("Invalid local operation");
+		const payload = record(command.fields);
+		const permitted = [
+			...routes[route].filter((k) => k !== "decision"),
+			...(route === "submit" ? ["source", "repos", "workflow"] : []),
+		];
+		if (
+			Object.entries(payload).some(
+				([key, val]) => !permitted.includes(key) || typeof val !== "string",
+			) ||
+			routes[route].some(
+				(key) => key !== "decision" && !Object.hasOwn(payload, key),
+			)
+		)
+			throw new Error("Invalid local operation fields");
+		const fields = new Map(Object.entries(payload) as [string, string][]);
+		const operation = fields.get("operation") ?? "";
+		if (
+			route === "maintenance-drain" ||
+			route === "maintenance-freeze" ||
+			route === "maintenance-resume"
+		) {
+			if (queued && operation !== queued.operationId)
+				throw new Error(
+					"A service settings operation owns the maintenance fence",
+				);
+			if (route === "maintenance-resume") {
+				maintenance.resume(operation);
+				queued = undefined;
+			} else if (route === "maintenance-drain")
+				maintenance.requestDrain(operation);
+			else maintenance.freeze(operation);
+			return [JSON.stringify(maintenance.status())];
+		}
+		if (route === "service-apply")
+			return [
+				JSON.stringify(
+					queueServiceChange(
+						Number(fields.get("revision")),
+						Number(fields.get("staged")),
+					),
+				),
+			];
+		if (
+			!["submit", "cancel", "resolve"].includes(route) ||
+			(decision !== undefined) !== (route === "resolve")
+		)
+			throw new Error("Unknown local operation");
+		return maintenance.mutate("cli", async () => {
+			const result: string[] = [];
+			await runMutation(
+				route,
+				fields,
+				decision === undefined ? undefined : record(decision),
+				includeEnrollments(config, store),
+				store,
+				(line) => result.push(line),
+			);
+			return result;
+		});
+	});
+	process.on("SIGINT", stop);
+	process.on("SIGTERM", stop);
+	try {
+		let trial: typeof queued;
+		let failed: string | undefined;
+		while (!abort.aborted) {
+			ready = false;
+			generation = new AbortController();
+			const current = trial;
+			let previous:
+				| {
+						store: FactoryStore;
+						maintenance: FactoryMaintenance;
+						settingsService: FactorySettingsService;
+						writer: CoordinatorWriterLock;
+				  }
+				| undefined;
+			let relocationPublished = false;
+			try {
+				if (current && current.config.stateDir !== store.stateDir) {
+					if (
+						maintenance.mode !== "frozen" ||
+						maintenance.status().blockers.length
+					)
+						throw new Error("State relocation requires a settled freeze");
+					const target = prepareStateRelocation(
+						store,
+						current.config.stateDir,
+						options.supervised,
+					);
+					previous = { store, maintenance, settingsService, writer };
+					({ store, writer } = target);
+					maintenance = new FactoryMaintenance(store);
+					settingsService = new FactorySettingsService({
+						store,
+						legacy: options.legacy,
+						bootstrapPath: resolve(options.configPath),
+						validate: (raw) => parseFactoryConfig(raw, options.configPath),
+					});
+				}
+				writer.publish("starting");
+				await serve(
+					current?.config ?? config,
+					store,
 					output,
-					runtime,
+					{
+						...runtime,
+						trial: Boolean(current),
+						relocated: Boolean(previous),
+						signal: AbortSignal.any([abort, generation.signal]),
+						serviceStatus,
+						applyServiceSettings: options.supervised
+							? queueServiceChange
+							: undefined,
+						onReady() {
+							if (abort.aborted) throw new Error("Coordinator stopping");
+							if (current || failed) {
+								const operation = current?.operationId ?? failed;
+								if (
+									!operation ||
+									maintenance.mode !== "frozen" ||
+									maintenance.status().operationId !== operation
+								)
+									throw new Error(
+										"Settings restart lost its maintenance fence",
+									);
+								if (previous) {
+									store.settingsTransaction(() =>
+										settingsService.finishServiceChange(operation, true),
+									);
+									try {
+										activateStateRoot(
+											options.configPath,
+											options.bootstrapRoot,
+											store.stateDir,
+										);
+									} catch (error) {
+										relocationPublished =
+											selectedStateRoot(
+												options.configPath,
+												options.bootstrapRoot,
+											) === store.stateDir;
+										throw error;
+									}
+									relocationPublished = true;
+									disposeExtra(previous.store, previous.writer);
+									previous = undefined;
+									maintenance.resume(operation);
+								} else
+									store.settingsTransaction(() => {
+										settingsService.finishServiceChange(
+											operation,
+											Boolean(current),
+										);
+										maintenance.resume(operation);
+									});
+								if (current) config = current.config;
+								trial = undefined;
+								failed = undefined;
+								switching = false;
+							}
+							ready = true;
+							writer.publish("healthy");
+							runtime.onReady?.();
+						},
+						onHealth(healthy) {
+							const now = performance.now();
+							if (now - lastHealth >= 1000) {
+								writer.publish(healthy ? "healthy" : "blocked");
+								lastHealth = now;
+							}
+						},
+						onTick() {
+							if (
+								queued &&
+								maintenance.freeze(queued.operationId).mode === "frozen"
+							) {
+								trial = queued;
+								queued = undefined;
+								switching = true;
+								generation.abort();
+							}
+						},
+					},
 					settingsService,
 					maintenance,
 				);
-				break;
+			} catch (error) {
+				if (relocationPublished) {
+					if (previous) disposeExtra(previous.store, previous.writer);
+					throw error;
+				}
+				if (previous) {
+					disposeExtra(store, writer);
+					({ store, settingsService, maintenance, writer } = previous);
+				}
+				if (!current || !trial || abort.aborted) throw error;
+				failed = current.operationId;
+				trial = undefined;
+				output(
+					"Candidate service configuration failed startup; restarting the known-good revision",
+				);
+				continue;
+			}
+			if (!trial) break;
 		}
 	} finally {
-		store.close();
-		writer?.release();
+		ready = false;
+		process.off("SIGINT", stop);
+		process.off("SIGTERM", stop);
+		try {
+			await control();
+		} finally {
+			if (store !== options.store) disposeExtra(store, writer);
+		}
 	}
 }
 
@@ -1457,7 +1901,37 @@ async function serve(
 	const broker = new WorktreeProvisioner();
 	const worktrees = runtime.worktrees ?? broker;
 	const ownerRegistry = config.projectRegistry;
-	const enrollment = projectEnrollment(config, store);
+	const enrollment = projectEnrollment(
+		config,
+		store,
+		maintenance.mode !== "normal",
+		runtime.trial,
+	);
+	if (runtime.trial) validateCandidateBindings(config, store, enrollment);
+	if (runtime.relocated) {
+		const repos = enrollment?.currentRuntime().workers.map((w) => w.repo) ??
+			config.repos ?? [config.repo];
+		for (const job of store.jobs()) {
+			if (!job.workspace) continue;
+			const repo = repos.find(
+				(r) => r.projectId === job.key.projectId && r.repoId === job.key.repoId,
+			);
+			if (!repo)
+				throw new Error("Relocation cannot revalidate a recorded worktree");
+			await worktrees.validate(job.key, repo, job.workspace);
+			if (job.state === "waiting") {
+				const input = invocationFor(job);
+				const request = job.requestId && store.getDecision(job.requestId);
+				const checkpoint = input && readWorkerCheckpoint(input, job.version);
+				if (
+					!request ||
+					checkpoint?.status !== "paused" ||
+					request.checkpointId !== checkpoint.checkpointId
+				)
+					throw new Error("Relocation cannot revalidate a parked checkpoint");
+			}
+		}
+	}
 	const registry: ProjectRegistry | undefined = enrollment
 		? new RuntimeProjectRegistry(enrollment)
 		: ownerRegistry;
@@ -1478,13 +1952,39 @@ async function serve(
 				workerModel: () => settingsService.effective().model,
 				managementModels: config.management?.models,
 				firstMateProjects: config.firstMateProjects,
-				redact: () => settingsService.secretsForRedaction(),
+				redact: () => settingsService.secretsForRedaction(runtime.trial),
 			})
 		: undefined;
+	const scheduleTasks =
+		registry &&
+		createTaskService({
+			store,
+			registry,
+			allowsRepo: (project, repoId) =>
+				workers().some(
+					({ repo }) => repo.projectId === project && repo.repoId === repoId,
+				),
+		});
+	const schedules =
+		scheduleTasks &&
+		new ScheduleService({
+			store,
+			tasks: scheduleTasks,
+			maintenance,
+			now: runtime.scheduleNow,
+			allowed: (actor, project) =>
+				(actor.role === "operator" && actor.id === config.operatorId) ||
+				(actor.role === "first-mate" &&
+					actor.id === "first-mate" &&
+					Boolean(config.management) &&
+					config.firstMateProjects?.includes(project) === true &&
+					Boolean(registry?.project(project))),
+		});
 	const dispatcher = createCommandDispatcher({
 		store,
 		catalog,
 		settings: settingsService,
+		schedules,
 		operatorId: config.operatorId,
 	});
 	const modelProvider = config.management
@@ -1499,7 +1999,12 @@ async function serve(
 		runtimeRepos,
 	);
 	const resources = resourceService(config, store, broker, localReview);
-	await resources?.initialise();
+	let resourcesInitialised = false;
+	if (maintenance.mode === "normal") {
+		await resources?.initialise();
+		resourcesInitialised = true;
+	}
+	const displaySecrets = settingsService.secretsForRedaction(runtime.trial);
 	const management =
 		registry &&
 		modelProvider &&
@@ -1508,7 +2013,7 @@ async function serve(
 			registry,
 			provider: modelProvider,
 			operatorId: config.operatorId,
-			displaySecrets: settingsService.secretsForRedaction(),
+			displaySecrets,
 			catalog,
 			commands: dispatcher,
 			managedProjects: Boolean(config.localProjects?.managedRoot),
@@ -1530,7 +2035,7 @@ async function serve(
 						job.key.projectId,
 						job.options?.agentProfiles,
 					) !== false,
-				displaySecrets: settingsService.secretsForRedaction(),
+				displaySecrets,
 				canStart: (job) => {
 					if (maintenance.status().mode !== "normal") return false;
 					if (!management) return true;
@@ -1566,7 +2071,7 @@ async function serve(
 			try {
 				await prepareWorker(repo);
 			} catch (error) {
-				if (ownerIds.has(repo.projectId)) throw error;
+				if (runtime.trial || ownerIds.has(repo.projectId)) throw error;
 				output(
 					`Managed project ${repo.projectId} blocked: worker preflight failed`,
 				);
@@ -1709,11 +2214,24 @@ async function serve(
 	const settings = config.localProjects;
 	const managedRoot = settings?.managedRoot;
 	const publications: (() => void)[] = [];
+	const staticLease = "static-recipe:";
+	const staticAttempts = () =>
+		maintenance
+			.recordedParticipants()
+			.filter((id) => id.startsWith(staticLease));
 	const runStatic = createIntegrationRunner(
 		config.sandbox,
 		store.stateDir,
 		undefined,
 		true,
+		{
+			starting(id) {
+				if (staticAttempts().length)
+					throw new Error("Static recipe exit is unconfirmed");
+				maintenance.track(`${staticLease}${id}`);
+			},
+			exited: (id) => maintenance.settle(`${staticLease}${id}`),
+		},
 	);
 	const provisioning =
 		managedRoot && enrollment && tasks && repoPlans
@@ -1813,6 +2331,7 @@ async function serve(
 			? new PreviewBroker({
 					store,
 					operatorId: config.operatorId,
+					readOnly: () => maintenance.mode !== "normal",
 					origin: previewOrigin,
 					currentPacket(id) {
 						const packet = store.getReviewPacket(id);
@@ -1973,8 +2492,6 @@ async function serve(
 				})
 			: undefined;
 	const stop = () => controller.abort();
-	process.on("SIGINT", stop);
-	process.on("SIGTERM", stop);
 	if (runtime.signal?.aborted) stop();
 	runtime.signal?.addEventListener("abort", stop, { once: true });
 	let dashboard: ReturnType<typeof startDashboard> | undefined;
@@ -1990,12 +2507,24 @@ async function serve(
 	let provisionTurn: Promise<unknown> | undefined;
 	let previewTurn: Promise<unknown> | undefined;
 	let nextProvision = 0;
+	let nextRecovery = 0;
+	let normalTick = false;
+	maintenance.participants = () => [
+		...(normalTick ? ["timer:coordinator"] : []),
+		...(provisionTurn ? ["broker:provision"] : []),
+		...(previewTurn ? ["broker:preview"] : []),
+		...(improvementTurn ? ["broker:improvement"] : []),
+		...(resourceTurn ? ["broker:resources"] : []),
+		...(managementTurns.size ? ["broker:management"] : []),
+		...[...verifications.keys()].map((id) => `verify:${id}`),
+	];
 	try {
 		if (previews && settings) {
 			previewServer = startPreviewServer(
 				previews,
 				settings.previewPort,
 				previewOrigin,
+				() => maintenance.mode === "normal",
 			);
 			output(`Factory private previews use *.localhost:${previewServer.port}`);
 		}
@@ -2012,6 +2541,9 @@ async function serve(
 			? startDashboard(
 					createFactoryDashboard({
 						secret: config.dashboard.secret,
+						maintenance,
+						serviceStatus: runtime.serviceStatus,
+						applyServiceSettings: runtime.applyServiceSettings,
 						settings: settingsService,
 						agentCatalog: catalog,
 						dispatcher,
@@ -2056,6 +2588,7 @@ async function serve(
 					config.dashboard.port,
 				)
 			: undefined;
+		runtime.onReady?.();
 		output(
 			dashboard
 				? `Factory coordinator started; dashboard at http://127.0.0.1:${dashboard.port}`
@@ -2068,203 +2601,275 @@ async function serve(
 		while (!controller.signal.aborted) {
 			try {
 				const now = Date.now();
-				for (const publish of publications.splice(0)) publish();
-				if (provisioning && !provisionTurn && now >= nextProvision) {
-					const pending = store
-						.provisions()
-						.find(
-							(row) =>
-								!["implementation-queued", "blocked"].includes(row.phase),
-						);
-					if (pending)
-						provisionTurn = provisioning
-							.reconcileProvision(pending.requestId)
-							.catch(() => {
-								nextProvision = Date.now() + 5000;
-								if (!controller.signal.aborted)
-									output("Managed project reconciliation will retry");
-							})
-							.finally(() => {
-								provisionTurn = undefined;
-							});
-				}
-				if (previews) {
-					previews.sweep();
-					if (!previewTurn) {
-						const packet = store
-							.tasks("review-ready")
-							.filter((t) => previewEnabled(t.projectId))
-							.map((t) => store.latestReviewPacket(t.id))
-							.find(
-								(p) =>
-									p &&
-									store.isCurrentReviewPacket(p) &&
-									(!previews.view(p.packetId) ||
-										previews.view(p.packetId)?.state === "preparing"),
-							);
-						if (packet)
-							previewTurn = previews
-								.preparePreview(packet.packetId, STATIC_WEB_RECIPE)
-								.catch(() => output("Preview preparation failed"))
-								.finally(() => {
-									previewTurn = undefined;
-								});
+				if (maintenance.mode !== "frozen") {
+					for (const publish of publications.splice(0)) publish();
+					if (now >= nextRecovery) {
+						nextRecovery = now + 5000;
+						await reconcileParticipants();
 					}
 				}
-				if (now >= nextSweep) {
-					nextSweep = now + 86_400_000;
-					for (const job of store.jobs()) {
-						const worker = workers().find(
-							({ fingerprint }) => fingerprint === job.configFingerprint,
-						);
-						if (!job.closed || !worker) continue;
-						let includeEngine = false;
-						if (job.workspace) {
-							try {
-								await worktrees.validate(job.key, worker.repo, job.workspace);
-								includeEngine = true;
-							} catch {
-								/* Do not index engine paths from an unverified workspace. */
-							}
+				if (maintenance.mode === "normal") {
+					normalTick = true;
+					try {
+						if (!resourcesInitialised) {
+							await resources?.initialise();
+							resourcesInitialised = true;
 						}
-						indexJobArtifacts(store, job.key, includeEngine);
+						if (maintenance.mode === "normal") await tickNormal(now);
+					} finally {
+						normalTick = false;
 					}
-					const report = await sweepRetention(
-						store,
-						now,
-						settingsService.effective().retention ?? DEFAULT_RETENTION,
+				}
+				if (maintenance.mode !== "frozen") {
+					const results = await Promise.allSettled(
+						workers().map(({ service }) => service.tick()),
 					);
-					if (report.pressure)
-						output("Factory retention quota exceeded; protected files kept");
+					if (results.some(({ status }) => status === "rejected"))
+						throw new Error("A worker tick failed");
 				}
-				if (improvement && !improvementTurn) {
-					const claim = store.claimImprovementReview(
-						now,
-						DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS,
-					);
-					if (claim)
-						improvementTurn = improvement
-							.runImprovementReview(now)
-							.then((proposals) => {
-								store.finishImprovementReview(claim, Date.now(), true);
-								if (proposals.length)
-									output(
-										`Factory improvement review recorded ${proposals.length} proposal(s)`,
-									);
-							})
-							.catch(() => {
-								store.finishImprovementReview(claim, Date.now(), false);
-								if (!controller.signal.aborted)
-									output("Factory improvement review failed; backing off");
-							})
-							.finally(() => {
-								improvementTurn = undefined;
-							});
-				}
-				if (improvement && now >= nextImprovementInbox) {
-					nextImprovementInbox = now + 1_000;
-					for (const proposal of store.improvementProposals()) {
-						if (
-							config.improvement?.allowedResources
-								.get(proposal.projectId)
-								?.includes(proposal.targetResource)
-						)
-							requestImprovement(
-								store,
-								proposal.proposalId,
-								{ role: "operator", id: config.operatorId },
-								now,
-							);
-					}
-				}
-				if (resources && !resourceTurn && now >= nextResourceCheck) {
-					nextResourceCheck = now + 2_000;
-					resourceTurn = resources
-						.tick(now)
-						.catch(() => output("Factory local resource review failed"))
-						.finally(() => {
-							resourceTurn = undefined;
-						});
-				}
-				// Admissions use only settled model turns; worker polling never waits for the model.
-				if (management) {
-					const pending = management
-						.tick(now)
-						.catch(() => {
-							if (!controller.signal.aborted)
-								output("Factory management tick failed");
-						})
-						.finally(() => managementTurns.delete(pending));
-					managementTurns.add(pending);
-				}
-				if (localReview && registry && now >= nextVerification) {
-					nextVerification = now + 2_000;
-					// Auditing settled packets must not starve newly completed candidates.
-					const candidates = store
-						.tasks()
-						.filter(({ recipe }) => recipe)
-						.sort(
-							(a, b) =>
-								(lastVerificationCheck.get(a.id) ?? 0) -
-								(lastVerificationCheck.get(b.id) ?? 0),
-						);
-					for (const task of candidates) {
-						if (verifications.has(task.id)) continue;
-						if (
-							!currentPlan(registry, task) &&
-							(task.state === "queued" || task.state === "running")
-						) {
-							store.blockVerification(
-								task.id,
-								"Enrolled integration recipe or project charter changed",
-								now,
-							);
-							continue;
-						}
-						if (
-							verifications.size >= 2 ||
-							!["blocked", "review-ready"].includes(task.state) ||
-							!store
-								.jobsForTask(task.id)
-								.every(({ state, closed }) => state === "completed" && closed)
-						)
-							continue;
-						lastVerificationCheck.set(task.id, now);
-						verifications.set(
-							task.id,
-							localReview
-								.verifyLocalTask(task.id)
-								.then((packet) => {
-									if (packet) localReview.requestLocalReview(packet.packetId);
-								})
-								.catch(() => {
-									if (!controller.signal.aborted)
-										output("Factory local review validation failed");
-								})
-								.finally(() => verifications.delete(task.id)),
-						);
-					}
-				}
-				if (maintenance.status().mode === "normal")
-					await scheduler?.tickScheduler(now);
-				// Wait for every tick, even if one worker reports an error.
-				const results = await Promise.allSettled(
-					workers().map(({ service }) => service.tick()),
-				);
-				if (results.some(({ status }) => status === "rejected"))
-					throw new Error("A worker tick failed");
+				runtime.onHealth?.(true);
 			} catch {
+				runtime.onHealth?.(false);
 				output("Factory tick failed; inspect status and the configured runner");
 			}
+			runtime.onTick?.();
 			await delay(500, undefined, { signal: controller.signal }).catch(
 				() => {},
 			);
 		}
+
+		async function reconcileParticipants() {
+			if (!previewTurn && !provisionTurn) {
+				for (const lease of staticAttempts().slice(0, 1)) {
+					if (
+						await confirmedIntegrationExit(
+							config.sandbox,
+							store.stateDir,
+							lease.slice(staticLease.length),
+						)
+					)
+						maintenance.settle(lease);
+				}
+			}
+			if (maintenance.mode !== "draining") return;
+			for (const attempt of store
+				.unsettledVerifications()
+				.filter(({ task }) => !verifications.has(task))
+				.slice(0, 8)) {
+				if (
+					await confirmedIntegrationExit(
+						config.sandbox,
+						store.stateDir,
+						attempt.id,
+					)
+				)
+					store.blockVerification(
+						attempt.task,
+						"Interrupted verification exited without trusted evidence; no automatic replay",
+						Date.now(),
+						{ id: attempt.id, uncertain: false },
+					);
+			}
+			if (release && !maintenance.hasActiveMutations)
+				for (const { requestId } of store.unsettledReleases().slice(0, 8))
+					await release.reconcileReserved(requestId);
+		}
+
+		async function tickNormal(now: number) {
+			if (
+				provisioning &&
+				!provisionTurn &&
+				!previewTurn &&
+				!staticAttempts().length &&
+				now >= nextProvision
+			) {
+				const pending = store
+					.provisions()
+					.find(
+						(row) => !["implementation-queued", "blocked"].includes(row.phase),
+					);
+				if (pending)
+					provisionTurn = provisioning
+						.reconcileProvision(pending.requestId)
+						.catch(() => {
+							nextProvision = Date.now() + 5000;
+							if (!controller.signal.aborted)
+								output("Managed project reconciliation will retry");
+						})
+						.finally(() => {
+							provisionTurn = undefined;
+						});
+			}
+			if (previews) {
+				previews.sweep();
+				if (!previewTurn && !provisionTurn && !staticAttempts().length) {
+					const packet = store
+						.tasks("review-ready")
+						.filter((t) => previewEnabled(t.projectId))
+						.map((t) => store.latestReviewPacket(t.id))
+						.find(
+							(p) =>
+								p &&
+								store.isCurrentReviewPacket(p) &&
+								(!previews.view(p.packetId) ||
+									previews.view(p.packetId)?.state === "preparing"),
+						);
+					if (packet)
+						previewTurn = previews
+							.preparePreview(packet.packetId, STATIC_WEB_RECIPE)
+							.catch(() => output("Preview preparation failed"))
+							.finally(() => {
+								previewTurn = undefined;
+							});
+				}
+			}
+			if (now >= nextSweep) {
+				nextSweep = now + 86_400_000;
+				for (const job of store.jobs()) {
+					const worker = workers().find(
+						({ fingerprint }) => fingerprint === job.configFingerprint,
+					);
+					if (!job.closed || !worker) continue;
+					let includeEngine = false;
+					if (job.workspace) {
+						try {
+							await worktrees.validate(job.key, worker.repo, job.workspace);
+							includeEngine = true;
+						} catch {
+							/* Do not index engine paths from an unverified workspace. */
+						}
+					}
+					indexJobArtifacts(store, job.key, includeEngine);
+				}
+				const report = await sweepRetention(
+					store,
+					now,
+					settingsService.effective().retention ?? DEFAULT_RETENTION,
+				);
+				if (report.pressure)
+					output("Factory retention quota exceeded; protected files kept");
+			}
+			if (maintenance.mode !== "normal") return;
+			if (improvement && !improvementTurn) {
+				const claim = store.claimImprovementReview(
+					now,
+					DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS,
+				);
+				if (claim)
+					improvementTurn = improvement
+						.runImprovementReview(now)
+						.then((proposals) => {
+							store.finishImprovementReview(claim, Date.now(), true);
+							if (proposals.length)
+								output(
+									`Factory improvement review recorded ${proposals.length} proposal(s)`,
+								);
+						})
+						.catch(() => {
+							store.finishImprovementReview(claim, Date.now(), false);
+							if (!controller.signal.aborted)
+								output("Factory improvement review failed; backing off");
+						})
+						.finally(() => {
+							improvementTurn = undefined;
+						});
+			}
+			if (improvement && now >= nextImprovementInbox) {
+				nextImprovementInbox = now + 1_000;
+				for (const proposal of store.improvementProposals()) {
+					if (
+						config.improvement?.allowedResources
+							.get(proposal.projectId)
+							?.includes(proposal.targetResource)
+					)
+						requestImprovement(
+							store,
+							proposal.proposalId,
+							{ role: "operator", id: config.operatorId },
+							now,
+						);
+				}
+			}
+			if (resources && !resourceTurn && now >= nextResourceCheck) {
+				nextResourceCheck = now + 2_000;
+				resourceTurn = resources
+					.tick(now)
+					.catch(() => output("Factory local resource review failed"))
+					.finally(() => {
+						resourceTurn = undefined;
+					});
+			}
+			// Admissions use only settled model turns; worker polling never waits for the model.
+			if (management) {
+				const pending = management
+					.tick(now)
+					.catch(() => {
+						if (!controller.signal.aborted)
+							output("Factory management tick failed");
+					})
+					.finally(() => managementTurns.delete(pending));
+				managementTurns.add(pending);
+			}
+			if (localReview && registry && now >= nextVerification) {
+				nextVerification = now + 2_000;
+				// Auditing settled packets must not starve newly completed candidates.
+				const candidates = store
+					.tasks()
+					.filter(({ recipe }) => recipe)
+					.sort(
+						(a, b) =>
+							(lastVerificationCheck.get(a.id) ?? 0) -
+							(lastVerificationCheck.get(b.id) ?? 0),
+					);
+				for (const task of candidates) {
+					if (verifications.has(task.id)) continue;
+					if (
+						!currentPlan(registry, task) &&
+						(task.state === "queued" || task.state === "running")
+					) {
+						store.blockVerification(
+							task.id,
+							"Enrolled integration recipe or project charter changed",
+							now,
+						);
+						continue;
+					}
+					if (
+						verifications.size >= 2 ||
+						!["blocked", "review-ready"].includes(task.state) ||
+						!store
+							.jobsForTask(task.id)
+							.every(({ state, closed }) => state === "completed" && closed)
+					)
+						continue;
+					lastVerificationCheck.set(task.id, now);
+					verifications.set(
+						task.id,
+						localReview
+							.verifyLocalTask(task.id)
+							.then((packet) => {
+								if (packet) localReview.requestLocalReview(packet.packetId);
+							})
+							.catch(() => {
+								if (!controller.signal.aborted)
+									output("Factory local review validation failed");
+							})
+							.finally(() => verifications.delete(task.id)),
+					);
+				}
+			}
+			if (maintenance.status().mode === "normal") {
+				await schedules?.tickSchedules(runtime.scheduleNow?.() ?? Date.now());
+				await scheduler?.tickScheduler(now);
+			}
+		}
 	} finally {
 		stop();
-		ingress?.stop(true);
-		dashboard?.stop(true);
-		previewServer?.stop(true);
+		const listeners = [
+			ingress?.stop(false),
+			dashboard?.stop(false),
+			previewServer?.stop(false),
+		];
 		previews?.close();
 		for (const publish of publications.splice(0)) publish();
 		await Promise.allSettled([
@@ -2274,10 +2879,10 @@ async function serve(
 			...verifications.values(),
 			improvementTurn,
 			resourceTurn,
+			...listeners,
 		]);
+		maintenance.participants = undefined;
 		runtime.signal?.removeEventListener("abort", stop);
-		process.off("SIGINT", stop);
-		process.off("SIGTERM", stop);
 	}
 }
 

@@ -272,16 +272,64 @@ export class FactorySettingsService {
 			};
 		return this.#cached.config;
 	}
-	secretsForRedaction(): string[] {
+	serviceCandidate(operationId: string): FactoryConfig {
+		const head = this.#head();
+		const change = head.serviceChange;
+		const row = change && this.#store.settingsRevision(change.stagedRevision);
+		if (
+			!change ||
+			change.operationId !== operationId ||
+			change.expectedActiveRevision !== head.activeRevision ||
+			row?.result.operationId !== operationId ||
+			row.result.status !== "staged" ||
+			!row.config
+		)
+			throw new Error("Stale or invalid staged settings");
+		const doc = this.#open(row.config);
+		validateSettingsInventory(doc);
+		return this.#validate(doc);
+	}
+	finishServiceChange(operationId: string, applied: boolean): void {
+		const head = this.#head(),
+			change = head.serviceChange;
+		if (
+			!change ||
+			change.operationId !== operationId ||
+			change.expectedActiveRevision !== head.activeRevision
+		)
+			throw new Error("Stale staged settings at publication");
+		if (applied) {
+			head.recoveryRevision = head.activeRevision;
+			head.activeRevision = change.stagedRevision;
+			delete head.serviceChange;
+		} else
+			change.preflight = {
+				result: "failed",
+				message:
+					"Candidate did not pass supervised startup; the active revision is unchanged.",
+			};
+		this.#store.saveSettingsManifest(head);
+		this.#store.recordCommandEvent(
+			Date.now(),
+			"",
+			"service.apply",
+			applied ? "applied" : "rejected",
+		);
+	}
+	secretsForRedaction(includeStaged = false): string[] {
 		const config = this.#active().config;
 		const result: string[] = [];
-		mapSecrets(config, (ref) => {
-			if (typeof ref === "string") {
-				const value = this.#store.settingsSecret(ref);
-				if (value) result.push(value);
-			}
-			return ref;
-		});
+		const staged = includeStaged && this.#head().serviceChange;
+		const pending =
+			staged && this.#store.settingsRevision(staged.stagedRevision)?.config;
+		for (const doc of pending ? [config, pending] : [config])
+			mapSecrets(doc, (ref) => {
+				if (typeof ref === "string") {
+					const value = this.#store.settingsSecret(ref);
+					if (value) result.push(value);
+				}
+				return ref;
+			});
 		return result;
 	}
 	#assertOperator(actor: AuthenticatedActor) {

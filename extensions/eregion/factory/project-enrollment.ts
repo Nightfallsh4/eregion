@@ -36,6 +36,8 @@ export interface ProjectEnrollmentServiceOptions {
 	store: FactoryStore;
 	ownerRegistry: ProjectRegistry;
 	ownerRepos: readonly EnrolledRepo[];
+	readOnly?: boolean;
+	strictRecovery?: boolean;
 	/**
 	 * Performs host-dependent verification (clone, resolved base and worker
 	 * context) before any SQLite publication is attempted.
@@ -140,6 +142,12 @@ export class ProjectEnrollmentService {
 					throw new Error("Invalid persisted project enrollment");
 				runtime = this.add(runtime, record, generation);
 			} catch (error) {
+				if (this.options.strictRecovery)
+					throw new Error(
+						"Candidate invalidates a recorded project enrollment",
+						{ cause: error },
+					);
+				if (this.options.readOnly) continue;
 				store.blockProjectEnrollment(
 					revision,
 					error instanceof Error

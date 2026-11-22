@@ -95,6 +95,7 @@ test("browser_shutdown_does_not_stop_service", () => {
 		installationPath: f.root,
 	});
 	try {
+		writer.publish("healthy");
 		// Browser connections are deliberately absent from the service ownership lease.
 		expect(readServiceStatus({ stateDir: f.legacy.stateDir }).health).toBe(
 			"healthy",
@@ -116,6 +117,7 @@ test("invalid_or_stale_manifest_cannot_be_staged", () => {
 		requestServiceSettings({
 			store: f.store,
 			actor,
+			operatorId: actor.id,
 			expectedRevision: 2,
 			preflight: () => ({ ok: true, message: "fixture runner is available" }),
 		}),
@@ -134,6 +136,7 @@ test("invalid_or_stale_manifest_cannot_be_staged", () => {
 		requestServiceSettings({
 			store: f.store,
 			actor,
+			operatorId: actor.id,
 			expectedRevision: 1,
 			preflight: () => ({ ok: true, message: "fixture runner is available" }),
 		}),

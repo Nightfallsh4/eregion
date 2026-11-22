@@ -174,7 +174,7 @@ export const SETTINGS: readonly SettingDescriptor[] = Object.freeze([
 	}),
 	restart("delegation.firstMateProjects", json, {
 		reason:
-			"Owner maximum scope for First Mate settings and grant requests; stage a reviewed policy change",
+			"Owner-selected scope for First Mate schedule management, settings and grant requests; stage a reviewed policy change",
 	}),
 	restart("improvement.resources"),
 	restart("improvement.localResources", json, {

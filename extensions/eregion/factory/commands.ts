@@ -147,6 +147,17 @@ export interface PermissionCommand {
 	expectedPolicyVersion: number;
 	nonce: string;
 }
+type ScheduleService = import("./schedules.js").ScheduleService;
+export type ScheduleCommand =
+	| ({ action: "schedule.save" } & import("./schedules.js").ScheduleProposal)
+	| {
+			action: "schedule.pause";
+			scheduleId: string;
+			expectedVersion: number;
+			paused: boolean;
+	  }
+	| { action: "schedule.archive"; scheduleId: string; expectedVersion: number };
+
 export type AgentCommand =
 	| PermissionCommand
 	| (ProfileEdit & { action: "profile.change"; nonce: string });
@@ -156,6 +167,7 @@ export type CommandResult =
 			revision?: number;
 			policyVersion?: number;
 			settings?: SettingsChange;
+			schedule?: import("./schedules.js").Schedule;
 	  }
 	| { status: "blocked"; reason: string; settings?: SettingsChange }
 	| { status: "staged"; settings: SettingsChange }
@@ -200,17 +212,53 @@ export function parseAgentCommand(value: unknown): AgentCommand {
 	throw new Error("Unknown action or unexpected command field");
 }
 
+export function parseScheduleCommand(value: unknown): ScheduleCommand {
+	if (!obj(value)) throw new Error("Invalid schedule command");
+	const { action, scheduleId, expectedVersion } = value;
+	const common = ["action", "scheduleId", "expectedVersion"];
+	const versioned =
+		typeof scheduleId === "string" &&
+		identifier.test(scheduleId) &&
+		posVersion(expectedVersion);
+	const keys = Object.keys(value);
+	if (
+		action === "schedule.save" &&
+		(versioned ||
+			(scheduleId === undefined && expectedVersion === undefined)) &&
+		typeof value.cron === "string" &&
+		obj(value.taskTemplate) &&
+		typeof value.submissionId === "string" &&
+		keys.every((k) =>
+			[...common, "cron", "taskTemplate", "submissionId"].includes(k),
+		)
+	)
+		return value as unknown as ScheduleCommand;
+	if (
+		versioned &&
+		((action === "schedule.archive" && keys.every((k) => common.includes(k))) ||
+			(action === "schedule.pause" &&
+				typeof value.paused === "boolean" &&
+				keys.every((k) => [...common, "paused"].includes(k))))
+	)
+		return value as unknown as ScheduleCommand;
+	throw new Error("Invalid schedule command or unexpected field");
+}
+
 export function createCommandDispatcher({
 	store,
 	catalog,
 	operatorId,
 	settings,
+	schedules,
+	admit,
 	now = Date.now,
 }: {
 	store: FactoryStore;
 	catalog?: FactoryAgentCatalog;
 	operatorId: string;
 	settings?: FactorySettingsService;
+	schedules?: ScheduleService;
+	admit?: () => void;
 	now?: () => number;
 }) {
 	function requestPermissionChange(
@@ -294,6 +342,22 @@ export function createCommandDispatcher({
 		value: unknown,
 	): CommandResult {
 		try {
+			admit?.();
+			if (
+				obj(value) &&
+				typeof value.action === "string" &&
+				value.action.startsWith("schedule.")
+			) {
+				if (!schedules) throw new Error("Schedules are unavailable");
+				const command = parseScheduleCommand(value);
+				const schedule =
+					command.action === "schedule.save"
+						? schedules.saveSchedule(actor, command)
+						: command.action === "schedule.pause"
+							? schedules.setSchedulePaused(actor, command)
+							: schedules.archive(actor, command);
+				return { status: "applied", revision: schedule.version, schedule };
+			}
 			if (obj(value) && value.action === "settings.change") {
 				assertOperator(actor, operatorId);
 				if (
@@ -414,6 +478,9 @@ export function createCommandDispatcher({
 	}
 	return {
 		requestPermissionChange,
+		scheduleViews: (actor: AuthenticatedActor) => schedules?.list(actor),
+		canSchedule: (actor: AuthenticatedActor, project: string) =>
+			schedules?.canSchedule(actor, project) === true,
 		capabilities(actor: AuthenticatedActor, scope: string) {
 			return catalog ? agentCapabilities(catalog, actor, scope) : [];
 		},

@@ -1,13 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	applyStagedServiceSettings,
 	FactoryMaintenance,
 	MutationWithheldError,
 } from "../extensions/eregion/factory/maintenance.js";
 import { FactoryStore } from "../extensions/eregion/factory/store.js";
+import { serviceFixture, waitFor } from "./fixtures/factory-service.js";
+import { createDashboardHandler } from "../extensions/eregion/factory/dashboard.js";
+import { runFactoryCli } from "../extensions/eregion/factory/cli.js";
 
 const paths: string[] = [];
 const stores: FactoryStore[] = [];
@@ -60,57 +62,292 @@ test("freeze_leaves_queued_work_and_pending_decisions_intact", () => {
 	expect(maintenance.status().mode).toBe("normal");
 });
 
-test("failed_staged_bind_or_state_relocation_restores_active_revision", async () => {
-	const { store, maintenance } = fixture();
-	store.saveSettingsRevision({
-		revision: 1,
-		config: { stateDir: "old" },
-		enrollments: [],
-		changed: [],
-		actorId: "owner",
-		time: 1,
-		result: { status: "applied", revision: 1 },
-	});
-	store.saveSettingsRevision({
-		revision: 2,
-		config: { stateDir: "new" },
-		enrollments: [],
-		changed: ["stateDir"],
-		actorId: "owner",
-		time: 2,
-		result: { status: "staged", revision: 2, operationId: "move" },
-	});
-	store.saveSettingsManifest({
-		version: 1,
-		importMarker: "fixture",
-		recoveryRevision: 1,
-		activeRevision: 1,
-		nextRevision: 3,
-		serviceChange: {
-			operationId: "move",
-			expectedActiveRevision: 1,
-			stagedRevision: 2,
-			applyMode: "supervisor",
-			preflight: { result: "pending-supervisor", message: "fixture" },
-		},
-	});
-	await expect(
-		applyStagedServiceSettings({
-			store,
+test("a dashboard mutation admitted before drain must settle before the checkpoint", async () => {
+	const { maintenance, store } = fixture();
+	const entered = Promise.withResolvers<void>(),
+		finish = Promise.withResolvers<void>();
+	const handler = createDashboardHandler(
+		{
+			secret: "fixture",
 			maintenance,
-			operationId: "move",
-			validate: () => {
-				throw new Error("bind failed");
-			},
-			healthCheck: async () => true,
+			snapshot: () => ({ tasks: [], events: [] }),
+			features: [
+				async (request, url) => {
+					if (request.method !== "POST" || url.pathname !== "/probe") return;
+					entered.resolve();
+					await finish.promise;
+					store.recordCommandEvent(1000, "", "fixture", "applied");
+					return Response.json({ done: true });
+				},
+			],
+		},
+		() => "http://127.0.0.1:4100",
+	);
+	const origin = "http://127.0.0.1:4100";
+	const signed = await handler(
+		new Request(`${origin}/session`, {
+			method: "POST",
+			headers: { origin },
+			body: JSON.stringify({ secret: "fixture" }),
 		}),
-	).rejects.toThrow("bind failed");
-	expect(store.settingsManifest()).toMatchObject({
-		activeRevision: 1,
-		serviceChange: { stagedRevision: 2 },
-	});
-	expect(maintenance.status().mode).toBe("normal");
+	);
+	const cookie = signed.headers.get("set-cookie")?.split(";")[0] ?? "";
+	const request = () =>
+		handler(
+			new Request(`${origin}/probe`, {
+				method: "POST",
+				headers: { origin, cookie },
+			}),
+		);
+	const first = request();
+	await entered.promise;
+	expect(maintenance.freeze("op").mode).toBe("draining");
+	const withheld = await request();
+	expect(withheld.status).toBe(503);
+	expect(withheld.headers.get("retry-after")).toBe("5");
+	expect(store.eventCursor()).toBe(0);
+	finish.resolve();
+	expect((await first).status).toBe(200);
+	expect(maintenance.freeze("op").mode).toBe("frozen");
+	expect(store.eventCursor()).toBe(1);
 });
+
+test("writer_lock_survives_foreground_service_collision; actual CLI mutations and dashboard are fenced", async () => {
+	const f = serviceFixture();
+	const store = FactoryStore.open(f.stateDir);
+	const key = {
+		jobId: "prior",
+		taskId: "prior-task",
+		projectId: "project",
+		repoId: "repo",
+	};
+	store.submitJob(
+		key,
+		"Prior",
+		{ request: "retained", qualityProfile: f.repo.qualityProfile },
+		"different binding",
+		1,
+	);
+	const decision = store.openDecision({
+		kind: "clarification",
+		payload: { questions: [{ id: "q", text: "Which one?" }] },
+		requester: { role: "coordinator", id: "factory" },
+		assignee: "owner",
+		reason: "fixture",
+		scope: key,
+		expiresAt: Date.now() + 60_000,
+	});
+	const running = f.start();
+	try {
+		const url = await running.url(),
+			api = await f.signIn(url);
+		await expect(runFactoryCli(["serve", "--config", f.file])).rejects.toThrow(
+			/writer is already owned/,
+		);
+		const frozen = await waitFor(async () => {
+			const status = await f.call(
+				"maintenance-freeze",
+				"--operation",
+				"test-freeze",
+			);
+			return status.mode === "frozen" ? status : undefined;
+		});
+		expect(frozen.operationId).toBe("test-freeze");
+		const before = store.eventCursor();
+		const submit = () =>
+			f.call(
+				"submit",
+				"--project",
+				"project",
+				"--title",
+				"New",
+				"--request",
+				"Fixture",
+			);
+		await expect(submit()).rejects.toThrow(/retry/i);
+		expect(
+			(
+				await api("/api/schedules/changes", {
+					action: "schedule.archive",
+					scheduleId: "none",
+					expectedVersion: 1,
+				})
+			).status,
+		).toBe(503);
+		expect((await api("/api/service/status")).status).toBe(200);
+		expect(f.launches()).toBe(0);
+		expect(store.getJob(key)?.state).toBe("queued");
+		expect(store.getDecision(decision.requestId)?.status).toBe("pending");
+		expect(store.eventCursor()).toBe(before);
+		await running.stop();
+		await expect(submit()).rejects.toThrow(/retry/i);
+		const reopened = f.start(false);
+		try {
+			await reopened.url();
+			await expect(
+				f.call("maintenance-resume", "--operation", "late"),
+			).rejects.toThrow(/owning/);
+			await f.call("maintenance-resume", "--operation", "test-freeze");
+			expect(await submit()).toMatchObject({ projectId: "project" });
+		} finally {
+			await reopened.stop();
+		}
+	} finally {
+		await running.stop();
+		store.close();
+		f.cleanup();
+	}
+}, 15000);
+
+test("the supervised coordinator switches a healthy bind and rolls back a refused one", async () => {
+	const f = serviceFixture();
+	const busy = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () => new Response("occupied"),
+	});
+	const running = f.start();
+	try {
+		const first = await f.signIn(await running.url());
+		const stage = async (
+			api: typeof first,
+			expectedRevision: number,
+			port: number,
+			expectedStagedRevision?: number,
+		) => {
+			const response = await api("/api/settings/changes", {
+				expectedRevision,
+				expectedStagedRevision,
+				submissionId: `stage-${port}`,
+				patch: { "dashboard.port": port },
+			});
+			expect(response.status).toBeLessThan(300);
+		};
+		await stage(first, 1, busy.port ?? 0);
+		await f.call("service-apply", "--revision", "1", "--staged", "2");
+		await waitFor(async () => {
+			const s = await f.call("service-status");
+			return s.health === "healthy" &&
+				s.maintenance.mode === "normal" &&
+				s.activeRevision === 1 &&
+				s.stagedRevision === 2
+				? true
+				: undefined;
+		});
+		busy.stop(true);
+		const next = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => new Response("temporary"),
+		});
+		const nextPort = next.port ?? 0;
+		await next.stop(true);
+		const recovered = await f.signIn(await running.url());
+		await stage(recovered, 1, nextPort, 2);
+		await f.call("service-apply", "--revision", "1", "--staged", "3");
+		await waitFor(async () => {
+			const s = await f.call("service-status");
+			return s.activeRevision === 3 &&
+				s.health === "healthy" &&
+				s.maintenance.mode === "normal"
+				? true
+				: undefined;
+		});
+		const active = await f.signIn(`http://127.0.0.1:${nextPort}`);
+		expect(await (await active("/api/service/status")).json()).toMatchObject({
+			activeRevision: 3,
+			health: "healthy",
+		});
+	} finally {
+		busy.stop(true);
+		await running.stop();
+		f.cleanup();
+	}
+}, 15000);
+
+test("state relocation preserves SQLite state and leaves the prior root frozen for recovery", async () => {
+	const f = serviceFixture();
+	const old = FactoryStore.open(f.stateDir);
+	const target = join(f.root, "moved-state");
+	const key = {
+		jobId: "retained",
+		taskId: "retained-task",
+		projectId: "project",
+		repoId: "repo",
+	};
+	const decision = old.openDecision({
+		kind: "clarification",
+		payload: { questions: [{ id: "q", text: "Which one?" }] },
+		requester: { id: "factory", role: "coordinator" },
+		assignee: "owner",
+		reason: "fixture",
+		scope: key,
+		expiresAt: Date.now() + 60_000,
+	});
+	const running = f.start();
+	try {
+		let api = await f.signIn(await running.url());
+		const stage = async (
+			submissionId: string,
+			expectedStagedRevision?: number,
+		) => {
+			const result = await api("/api/settings/changes", {
+				expectedRevision: 1,
+				submissionId,
+				expectedStagedRevision,
+				patch: { stateDir: target },
+			});
+			expect(result.status).toBeLessThan(300);
+		};
+		const opaque = join(f.stateDir, "owner-backup.json");
+		writeFileSync(opaque, "{}", { mode: 0o600 });
+		await stage("incompatible");
+		await f.call("service-apply", "--revision", "1", "--staged", "2");
+		await waitFor(async () => {
+			const s = await f.call("service-status");
+			return s.activeRevision === 1 &&
+				s.stagedRevision === 2 &&
+				s.maintenance.mode === "normal"
+				? true
+				: undefined;
+		});
+		expect(existsSync(opaque)).toBe(true);
+		expect(existsSync(target)).toBe(false);
+		rmSync(opaque);
+		api = await f.signIn(await running.url());
+		await stage("compatible", 2);
+		await f.call("service-apply", "--revision", "1", "--staged", "3");
+		await waitFor(async () => {
+			const s = await f.call("service-status");
+			return s.activeRevision === 3 && s.maintenance.mode === "normal"
+				? true
+				: undefined;
+		});
+		await running.stop();
+		const restarted = f.start();
+		try {
+			await restarted.url();
+			expect(await f.call("service-status")).toMatchObject({
+				activeRevision: 3,
+				health: "healthy",
+			});
+			const moved = FactoryStore.readOnly(target);
+			try {
+				expect(moved?.getDecision(decision.requestId)?.status).toBe("pending");
+			} finally {
+				moved?.close();
+			}
+			expect(new FactoryMaintenance(old).mode).toBe("frozen");
+			expect(old.settingsManifest()?.activeRevision).toBe(1);
+		} finally {
+			await restarted.stop();
+		}
+	} finally {
+		await running.stop();
+		old.close();
+		f.cleanup();
+	}
+}, 15000);
 
 test("a late operation cannot clear another operation freeze", () => {
 	const { maintenance } = fixture();
