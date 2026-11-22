@@ -1,4 +1,5 @@
 // This entry lives in the read-only worker image, not the job checkout.
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,55 @@ const extension = fileURLToPath(
 const phase = process.argv[2] === "--factory-phase";
 const settingsManager = SettingsManager.inMemory({ packages: [] });
 const args = phase ? JSON.parse(readFileSync(0, "utf8")) : undefined;
+const allowedTools = new Set([
+	"read",
+	"write",
+	"edit",
+	"grep",
+	"find",
+	"ls",
+	"bash",
+]);
+const installedSkills = new Map([
+	["pbt", "eregion-core/pbt"],
+	["using-eregion", "eregion-core/using-eregion"],
+]);
+function phaseGuidance() {
+	if (!phase) return [];
+	if (
+		!Array.isArray(args.tools) ||
+		args.tools.some((tool) => !allowedTools.has(tool))
+	)
+		throw new Error("Unrecognised worker tool");
+	process.env.EREGION_FACTORY_PHASE_TOOLS = JSON.stringify(args.tools);
+	const resources = args.resources;
+	if (!resources) return [readFileSync(args.agentPath, "utf8")];
+	if (
+		resources.protocol !== 1 ||
+		typeof resources.systemPrompt !== "string" ||
+		!resources.systemPrompt.trim() ||
+		Buffer.byteLength(resources.systemPrompt) > 24 * 1024 ||
+		!Array.isArray(resources.skills) ||
+		resources.skills.length > installedSkills.size
+	)
+		throw new Error("Invalid pinned phase resources");
+	return [
+		resources.systemPrompt,
+		...resources.skills.map(({ id, digest }) => {
+			const skill = installedSkills.get(id);
+			if (!skill) throw new Error("Skill is not installed for factory use");
+			const bytes = readFileSync(
+				`/opt/eregion/skills/profiles/${skill}/SKILL.md`,
+			);
+			if (
+				bytes.length > 64 * 1024 ||
+				createHash("sha256").update(bytes).digest("hex") !== digest
+			)
+				throw new Error("Pinned skill revision not installed");
+			return `Packaged skill — ${id}:\n${bytes.toString("utf8")}`;
+		}),
+	];
+}
 let sessionManager = SessionManager.inMemory(cwd);
 if (phase) {
 	if (
@@ -52,7 +102,7 @@ const loader = new DefaultResourceLoader({
 	noContextFiles: true,
 	noThemes: true,
 	additionalExtensionPaths: [extension],
-	appendSystemPrompt: phase ? [readFileSync(args.agentPath, "utf8")] : [],
+	appendSystemPrompt: phaseGuidance(),
 });
 async function runPi() {
 	await loader.reload();
@@ -62,7 +112,9 @@ async function runPi() {
 		settingsManager,
 		resourceLoader: loader,
 		sessionManager,
-		...(phase ? { tools: args.tools } : { noTools: "all" }),
+		...(phase && args.tools.length
+			? { tools: args.tools }
+			: { noTools: "all" }),
 	});
 	try {
 		if (

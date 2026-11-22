@@ -6,6 +6,7 @@ import {
 } from "./runtime-registry.js";
 import { ProjectRegistry } from "./projects.js";
 import type { FactoryStore } from "./store.js";
+import { publishSettingsEnrollment } from "./settings-service.js";
 
 const sha = /^[a-f0-9]{40}$/;
 const context = /^[a-zA-Z0-9:_-]{1,256}$/;
@@ -99,6 +100,7 @@ export class ProjectEnrollmentService {
 		const generation = this.options.store.activateProjectEnrollment(
 			expectedGeneration,
 			revision.revision,
+			() => publishSettingsEnrollment(this.options.store),
 		);
 		if (generation !== next.generation)
 			throw new Error("Runtime generation publication mismatch");

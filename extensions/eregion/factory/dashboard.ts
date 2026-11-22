@@ -58,7 +58,16 @@ import {
 } from "./dashboard-pages.js";
 import { isOperatorDecision } from "./dashboard-view-model.js";
 import { readIntegrationLog } from "./retention.js";
-import type { ChatCommands } from "./commands.js";
+import {
+	dispatchOperatorOperation,
+	type ChatCommands,
+	type CommandDispatcher,
+	type OperatorOperation,
+} from "./commands.js";
+import type { FactorySettingsService } from "./settings-service.js";
+import type { FactoryAgentCatalog } from "./agent-catalog.js";
+import { createDashboardSettings } from "./dashboard-settings.js";
+import { createDashboardAgents } from "./dashboard-agents.js";
 import type {
 	PreviewBroker,
 	PreviewLaunch,
@@ -161,8 +170,24 @@ type PacketPreviewAction = (
 	version: number,
 	stop: boolean,
 ) => Promise<PreviewLaunch | { taskId: string }>;
+export type DashboardFeature = (
+	request: Request,
+	url: URL,
+	context: {
+		form: boolean;
+		json: (value: unknown, status?: number) => Response;
+		redirect: (location: string) => Response;
+	},
+) => Response | undefined | Promise<Response | undefined>;
 export interface DashboardServices {
 	secret: string;
+	features?: DashboardFeature[];
+	confirmAgentPermission?: (input: {
+		requestId: string;
+		version: number;
+		binding: string;
+		action: "approve" | "deny";
+	}) => DecisionRequest;
 	snapshot: () => DashboardSnapshot;
 	chat?: DashboardChat;
 	activity?: DashboardActivity;
@@ -203,6 +228,9 @@ export function createFactoryDashboard(options: {
 	release?: ReleaseService;
 	registry?: ProjectRegistry;
 	chatCommands?: ChatCommands;
+	settings?: FactorySettingsService;
+	agentCatalog?: FactoryAgentCatalog;
+	dispatcher?: CommandDispatcher;
 	previews?: PreviewBroker;
 	previewEnabled?: (projectId: string) => boolean;
 	management?: {
@@ -218,7 +246,39 @@ export function createFactoryDashboard(options: {
 	actor: AuthenticatedActor;
 	allowsScope: (scope: DecisionScope) => boolean;
 }): DashboardServices {
-	const { store, tasks, actor, allowsScope, release, sources } = options;
+	const {
+		store,
+		tasks,
+		actor,
+		allowsScope,
+		release,
+		sources,
+		dispatcher,
+		management,
+	} = options;
+	const cursor = () => store.eventCursor();
+	const features: DashboardFeature[] = [];
+	if (options.settings && dispatcher)
+		features.push(
+			createDashboardSettings({
+				settings: options.settings,
+				actor,
+				dispatcher,
+				cursor,
+			}),
+		);
+	if (options.agentCatalog && dispatcher)
+		features.push(
+			createDashboardAgents({
+				catalog: options.agentCatalog,
+				actor,
+				dispatcher,
+				cursor,
+				projects: () => [...(options.registry?.projects.keys() ?? [])],
+			}),
+		);
+	const run = <T>(operation: OperatorOperation, execute: () => T) =>
+		dispatchOperatorOperation(actor, actor.id, operation, execute);
 	const allowedSources = sources
 		?.bindings()
 		.filter(
@@ -272,6 +332,15 @@ export function createFactoryDashboard(options: {
 	};
 	return {
 		secret: options.secret,
+		features,
+		confirmAgentPermission:
+			dispatcher &&
+			((input) => {
+				const request = store.getDecision(input.requestId);
+				if (request?.kind !== "agent_permission" || !allowsScope(request.scope))
+					throw new Error("Unknown agent permission in this enrollment");
+				return dispatcher.confirmPermission(actor, input);
+			}),
 		chat:
 			actor.role === "operator"
 				? createDashboardChat({
@@ -297,26 +366,27 @@ export function createFactoryDashboard(options: {
 			return visibleEvidence(packet, task);
 		},
 		packetPreview: options.previews
-			? async (packetId, id, version, stop) => {
-					const { packet, task } = authorizePacket(packetId);
-					const broker = options.previews;
-					if (
-						!broker ||
-						!options.previewEnabled?.(task.projectId) ||
-						packet.version !== version ||
-						broker.view(packetId)?.previewId !== id
-					)
-						throw new Error("Preview is stale or unavailable");
-					if (stop) {
-						await broker.stopPreview(id);
-						return { taskId: task.id };
-					}
-					return broker.openPreview(actor, {
-						packetId,
-						previewId: id,
-						packetVersion: version,
-					});
-				}
+			? (packetId, id, version, stop) =>
+					run(stop ? "preview.stop" : "preview.open", async () => {
+						const { packet, task } = authorizePacket(packetId);
+						const broker = options.previews;
+						if (
+							!broker ||
+							!options.previewEnabled?.(task.projectId) ||
+							packet.version !== version ||
+							broker.view(packetId)?.previewId !== id
+						)
+							throw new Error("Preview is stale or unavailable");
+						if (stop) {
+							await broker.stopPreview(id);
+							return { taskId: task.id };
+						}
+						return broker.openPreview(actor, {
+							packetId,
+							previewId: id,
+							packetVersion: version,
+						});
+					})
 			: undefined,
 		packetArtifact: (id, artifactId) => {
 			const { packet } = authorizePacket(id);
@@ -351,7 +421,7 @@ export function createFactoryDashboard(options: {
 			};
 		},
 		requestQuestion:
-			options.management &&
+			management &&
 			((input) => {
 				const task =
 					typeof input.taskId === "string" && store.getTask(input.taskId);
@@ -360,9 +430,8 @@ export function createFactoryDashboard(options: {
 					!allowsScope({ projectId: task.projectId, taskId: task.id })
 				)
 					throw new Error("Unknown task");
-				return options.management!.askManager(
-					input as unknown as OperatorQuestion,
-					actor,
+				return run("decision.request", () =>
+					management.askManager(input as unknown as OperatorQuestion, actor),
 				);
 			}),
 		designPreview: (requestId) => {
@@ -708,7 +777,7 @@ export function createFactoryDashboard(options: {
 			((id, paused) => {
 				if (!allowedSources.some(({ sourceId }) => sourceId === id))
 					throw new Error("Unknown source");
-				return store.setSourcePaused(id, paused);
+				return run("source.pause", () => store.setSourcePaused(id, paused));
 			}),
 		submitTask:
 			tasks &&
@@ -740,10 +809,12 @@ export function createFactoryDashboard(options: {
 				};
 				const id = input.submissionId;
 				const submit = () =>
-					tasks.submitTask({
-						...params,
-						source: { kind: "manual", externalId: randomUUID() },
-					});
+					run("task.submit", () =>
+						tasks.submitTask({
+							...params,
+							source: { kind: "manual", externalId: randomUUID() },
+						}),
+					);
 				if (id === undefined) return submit();
 				if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(id))
 					throw new Error("Invalid submission ID");
@@ -758,13 +829,15 @@ export function createFactoryDashboard(options: {
 			release &&
 			((id) => {
 				authorizePacket(id);
-				return release.publishDrafts(id);
+				return run("release.draft", () => release.publishDrafts(id));
 			}),
 		requestRelease:
 			release &&
 			((id, actions) => {
 				authorizePacket(id);
-				return release.requestRelease(id, actions);
+				return run("release.request", () =>
+					release.requestRelease(id, actions),
+				);
 			}),
 		applyRelease:
 			release &&
@@ -778,7 +851,7 @@ export function createFactoryDashboard(options: {
 				)
 					throw new Error("Unknown release in this enrollment");
 				authorizePacket(request.payload.packetId);
-				return release.applyApprovedRelease(id);
+				return run("release.apply", () => release.applyApprovedRelease(id));
 			}),
 		resolveRequest: async (id, version, decision) => {
 			const request = store.getDecision(id);
@@ -814,17 +887,19 @@ export function createFactoryDashboard(options: {
 				await options.resources.validateApproval(request);
 				verifiedResource = true;
 			}
-			return resolveOperatorDecision(
-				store,
-				id,
-				version,
-				decision as Decision,
-				actor,
-				allowsScope,
-				Date.now(),
-				"dashboard",
-				verifiedPacketId,
-				verifiedResource,
+			return run("decision.resolve", () =>
+				resolveOperatorDecision(
+					store,
+					id,
+					version,
+					decision as Decision,
+					actor,
+					allowsScope,
+					Date.now(),
+					"dashboard",
+					verifiedPacketId,
+					verifiedResource,
+				),
 			);
 		},
 	};
@@ -994,11 +1069,17 @@ export function createDashboardHandler(
 			url.pathname === "/" ||
 			url.pathname === "/decisions" ||
 			url.pathname === "/operations" ||
+			url.pathname === "/settings" ||
+			url.pathname === "/agents" ||
 			url.pathname === "/chat" ||
 			url.pathname.startsWith("/tasks/");
 		if (!authenticated(request)) {
 			if (dashboardPage && request.method === "GET") return signInPage();
 			return new Response("Unauthorized", { status: 401 });
+		}
+		for (const feature of services.features ?? []) {
+			const response = await feature(request, url, { form, json, redirect });
+			if (response) return response;
 		}
 		const pause = /^\/api\/sources\/([a-zA-Z0-9_-]{1,100})\/pause$/.exec(
 			url.pathname,
@@ -1334,6 +1415,31 @@ export function createDashboardHandler(
 				fields?.get("returnToTask") === "yes" ||
 				fields?.get("returnToInbox") === "yes";
 			try {
+				if (current?.kind === "agent_permission") {
+					if (current.version !== version || current.status !== "pending")
+						throw new Error("Stale decision version");
+					const action = input.decision.action;
+					const binding = fields?.get("grantBinding");
+					if (
+						fields?.get("returnToInbox") !== "yes" ||
+						!services.confirmAgentPermission ||
+						typeof binding !== "string" ||
+						(action !== "approve" && action !== "deny")
+					)
+						throw new Error("Explicit inbox grant confirmation required");
+					const confirmed = services.confirmAgentPermission({
+						requestId: current.requestId,
+						version,
+						binding,
+						action,
+					});
+					if (
+						confirmed.agentConfirmation?.outcome === "stale" ||
+						confirmed.agentConfirmation?.outcome === "expired"
+					)
+						throw new Error("Stale agent permission; no grant was applied");
+					return redirect(destination(current));
+				}
 				// Keep the existing idempotent API and unmarked form contract. The
 				// new UI never presents a replay of a closed card as a new success.
 				if (

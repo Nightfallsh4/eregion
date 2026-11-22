@@ -42,11 +42,21 @@ import {
 	WEB_REPO,
 	staticWebVerification,
 } from "./project-recipes.js";
-import { PreviewBroker } from "./preview-broker.js";
+import {
+	PREVIEW_CAPACITY,
+	PREVIEW_IDLE_MS,
+	PreviewBroker,
+} from "./preview-broker.js";
+import {
+	parsePreviewCapacity,
+	parsePreviewIdle,
+	parseRetention,
+} from "./settings-registry.js";
+import { FactorySettingsService } from "./settings-service.js";
 import { startPreviewServer } from "./dashboard-previews.js";
 import { RuntimeProjectRegistry } from "./runtime-registry.js";
 import {
-	loadProjectRegistry,
+	parseProjectRegistry,
 	type ProjectRegistry,
 	recipeBinding,
 	SourceRegistry,
@@ -64,10 +74,20 @@ import { ManagerService } from "./managers.js";
 import { createManagementRuntime } from "./management-runtime.js";
 import { ingestWorkerActivity } from "./worker-activity.js";
 import { createRepoPlanService } from "./repo-plan.js";
-import { createChatCommands } from "./commands.js";
+import {
+	createChatCommands,
+	createCommandDispatcher,
+	dispatchOperatorOperation,
+} from "./commands.js";
 import { createLocalReviewService } from "./local-review.js";
 import { createIntegrationRunner } from "./integration-runner.js";
-import { factoryDoctor, factoryImagePresent } from "./doctor.js";
+import {
+	factoryDoctor,
+	factoryImagePresent,
+	factoryImageProfileProtocol,
+	inspectSettingsForDoctor,
+} from "./doctor.js";
+import { FactoryAgentCatalog } from "./agent-catalog.js";
 import {
 	createResourceOverlays,
 	readOverlayContent,
@@ -103,6 +123,8 @@ import {
 } from "./worktrees.js";
 
 export interface FactoryConfig {
+	retention?: ReturnType<typeof parseRetention>;
+	firstMateProjects?: readonly string[];
 	stateDir: string;
 	operatorId: string;
 	repo: EnrolledRepo;
@@ -116,6 +138,8 @@ export interface FactoryConfig {
 		managedRoot?: string;
 		previewPort: number;
 		previewProjects: readonly string[];
+		previewCapacity?: number;
+		previewIdleMs?: number;
 	};
 	ingress?: { sources: SourceRegistry; port: number };
 	release?: { targets: ForgeTarget[]; credentialsFile: string };
@@ -248,12 +272,26 @@ function releaseEnrollment(
 }
 
 export function loadFactoryConfig(path: string): FactoryConfig {
-	const input = privateJson(path);
+	return parseFactoryConfig(privateJson(path), path);
+}
+function configStateDir(input: Record<string, unknown>): string {
+	return safeMountPath(
+		text(
+			input.stateDir ?? join(homedir(), ".local/state/eregion-factory"),
+			"state directory",
+			4096,
+		),
+	);
+}
+export function parseFactoryConfig(
+	input: Record<string, unknown>,
+	path: string,
+): FactoryConfig {
 	const sandbox = record(input.sandbox);
 	const projectRegistry =
 		input.projects === undefined && input.intent === undefined
 			? undefined
-			: loadProjectRegistry(path);
+			: parseProjectRegistry(input);
 	let repos: EnrolledRepo[] | undefined;
 	if (input.repos !== undefined) {
 		if (
@@ -275,13 +313,11 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 	if (management && !projectRegistry)
 		throw new Error("Management requires a project registry");
 	const config: FactoryConfig = {
-		stateDir: safeMountPath(
-			text(
-				input.stateDir ?? join(homedir(), ".local/state/eregion-factory"),
-				"state directory",
-				4096,
-			),
-		),
+		stateDir: configStateDir(input),
+		retention:
+			input.retention === undefined
+				? undefined
+				: parseRetention(input.retention),
 		operatorId: component(input.operatorId),
 		repo: repos?.[0] ?? enrollment(input.repo),
 		repos,
@@ -404,6 +440,20 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 			throw new Error("Intake source repository is not enrolled for execution");
 		config.ingress = { sources, port };
 	}
+	if (input.delegation !== undefined) {
+		const { firstMateProjects } = record(input.delegation);
+		if (
+			!management ||
+			!Array.isArray(firstMateProjects) ||
+			firstMateProjects.length > 100 ||
+			new Set(firstMateProjects).size !== firstMateProjects.length ||
+			firstMateProjects.some(
+				(id) => typeof id !== "string" || !projectRegistry?.project(id),
+			)
+		)
+			throw new Error("Invalid First Mate project delegation");
+		config.firstMateProjects = firstMateProjects;
+	}
 	if (input.localProjects !== undefined) {
 		const settings = record(input.localProjects);
 		const previewPort = settings.previewPort ?? 4321;
@@ -446,7 +496,17 @@ export function loadFactoryConfig(path: string): FactoryConfig {
 					"Managed root must be separate from configuration, state and existing workers",
 				);
 		}
-		config.localProjects = { managedRoot, previewPort, previewProjects: list };
+		config.localProjects = {
+			managedRoot,
+			previewPort,
+			previewProjects: list,
+			previewCapacity: parsePreviewCapacity(
+				settings.previewCapacity ?? PREVIEW_CAPACITY,
+			),
+			previewIdleMs: parsePreviewIdle(
+				settings.previewIdleMs ?? PREVIEW_IDLE_MS,
+			),
+		};
 	}
 	if (input.release !== undefined) {
 		config.release = releaseEnrollment(input.release, config);
@@ -776,6 +836,8 @@ interface CoordinatorOptions {
 	now?: () => number;
 	capacity?: number;
 	canStart?: (job: FactoryJob) => boolean;
+	authorised?: (job: FactoryJob) => boolean;
+	displaySecrets?: readonly string[];
 }
 
 interface FactoryRuntimeOptions {
@@ -818,6 +880,9 @@ export class FactoryCoordinator {
 			job.configFingerprint === configFingerprint &&
 			job.key.projectId === this.config.repo.projectId &&
 			job.key.repoId === this.config.repo.repoId;
+		for (const row of this.store.jobs().filter(ownsJob))
+			if (!row.closed && this.options.authorised?.(row) === false)
+				this.store.cancelJob(row.key, now);
 		const running = this.store.jobs("running").find(ownsJob);
 		if (running) {
 			const worker = running.workerId;
@@ -840,9 +905,9 @@ export class FactoryCoordinator {
 			} else {
 				if (worker !== this.sandbox.identity(running)) return;
 				const live = await this.sandbox.liveness(worker);
-				const secrets = this.config.dashboard
-					? [this.config.dashboard.secret]
-					: undefined;
+				const secrets =
+					this.options.displaySecrets ??
+					(this.config.dashboard ? [this.config.dashboard.secret] : undefined);
 				for (let page = 0; page < (live === "dead" ? 5 : 1); page++) {
 					const result = ingestWorkerActivity(
 						this.store,
@@ -989,7 +1054,12 @@ export class FactoryCoordinator {
 			);
 			this.store.setWorkspace(lease, workspace);
 			const input = invocationFor(this.store.getJob(lease.key));
-			if (!input) throw new Error("Job invocation has not been pinned");
+			if (
+				!input ||
+				this.options.authorised?.(current) === false ||
+				this.store.getJob(lease.key)?.cancelRequested
+			)
+				throw new Error("Job invocation is not authorised");
 			if (input.options.resourceOverlay)
 				input.resourceGuidance = readOverlayContent(
 					this.store.stateDir,
@@ -1007,6 +1077,11 @@ export class FactoryCoordinator {
 			if (process.identity !== identity)
 				throw new Error("Worker identity mismatch");
 			this.store.recordWorkerStarted(lease, Date.now());
+			if (
+				this.options.authorised?.(current) === false ||
+				this.store.getJob(lease.key)?.cancelRequested
+			)
+				await this.sandbox.cancel(identity);
 		} catch (error) {
 			if (!worker || error instanceof BoundaryRejectedError) {
 				if (worker) this.launched.delete(worker);
@@ -1059,17 +1134,43 @@ export async function runFactoryCli(
 	}
 	for (const required of routes[route])
 		if (!flags.has(required)) throw new Error(`Missing --${required}`);
-	let config = loadFactoryConfig(
+	const path =
 		flags.get("config") ??
-			process.env.EREGION_FACTORY_CONFIG ??
-			join(homedir(), ".config/eregion-factory/config.json"),
-	);
+		process.env.EREGION_FACTORY_CONFIG ??
+		join(homedir(), ".config/eregion-factory/config.json");
+	const legacy = privateJson(path);
+	const stateDir = configStateDir(legacy);
 	if (route === "doctor") {
-		output(JSON.stringify(await factoryDoctor(config), null, 2));
+		const snapshot = inspectSettingsForDoctor(stateDir, legacy);
+		output(
+			JSON.stringify(
+				await factoryDoctor(
+					parseFactoryConfig(snapshot.document ?? legacy, path),
+					snapshot.report,
+				),
+				null,
+				2,
+			),
+		);
 		return;
 	}
-	const store = FactoryStore.open(config.stateDir);
+	const store = FactoryStore.open(stateDir);
 	try {
+		const settingsService = new FactorySettingsService({
+			store,
+			legacy,
+			validate: (raw) => parseFactoryConfig(raw, path),
+			bootstrapPath: resolve(path),
+		});
+		if (settingsService.legacyConflict && route === "serve")
+			output(
+				"Legacy settings differ from the recorded import; using the active settings revision",
+			);
+		let config = settingsService.effective();
+		if (config.stateDir !== stateDir)
+			throw new Error(
+				"Active settings do not match the bootstrap state directory",
+			);
 		if (route !== "serve" && config.localProjects) {
 			const active = projectEnrollment(config, store)?.currentRuntime();
 			if (active)
@@ -1083,77 +1184,84 @@ export async function runFactoryCli(
 		const now = Date.now();
 		switch (route) {
 			case "submit": {
-				const project = flags.get("project") ?? "";
-				const title = text(flags.get("title"), "title", 256);
-				const request = text(flags.get("request"), "request", 24_000);
-				const workflow = flags.get("workflow");
-				const repoIds = flags.get("repos")?.split(",");
-				if (repoIds && !config.projectRegistry)
-					throw new Error(
-						"Repository hints require an enrolled project registry",
-					);
-				if (
-					workflow !== undefined &&
-					(!config.projectRegistry || !isFactoryWorkflow(workflow))
-				)
-					throw new Error("Invalid portfolio workflow");
-				if (config.projectRegistry) {
-					const task = createTaskService({
-						store,
-						registry: config.projectRegistry,
-						allowsRepo: (projectId, repoId) =>
-							allowsRepo(config, projectId, repoId),
-					}).submitTask({
-						projectId: project,
-						title,
-						request,
-						repoIds,
-						workflow: isFactoryWorkflow(workflow) ? workflow : undefined,
-						source: {
-							kind: "cli",
-							externalId:
-								flags.get("source") ??
-								createHash("sha256")
-									.update(
-										[
-											project,
-											title,
-											request,
-											...(repoIds
-												? [workflow ?? "", ...[...repoIds].sort()]
-												: workflow
-													? [workflow]
-													: []),
-										].join("\0"),
-									)
-									.digest("hex"),
-						},
-					});
-					output(
-						JSON.stringify({ taskId: task.id, projectId: task.projectId }),
-					);
-					break;
-				}
-				if (project !== config.repo.projectId)
-					throw new Error("Project is not enrolled");
-				const key: RepoRunKey = {
-					projectId: config.repo.projectId,
-					repoId: config.repo.repoId,
-					taskId: randomUUID(),
-					jobId: randomUUID(),
-				};
-				store.submitJob(
-					key,
-					text(flags.get("title"), "title", 256),
-					{
-						request: text(flags.get("request"), "request", 24_000),
-						qualityProfile: config.repo.qualityProfile,
-						model: config.model,
+				dispatchOperatorOperation(
+					actor,
+					config.operatorId,
+					"task.submit",
+					() => {
+						const project = flags.get("project") ?? "";
+						const title = text(flags.get("title"), "title", 256);
+						const request = text(flags.get("request"), "request", 24_000);
+						const workflow = flags.get("workflow");
+						const repoIds = flags.get("repos")?.split(",");
+						if (repoIds && !config.projectRegistry)
+							throw new Error(
+								"Repository hints require an enrolled project registry",
+							);
+						if (
+							workflow !== undefined &&
+							(!config.projectRegistry || !isFactoryWorkflow(workflow))
+						)
+							throw new Error("Invalid portfolio workflow");
+						if (config.projectRegistry) {
+							const task = createTaskService({
+								store,
+								registry: config.projectRegistry,
+								allowsRepo: (projectId, repoId) =>
+									allowsRepo(config, projectId, repoId),
+							}).submitTask({
+								projectId: project,
+								title,
+								request,
+								repoIds,
+								workflow: isFactoryWorkflow(workflow) ? workflow : undefined,
+								source: {
+									kind: "cli",
+									externalId:
+										flags.get("source") ??
+										createHash("sha256")
+											.update(
+												[
+													project,
+													title,
+													request,
+													...(repoIds
+														? [workflow ?? "", ...[...repoIds].sort()]
+														: workflow
+															? [workflow]
+															: []),
+												].join("\0"),
+											)
+											.digest("hex"),
+								},
+							});
+							output(
+								JSON.stringify({ taskId: task.id, projectId: task.projectId }),
+							);
+							return;
+						}
+						if (project !== config.repo.projectId)
+							throw new Error("Project is not enrolled");
+						const key: RepoRunKey = {
+							projectId: config.repo.projectId,
+							repoId: config.repo.repoId,
+							taskId: randomUUID(),
+							jobId: randomUUID(),
+						};
+						store.submitJob(
+							key,
+							text(flags.get("title"), "title", 256),
+							{
+								request: text(flags.get("request"), "request", 24_000),
+								qualityProfile: config.repo.qualityProfile,
+								model: config.model,
+							},
+							fingerprint(config),
+							now,
+						);
+						output(JSON.stringify(key));
 					},
-					fingerprint(config),
-					now,
 				);
-				output(JSON.stringify(key));
 				break;
 			}
 			case "status":
@@ -1195,27 +1303,35 @@ export async function runFactoryCli(
 				);
 				break;
 			case "cancel": {
-				const jobs = store
-					.jobs()
-					.filter(
-						(job) =>
-							allowsScope(config, job.key) &&
-							job.key.taskId === flags.get("task") &&
-							!job.closed,
-					);
-				if (jobs.length) for (const job of jobs) store.cancelJob(job.key, now);
-				else {
-					const task = store.getTask(flags.get("task") ?? "");
-					if (
-						!task ||
-						!allowsScope(config, {
-							projectId: task.projectId,
-							taskId: task.id,
-						}) ||
-						!store.cancelUnstartedTask(task.id, now)
-					)
-						throw new Error("Unknown or already started task");
-				}
+				dispatchOperatorOperation(
+					actor,
+					config.operatorId,
+					"task.cancel",
+					() => {
+						const jobs = store
+							.jobs()
+							.filter(
+								(job) =>
+									allowsScope(config, job.key) &&
+									job.key.taskId === flags.get("task") &&
+									!job.closed,
+							);
+						if (jobs.length)
+							for (const job of jobs) store.cancelJob(job.key, now);
+						else {
+							const task = store.getTask(flags.get("task") ?? "");
+							if (
+								!task ||
+								!allowsScope(config, {
+									projectId: task.projectId,
+									taskId: task.id,
+								}) ||
+								!store.cancelUnstartedTask(task.id, now)
+							)
+								throw new Error("Unknown or already started task");
+						}
+					},
+				);
 				break;
 			}
 			case "resolve": {
@@ -1253,17 +1369,23 @@ export async function runFactoryCli(
 					await resources.validateApproval(request);
 					verifiedResource = true;
 				}
-				const resolved = resolveOperatorDecision(
-					store,
-					flags.get("request") ?? "",
-					Number(version),
-					decision,
+				const resolved = dispatchOperatorOperation(
 					actor,
-					(scope) => allowsScope(config, scope),
-					Date.now(),
-					"cli",
-					verifiedPacketId,
-					verifiedResource,
+					config.operatorId,
+					"decision.resolve",
+					() =>
+						resolveOperatorDecision(
+							store,
+							flags.get("request") ?? "",
+							Number(version),
+							decision,
+							actor,
+							(scope) => allowsScope(config, scope),
+							Date.now(),
+							"cli",
+							verifiedPacketId,
+							verifiedResource,
+						),
 				);
 				output(
 					JSON.stringify({
@@ -1275,7 +1397,7 @@ export async function runFactoryCli(
 				break;
 			}
 			case "serve":
-				await serve(config, store, output, runtime);
+				await serve(config, store, output, runtime, settingsService);
 				break;
 		}
 	} finally {
@@ -1288,6 +1410,7 @@ async function serve(
 	store: FactoryStore,
 	output: (line: string) => void,
 	runtime: FactoryRuntimeOptions,
+	settingsService: FactorySettingsService,
 ): Promise<void> {
 	if (!runtime.createSandbox && !(await factoryImagePresent(config)))
 		throw new Error(
@@ -1306,6 +1429,26 @@ async function serve(
 			: (config.repos ?? [config.repo]);
 	const capacity = registry ? 2 : 1;
 	const controller = new AbortController();
+	const catalog = registry
+		? new FactoryAgentCatalog({
+				store,
+				registry,
+				operatorId: config.operatorId,
+				profileProtocol: runtime.createSandbox
+					? 0
+					: await factoryImageProfileProtocol(config),
+				workerModel: () => settingsService.effective().model,
+				managementModels: config.management?.models,
+				firstMateProjects: config.firstMateProjects,
+				redact: () => settingsService.secretsForRedaction(),
+			})
+		: undefined;
+	const dispatcher = createCommandDispatcher({
+		store,
+		catalog,
+		settings: settingsService,
+		operatorId: config.operatorId,
+	});
 	const modelProvider = config.management
 		? createFactoryModelProvider(config.management)
 		: undefined;
@@ -1327,7 +1470,9 @@ async function serve(
 			registry,
 			provider: modelProvider,
 			operatorId: config.operatorId,
-			displaySecrets: config.dashboard ? [config.dashboard.secret] : undefined,
+			displaySecrets: settingsService.secretsForRedaction(),
+			catalog,
+			commands: dispatcher,
 			managedProjects: Boolean(config.localProjects?.managedRoot),
 			signal: controller.signal,
 		});
@@ -1342,6 +1487,12 @@ async function serve(
 			sandbox,
 			service: new FactoryCoordinator(store, workerConfig, worktrees, sandbox, {
 				capacity,
+				authorised: (job) =>
+					catalog?.isCurrentAuthority(
+						job.key.projectId,
+						job.options?.agentProfiles,
+					) !== false,
+				displaySecrets: settingsService.secretsForRedaction(),
 				canStart: management
 					? (job) => {
 							const task = store.getTask(job.key.taskId);
@@ -1429,7 +1580,8 @@ async function serve(
 						request,
 						workflow,
 						qualityProfile: worker.repo.qualityProfile,
-						model: config.model,
+						model: settingsService.effective().model,
+						agentProfiles: catalog?.pinWorkflow(projectId, workflow),
 					},
 				};
 			},
@@ -1510,7 +1662,8 @@ async function serve(
 						request: task.request,
 						workflow,
 						qualityProfile: repo.qualityProfile,
-						model: config.model,
+						model: settingsService.effective().model,
+						agentProfiles: catalog?.pinWorkflow(task.projectId, workflow),
 					},
 				};
 			},
@@ -1636,6 +1789,13 @@ async function serve(
 					},
 					withSnapshot: localReview.withPreviewCandidate,
 					toolchainDigest: config.sandbox.image,
+					limits: () => {
+						const policy = settingsService.effective().localProjects;
+						return {
+							capacity: policy?.previewCapacity ?? PREVIEW_CAPACITY,
+							idleMs: policy?.previewIdleMs ?? PREVIEW_IDLE_MS,
+						};
+					},
 					signal: controller.signal,
 					async build(checkout, packet) {
 						try {
@@ -1707,8 +1867,15 @@ async function serve(
 	const improvementProvider =
 		runtime.improvementProvider ??
 		(modelProvider
-			? async (context: Parameters<ImprovementServiceOptions["provider"]>[0]) =>
-					modelProvider.complete(
+			? async (
+					context: Parameters<ImprovementServiceOptions["provider"]>[0],
+				) => {
+					const profile = catalog?.resolveAgentProfile({
+						agentId: "improvement",
+						scope: "portfolio",
+					});
+					if (profile) store.pinAgentTurn(randomUUID(), profile);
+					return modelProvider.complete(
 						"improvement",
 						{
 							...context,
@@ -1755,7 +1922,9 @@ async function serve(
 							});
 						},
 						controller.signal,
-					)
+						profile,
+					);
+				}
 			: undefined);
 	const improvement =
 		config.improvement && improvementProvider
@@ -1804,6 +1973,9 @@ async function serve(
 			? startDashboard(
 					createFactoryDashboard({
 						secret: config.dashboard.secret,
+						settings: settingsService,
+						agentCatalog: catalog,
+						dispatcher,
 						store,
 						tasks,
 						registry,
@@ -1918,7 +2090,11 @@ async function serve(
 						}
 						indexJobArtifacts(store, job.key, includeEngine);
 					}
-					const report = await sweepRetention(store, now, DEFAULT_RETENTION);
+					const report = await sweepRetention(
+						store,
+						now,
+						settingsService.effective().retention ?? DEFAULT_RETENTION,
+					);
 					if (report.pressure)
 						output("Factory retention quota exceeded; protected files kept");
 				}

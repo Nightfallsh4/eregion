@@ -318,6 +318,7 @@ async function dispatch(
 		response: input.response?.phase === "design" ? undefined : input.response,
 		phaseEntrypoint: runtime.phaseEntrypoint ?? phaseEntry,
 		plannerGuidance: invocationGuidance(input),
+		agentProfiles: input.options.agentProfiles,
 	};
 	if (design) {
 		const result = await runFactoryDesign(input, {

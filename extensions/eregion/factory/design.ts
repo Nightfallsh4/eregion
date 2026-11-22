@@ -229,6 +229,7 @@ export async function runFactoryDesign(
 		effort: "high",
 		agentPath: packagePath("agents", "designer.md"),
 		factoryEntrypoint: options.phaseEntrypoint,
+		factoryProfiles: input.options.agentProfiles,
 		factoryDesignPath: join(previewDir, "index.html"),
 		signal,
 		activityLogPath: join(runDir(input), "activity.jsonl"),

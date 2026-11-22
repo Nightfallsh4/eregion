@@ -25,7 +25,10 @@ import {
 
 const child = `
 import fs from 'node:fs';
-const last = process.argv.at(-1);\nconst task = last === '--factory-phase' ? JSON.parse(fs.readFileSync(0, 'utf8')).task : last;
+const last = process.argv.at(-1);
+const invocation = last === '--factory-phase' ? JSON.parse(fs.readFileSync(0, 'utf8')) : undefined;
+const task = invocation?.task ?? last;
+if (invocation?.resources) fs.appendFileSync('phase-resources.ndjson', JSON.stringify({ agentPath: invocation.agentPath, model: invocation.model, tools: invocation.tools, ...invocation.resources }) + '\\n');
 const log = (name) => fs.appendFileSync('calls', name + '\\n');
 let output;
 if (/Plan this request|Continue planning/.test(task)) {
@@ -175,6 +178,68 @@ test("resume_uses_same_pbt_run_and_validated_answers", async (t) => {
 	).toHaveLength(2);
 	expect(existsSync(join(cwd, "pinned"))).toBe(true);
 	expect(existsSync(join(cwd, "unpinned"))).toBe(false);
+});
+
+test("a paused factory run gives the resumed phase the same pinned resources", async (t) => {
+	const { cwd, input, worker, prepare } = fixture(t);
+	const planner = {
+		agentId: "planner-interactive",
+		revision: 3,
+		policyVersion: 2,
+		digest: "planner-fixture",
+		systemPrompt: "Resume with this exact planner guidance.",
+		model: "fake/pinned",
+		skills: [{ id: "pbt", digest: "installed-pbt" }],
+		tools: ["read"],
+	} as const;
+	input.options.workflow = "pbt-interactive";
+	input.options.agentProfiles = {
+		protocol: 1,
+		workflow: "pbt-interactive",
+		profiles: {
+			"planner-interactive": {
+				...planner,
+				skills: [...planner.skills],
+				tools: [...planner.tools],
+			},
+			builder: { ...planner, agentId: "builder", skills: [], tools: ["write"] },
+			tester: { ...planner, agentId: "tester", skills: [], tools: ["read"] },
+		},
+	};
+	const paused = await worker(input, 1);
+	expect(paused.status).toBe("paused");
+	if (paused.status !== "paused") throw new Error("Planner did not pause");
+	prepare();
+	expect(
+		await worker(
+			{
+				...input,
+				response: {
+					key: input.key,
+					runId: input.runId,
+					checkpointId: paused.checkpointId,
+					answers: { q1: "Option A" },
+				},
+			},
+			2,
+		),
+	).toEqual({ status: "completed" });
+	const invocations = readFileSync(join(cwd, "phase-resources.ndjson"), "utf8")
+		.trim()
+		.split("\n")
+		.map((row) => JSON.parse(row));
+	const plannerCalls = invocations.filter((call) =>
+		call.agentPath.endsWith("/planner-interactive.md"),
+	);
+	expect(plannerCalls).toHaveLength(2);
+	for (const call of plannerCalls)
+		expect(call).toMatchObject({
+			protocol: 1,
+			model: "fake/pinned",
+			tools: ["read"],
+			systemPrompt: "Resume with this exact planner guidance.",
+			skills: [{ id: "pbt", digest: "installed-pbt" }],
+		});
 });
 
 test("factory_missing_prompt_answer_never_becomes_assumption", async (t) => {

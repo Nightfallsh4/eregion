@@ -229,7 +229,7 @@ test("uncommitted_work_is_bound_without_changing_operator_checkout; review_holds
 	});
 });
 
-test("populated v14 through v17 upgrades preserve a paused decision, exact review and retained evidence", async () => {
+test("populated v14 through v18 upgrades preserve a paused decision, exact review and retained evidence", async () => {
 	await exercise(async ({ service, store, taskId }) => {
 		const packet = await service.verifyLocalTask(taskId);
 		if (!packet) throw new Error("Missing fixture review packet");
@@ -294,7 +294,7 @@ test("populated v14 through v17 upgrades preserve a paused decision, exact revie
 			threadId,
 			text: "Will my messages survive?",
 		});
-		for (const version of [14, 15, 16, 17]) {
+		for (const version of [14, 15, 16, 17, 18]) {
 			const dir = join(dirname(store.stateDir), `version-${version}`);
 			mkdirSync(dir, { mode: 0o700 });
 			const source = new Database(join(store.stateDir, "factory.sqlite"), {
@@ -309,9 +309,15 @@ test("populated v14 through v17 upgrades preserve a paused decision, exact revie
 			chmodSync(file, 0o600);
 			const fixture = new Database(file);
 			try {
-				fixture.exec(
-					"DROP TABLE preview_bundles; DROP TABLE previews; DROP TABLE project_provisions;",
-				);
+				fixture.exec(`
+          DROP TABLE factory_commands;
+          DROP TABLE agent_turn_profiles; DROP TABLE agent_revisions;
+          DROP TABLE settings_control_manifest; DROP TABLE settings_revisions; DROP TABLE settings_secrets;
+        `);
+				if (version < 18)
+					fixture.exec(
+						"DROP TABLE preview_bundles; DROP TABLE previews; DROP TABLE project_provisions;",
+					);
 				if (version < 17)
 					fixture.exec(
 						"DROP TABLE project_runtime_generation; DROP TABLE project_enrollment_revisions;",

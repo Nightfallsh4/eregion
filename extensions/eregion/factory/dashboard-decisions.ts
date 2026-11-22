@@ -16,6 +16,7 @@ import type {
 const kindLabel: Record<DecisionRequest["kind"], string> = {
 	clarification: "Clarification",
 	permission: "Permission",
+	agent_permission: "Agent capability grant",
 	improvement: "Improvement proposal",
 	canary: "Canary operation",
 	local_review: "Local review",
@@ -32,6 +33,19 @@ function renderOperation(request: DecisionRequest): string {
 			return `<p>Enqueue proposal <code>${escapeHtml(request.payload.proposalId)}</code> v${request.payload.proposalVersion} for ${escapeHtml(request.payload.targetResource)}</p>`;
 		case "canary":
 			return `<p>${canaryAction(request.payload.operation)} · ${escapeHtml(request.payload.resourceId)} · revision <code>${escapeHtml(request.payload.revision)}</code>${request.payload.digest ? ` · digest <code>${escapeHtml(request.payload.digest)}</code>` : ""}</p>`;
+		case "agent_permission": {
+			const {
+				agentId,
+				projectId,
+				tool,
+				profileRevision,
+				before,
+				after,
+				beforeTools,
+				afterTools,
+			} = request.payload;
+			return `<p>Grant <code>${escapeHtml(tool)}</code> to <strong>${escapeHtml(agentId)}</strong> in <strong>${escapeHtml(projectId)}</strong> · profile v${profileRevision}</p><p>Policy v${before.version}: ${escapeHtml(before.grants.join(", ") || "no optional tools")} → v${after.version}: ${escapeHtml(after.grants.join(", ") || "no optional tools")}</p><p>Effective tools before: <code>${escapeHtml(beforeTools.join(", ") || "none")}</code><br>Effective tools after: <code>${escapeHtml(afterTools.join(", ") || "none")}</code></p>${request.agentConfirmation ? `<p>Confirmation outcome: <strong>${escapeHtml(request.agentConfirmation.outcome)}</strong> · ${new Date(request.agentConfirmation.confirmedAt).toISOString()}</p>` : ""}`;
+		}
 		case "permission":
 			if (request.payload.operation === "design_signoff") {
 				const { previewRevision, previewDigest } = request.payload.scope;
@@ -77,7 +91,9 @@ function decisionForm(
 			: request.kind === "permission" &&
 					request.payload.operation === "design_signoff"
 				? `<p><a href="/api/requests/${encodeURIComponent(request.requestId)}/preview" target="_blank" rel="noopener noreferrer">View static preview</a></p><button name="action" value="approve">Approve this preview</button> ${deny("Reject design")} <label>Revision feedback <input name="feedback" maxlength="4096"></label> <button class="button--secondary" name="action" value="revise">Request revision</button>`
-				: `<button name="action" value="approve">${request.kind === "local_review" ? "Accept exact packet" : request.kind === "canary" ? canaryAction(request.payload.operation) : request.kind === "release" ? "Approve exact release actions" : request.kind === "improvement" ? "Approve proposal" : request.payload.operation === "add_one_retry" ? "Allow one retry" : "Allow registry access"}</button> ${deny(request.kind === "local_review" ? "Needs work" : "Deny")}`;
+				: request.kind === "agent_permission"
+					? `<input type="hidden" name="grantBinding" value="${escapeHtml(request.payload.binding)}"><button name="action" value="approve">Confirm exact grant</button> ${deny("Deny grant")}`
+					: `<button name="action" value="approve">${request.kind === "local_review" ? "Accept exact packet" : request.kind === "canary" ? canaryAction(request.payload.operation) : request.kind === "release" ? "Approve exact release actions" : request.kind === "improvement" ? "Approve proposal" : request.payload.operation === "add_one_retry" ? "Allow one retry" : "Allow registry access"}</button> ${deny(request.kind === "local_review" ? "Needs work" : "Deny")}`;
 	return `<form method="post" action="${action}"><input type="hidden" name="version" value="${request.version}"><input type="hidden" name="${destination === "task" ? "returnToTask" : "returnToInbox"}" value="yes">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}${controls}</form>`;
 }
 

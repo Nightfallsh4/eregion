@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import {
+	parseAgentCommand,
+	type AgentCommand,
+	type CommandDispatcher,
+} from "./commands.js";
 import type {
 	AuthenticatedActor,
 	DecisionRequest,
@@ -14,7 +19,11 @@ import {
 	ManagerService,
 	type TriageProposal,
 } from "./managers.js";
-import type { FactoryModelProvider } from "./model-provider.js";
+import type { FactoryModelProvider, ModelRole } from "./model-provider.js";
+import type {
+	FactoryAgentCatalog,
+	PinnedAgentProfile,
+} from "./agent-catalog.js";
 import type { ProjectRegistry } from "./projects.js";
 import type { FactoryStore } from "./store.js";
 import { record } from "./files.js";
@@ -32,6 +41,8 @@ export interface ManagementRuntimeOptions {
 	operatorId: string;
 	displaySecrets?: readonly string[];
 	managedProjects?: boolean;
+	catalog?: FactoryAgentCatalog;
+	commands?: CommandDispatcher;
 	signal?: AbortSignal;
 	now?: () => number;
 }
@@ -102,18 +113,47 @@ function validateRoute(
 export function createManagementRuntime({
 	store,
 	registry,
-	provider,
+	provider: transport,
 	operatorId,
 	displaySecrets,
 	managedProjects,
+	catalog,
+	commands,
 	signal,
 	now: clock = Date.now,
 }: ManagementRuntimeOptions) {
-	const managers = new ManagerService({
-		store,
-		registry,
-		provider: createModelBackedManagerProvider(provider, signal),
-	});
+	function profile(
+		role: ModelRole,
+		projectId: string,
+		id: string,
+	): PinnedAgentProfile | undefined {
+		const prior = store.agentTurnProfile(id);
+		if (prior || !catalog) return prior;
+		const next = catalog.resolveAgentProfile({
+			agentId: role,
+			scope: role === "project-manager" ? projectId : "portfolio",
+		});
+		store.pinAgentTurn(id, next);
+		return store.agentTurnProfile(id);
+	}
+	function redact(value: unknown): unknown {
+		if (typeof value === "string")
+			return (displaySecrets ?? []).reduce(
+				(text, secret) =>
+					secret ? text.split(secret).join("[redacted]") : text,
+				value,
+			);
+		if (Array.isArray(value)) return value.map(redact);
+		if (value && typeof value === "object")
+			return Object.fromEntries(
+				Object.entries(value).map(([name, item]) => [name, redact(item)]),
+			);
+		return value;
+	}
+	const provider: FactoryModelProvider = {
+		complete: (role, context, validate, signal, pinned) =>
+			transport.complete(role, redact(context), validate, signal, pinned),
+	};
 	const contextVersion = (projectId: string) =>
 		key(registry.project(projectId), registry.intent);
 	const triageKey = (task: Task) =>
@@ -124,6 +164,18 @@ export function createManagementRuntime({
 			"project-manager",
 			contextVersion(task.projectId),
 		);
+
+	const managers = new ManagerService({
+		store,
+		registry,
+		provider: createModelBackedManagerProvider(provider, signal, (context) =>
+			profile(
+				context.role,
+				context.task.projectId,
+				triageKey(context.task as Task),
+			),
+		),
+	});
 
 	async function turn<T>(
 		id: string,
@@ -214,6 +266,7 @@ export function createManagementRuntime({
 					},
 					(reply) => validateRoute(request, reply),
 					signal,
+					profile(role, projectId, id),
 				);
 			},
 			{ reason: fallback },
@@ -290,11 +343,72 @@ export function createManagementRuntime({
 			? registry.project(topic.projectId)
 			: undefined;
 		const revision = contextVersion(topic.projectId ?? "");
+		const actor: AuthenticatedActor = {
+			role: turn.role,
+			id:
+				turn.role === "project-manager"
+					? `project-manager:${topic.projectId}`
+					: "first-mate",
+		};
+		const nonce = key(
+			"chat-command",
+			turn.thread,
+			turn.cursor,
+			turn.version,
+			turn.role,
+		);
+		const commandScopes = topic.projectId
+			? [topic.projectId]
+			: turn.role === "first-mate"
+				? [...registry.projects.keys()].slice(0, 20)
+				: [];
+		const advertised = commandScopes
+			.flatMap((scope) => commands?.capabilities(actor, scope) ?? [])
+			.flatMap(
+				({
+					agentId,
+					scope,
+					revision,
+					policyVersion,
+					change,
+					requestGrant,
+					revokeGrant,
+				}) => [
+					...(change
+						? [
+								{
+									action: "profile.change",
+									agentId,
+									scope,
+									expectedRevision: revision,
+								},
+							]
+						: []),
+					...requestGrant.map((tool) => ({
+						action: "permission.request",
+						agentId,
+						scope,
+						tool,
+						expectedRevision: revision,
+						expectedPolicyVersion: policyVersion,
+					})),
+					...revokeGrant.map((tool) => ({
+						action: "permission.revoke",
+						agentId,
+						scope,
+						tool,
+						expectedRevision: revision,
+						expectedPolicyVersion: policyVersion,
+					})),
+				],
+			);
 		let answer:
 			| {
 					text: string;
 					proposal?: BriefProposal;
 					newProject?: NewProjectProposal;
+					command?: AgentCommand;
+					blockedCommand?: boolean;
 			  }
 			| undefined;
 		const mayDraftProject = Boolean(
@@ -311,6 +425,7 @@ export function createManagementRuntime({
 				turn.role,
 				{
 					purpose: "conversation-discussion",
+					...(advertised.length ? { agentActions: advertised } : {}),
 					messages,
 					brief,
 					...(charter
@@ -351,6 +466,9 @@ export function createManagementRuntime({
 						'Return {"text":"operator-visible reply","proposal"?:{"projectId":"enrolled ID","repoIds":["explicitly selected repo ID"],"title":"…","request":"…","acceptanceCriteria":["…"],"workflow"?:"…"}}. Ask if scope is ambiguous. Never claim that discussion starts work. Do not include reasoning or secrets.' +
 						(mayDraftProject
 							? ' For an explicitly new offline static web app, use newProject instead of proposal: {"title":"…","request":"…","goals":["…"],"acceptanceCriteria":["…"]}. Only the operator can choose the recipe and start.'
+							: "") +
+						(advertised.length
+							? ' For an explicit configuration request, return {"text":"…","command":<one exact advertised agentActions entry>}. For profile.change include a patch with systemPrompt, model or packaged skills. A grant request only prepares a decision; never approve or claim a grant is active. Do not include a nonce or actor. Otherwise omit command.'
 							: ""),
 				},
 				(raw) => {
@@ -376,19 +494,71 @@ export function createManagementRuntime({
 						mayDraftProject && !proposal && input.newProject !== undefined
 							? (record(input.newProject) as unknown as NewProjectProposal)
 							: undefined;
+					let command: AgentCommand | undefined;
+					if (input.command !== undefined) {
+						try {
+							const submitted = record(input.command);
+							if (Object.hasOwn(submitted, "nonce"))
+								throw new Error("Unexpected model nonce");
+							const candidate = parseAgentCommand({ ...submitted, nonce });
+							if (
+								advertised.some((entry) =>
+									Object.entries(entry).every(
+										([name, value]) =>
+											(candidate as unknown as Record<string, unknown>)[
+												name
+											] === value,
+									),
+								)
+							)
+								command = candidate;
+						} catch {
+							/* Reject malformed actions without interpreting them as commands. */
+						}
+					}
 					return {
 						text: chatText(input.text, 4096, displaySecrets),
-						proposal,
-						newProject,
+						proposal: input.command === undefined ? proposal : undefined,
+						newProject: input.command === undefined ? newProject : undefined,
+						command,
+						blockedCommand: input.command !== undefined && !command,
 					};
 				},
 				signal,
+				profile(
+					turn.role,
+					topic.projectId ?? "",
+					key("chat", turn.thread, turn.cursor, turn.version, turn.role),
+				),
 			);
 			if (
 				!signal?.aborted &&
 				contextVersion(topic.projectId ?? "") === revision
 			)
-				store.conversations.settleTurn(claim, clock(), answer, displaySecrets);
+				store.conversations.settleTurn(
+					claim,
+					clock(),
+					answer,
+					displaySecrets,
+					() => {
+						if (answer?.blockedCommand)
+							return "Blocked: command was not advertised for this agent and scope.";
+						if (!answer?.command || !commands) return "";
+						const result = commands.applyCommand(actor, answer.command);
+						switch (result.status) {
+							case "pending":
+								return `Pending authenticated operator confirmation in Decisions (${result.decisionId}). No capability was granted.`;
+							case "applied":
+								return `Applied revision ${result.revision ?? result.policyVersion}.`;
+							case "fencing":
+								return "Revocation is fencing affected workers; confirmation of exit is pending.";
+							case "blocked":
+								return `Blocked: ${result.reason}`;
+							case "staged":
+								return "Staged; active settings unchanged.";
+						}
+					},
+				);
 		} catch {
 			if (!signal?.aborted) store.conversations.settleTurn(claim, clock());
 		}
@@ -491,6 +661,7 @@ export function createManagementRuntime({
 										: null;
 								},
 								signal,
+								profile(role, charter.id, retryKey(role)),
 							),
 						null,
 						(reason, at) => {
@@ -553,6 +724,7 @@ export function createManagementRuntime({
 									return { projectId, reason: text(value.reason) };
 								},
 								signal,
+								profile("first-mate", "", id),
 							),
 						null,
 					),

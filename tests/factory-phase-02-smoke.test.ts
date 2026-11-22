@@ -1,14 +1,31 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { Database } from "bun:sqlite";
+import type { AgentEffectiveProfile } from "../extensions/eregion/factory/agent-catalog.js";
+import type { SettingsView } from "../extensions/eregion/factory/settings-service.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ThreadPage } from "../extensions/eregion/factory/contracts.js";
+import type {
+	FactoryJob,
+	ThreadPage,
+} from "../extensions/eregion/factory/contracts.js";
 import type { DashboardSnapshot } from "../extensions/eregion/factory/dashboard.js";
-import { FactoryStore } from "../extensions/eregion/factory/store.js";
 import { openFixtureFirefox } from "./fixtures/factory-dashboard-ui/firefox.js";
 
 const image = process.env.EREGION_FACTORY_SMOKE_IMAGE;
 const firefox = process.env.EREGION_FACTORY_SMOKE_BROWSER;
+const baselineCli = process.env.EREGION_FACTORY_PHASE03_BASELINE_CLI;
+const keepUpgradeFixture =
+	process.env.EREGION_FACTORY_KEEP_UPGRADE_FIXTURE === "1";
+const coordinator = "extensions/eregion/factory/cli.ts";
+const pmGuidance = "Fixture-specific Studio guidance for new manager turns.";
 const secret = "disposable-phase-02-only";
 function git(cwd: string, ...args: string[]) {
 	const result = Bun.spawnSync(["git", ...args], { cwd });
@@ -28,7 +45,9 @@ async function wait<T>(
 }
 
 test.skipIf(!image || !firefox)(
-	"Phase 02 managed project goes from chat to unattended exact preview (real rootless Podman, Worktrunk and Firefox)",
+	baselineCli
+		? "Phase 03 migrates populated Phase 02 state and verifies settings and browser delegation"
+		: "Phase 02 managed project goes from chat to unattended exact preview (real rootless Podman, Worktrunk and Firefox)",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "factory-phase-02-smoke-"));
 		const stateDir = join(root, "state"),
@@ -38,6 +57,7 @@ test.skipIf(!image || !firefox)(
 			managedRoot = join(root, "managed");
 		const profile = join(root, "firefox");
 		let logs = "";
+		let sawNewManagerPrompt = false;
 		const model = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -46,8 +66,44 @@ test.skipIf(!image || !firefox)(
 					messages: { content: string }[];
 				};
 				const context = JSON.parse(value.messages[1].content);
-				const result =
-					context.purpose === "conversation-discussion"
+				const last = context.messages?.at(-1)?.text;
+				if (
+					last === "Check the new Studio guidance" &&
+					value.messages[0].content.includes(pmGuidance)
+				)
+					sawNewManagerPrompt = true;
+				const agentAction =
+					last === "Edit the Studio manager prompt"
+						? "profile.change"
+						: last?.startsWith("Prepare a Studio grep grant")
+							? "permission.request"
+							: undefined;
+				const command =
+					agentAction &&
+					context.agentActions?.find(
+						(entry: {
+							action: string;
+							agentId: string;
+							scope: string;
+							tool?: string;
+						}) =>
+							entry.scope === "studio" &&
+							entry.action === agentAction &&
+							(agentAction === "profile.change"
+								? entry.agentId === "project-manager"
+								: entry.agentId === "builder" && entry.tool === "grep"),
+					);
+				const result = command
+					? {
+							text: "Prepared the scoped request.",
+							command: {
+								...command,
+								...(agentAction === "profile.change"
+									? { patch: { systemPrompt: pmGuidance } }
+									: {}),
+							},
+						}
+					: context.purpose === "conversation-discussion"
 						? {
 								text: "Discussion does not start work.",
 								...(context.messages.at(-1).text === "Draft a new static site"
@@ -73,15 +129,9 @@ test.skipIf(!image || !firefox)(
 		let browser: Awaited<ReturnType<typeof openFixtureFirefox>> | undefined;
 		let origin = "",
 			cookie = "";
-		function launch() {
+		function launch(entry = coordinator) {
 			const run = Bun.spawn(
-				[
-					process.execPath,
-					"extensions/eregion/factory/cli.ts",
-					"serve",
-					"--config",
-					config,
-				],
+				[process.execPath, entry, "serve", "--config", config],
 				{ stdout: "pipe", stderr: "pipe" },
 			);
 			let out = "";
@@ -138,7 +188,7 @@ test.skipIf(!image || !firefox)(
 		const topic = (title: string) =>
 			submit<{ threadId: string }>("/api/chat/topics", {
 				title,
-				submissionId: `topic-${title}`,
+				submissionId: `topic-${title.replaceAll(/\s+/g, "-")}`,
 			});
 		try {
 			for (const directory of [clonePath, workspaceRoot, managedRoot, profile])
@@ -213,7 +263,7 @@ test.skipIf(!image || !firefox)(
 				}),
 				{ mode: 0o600 },
 			);
-			child = launch();
+			child = launch(baselineCli ?? coordinator);
 			await child.signIn();
 			const existing = (await topic("existing")).threadId;
 			await submit("/api/chat/briefs", {
@@ -279,12 +329,20 @@ test.skipIf(!image || !firefox)(
 			});
 			await signIn.close();
 			const both = await wait("both real workers running", async () => {
-				const store = FactoryStore.open(stateDir);
+				const db = new Database(join(stateDir, "factory.sqlite"), {
+					readonly: true,
+				});
 				try {
-					const rows = store.jobs("running").filter((j) => j.workerStartedAt);
+					const rows = db
+						.query<{ body: string }, []>(
+							"SELECT body FROM jobs WHERE state='running'",
+						)
+						.all()
+						.map(({ body }) => JSON.parse(body) as FactoryJob)
+						.filter((j) => j.workerStartedAt);
 					return rows.length === 2 ? rows : undefined;
 				} finally {
-					store.close();
+					db.close();
 				}
 			});
 			for (const row of both)
@@ -352,7 +410,22 @@ test.skipIf(!image || !firefox)(
 			const before = await tab.evaluate<string>("location.origin");
 			await tab.close();
 			await reviewTab.close();
+			const ownerPacket = (await task(existingTask)).packet?.packetId;
 			await child.stop();
+			if (baselineCli) {
+				const db = new Database(join(stateDir, "factory.sqlite"), {
+					readonly: true,
+				});
+				try {
+					expect(db.query("PRAGMA user_version").get()).toEqual({
+						user_version: 18,
+					});
+				} finally {
+					db.close();
+				}
+				cpSync(stateDir, join(root, "pre-phase03-state"), { recursive: true });
+				cpSync(config, join(root, "pre-phase03-config.json"));
+			}
 			child = launch();
 			await child.signIn();
 			expect(
@@ -369,26 +442,205 @@ test.skipIf(!image || !firefox)(
 				await restored.evaluate(`document.querySelector('h1').textContent`),
 			).toBe("Verified studio");
 			await restored.close();
+			if (baselineCli) {
+				expect((await task(existingTask)).packet?.packetId).toBe(ownerPacket);
+				expect(
+					(await json<{ tasks: unknown[] }>("/api/portfolio")).tasks,
+				).toHaveLength(2);
+				const active = await json<SettingsView>("/api/settings");
+				expect(active.enrollments).toContainEqual({
+					projectId: "studio",
+					repoId: "web",
+					revision: 1,
+				});
+				const configuration = (await topic("Phase 03 configuration")).threadId;
+				const ui = await browser.tab(`${origin}/chat?thread=${configuration}`);
+				await ui.evaluate(
+					`document.querySelector('input[name="secret"]').value=${JSON.stringify(secret)}; document.querySelector('form').requestSubmit(); true`,
+				);
+				await wait("migrated browser signed in", async () =>
+					(await ui.evaluate(`Boolean(document.querySelector('.primary-nav'))`))
+						? true
+						: undefined,
+				);
+				const chat = async (id: string, message: string, match: string) => {
+					const before =
+						(await json<ThreadPage>(`/api/chat/threads/${id}`)).items.at(-1)
+							?.cursor ?? 0;
+					await ui.navigate(`${origin}/chat?thread=${id}`);
+					await ui.evaluate(
+						`const form=document.querySelector('form[action="/api/chat/messages"]'); form.elements.text.value=${JSON.stringify(message)}; form.requestSubmit(); true`,
+					);
+					return wait(match, async () => {
+						const page = await json<ThreadPage>(`/api/chat/threads/${id}`);
+						return page.items.find(
+							(item) => item.cursor > before && item.text.includes(match),
+						);
+					});
+				};
+				await chat(
+					configuration,
+					"Edit the Studio manager prompt",
+					"Applied revision 2",
+				);
+				await chat(
+					threadId,
+					"Check the new Studio guidance",
+					"Discussion does not start work.",
+				);
+				expect(sawNewManagerPrompt).toBe(true);
+				const settingsPage = () => json<SettingsView>("/api/settings");
+				const agentView = () =>
+					json<{ profiles: AgentEffectiveProfile[] }>(
+						"/api/agents?project=studio",
+					);
+				const builder = async () =>
+					(await agentView()).profiles.find((p) => p.agentId === "builder");
+				expect(
+					(await agentView()).profiles.find(
+						(p) => p.agentId === "project-manager",
+					),
+				).toMatchObject({ revision: 2 });
+				const requestGrant = async (label: string) => {
+					const reply = await chat(
+						configuration,
+						`Prepare a Studio grep grant: ${label}`,
+						"Pending authenticated operator confirmation",
+					);
+					const id = /Decisions \(([a-f0-9-]+)\)/.exec(reply.text)?.[1];
+					if (!id) throw new Error("No browser grant request ID");
+					return id;
+				};
+				const decision = async (id: string, action: "approve" | "deny") => {
+					await ui.navigate(`${origin}/decisions#request-${id}`);
+					await ui.evaluate(
+						`document.querySelector('#request-${id} button[value="${action}"]').click(); true`,
+					);
+					return wait("permission audit", async () => {
+						const data = await json<{
+							requests: {
+								requestId: string;
+								agentConfirmation?: { outcome: string };
+							}[];
+						}>("/api/requests");
+						return data.requests.find((r) => r.requestId === id)
+							?.agentConfirmation?.outcome;
+					});
+				};
+				const grantId = await requestGrant("approve");
+				expect((await builder())?.tools).not.toContain("grep");
+				expect(await decision(grantId, "approve")).toBe("approved");
+				expect((await builder())?.tools).toContain("grep");
+				const next = (await topic("fence-worker")).threadId;
+				await submit("/api/chat/briefs", {
+					threadId: next,
+					expectedVersion: 0,
+					submissionId: "fence-brief",
+					proposal: {
+						projectId: "studio",
+						repoIds: ["web"],
+						title: "Prove pinned tool",
+						request: "Barrier: verify profile grant",
+						acceptanceCriteria: ["Observe worker fencing"],
+						workflow: "b",
+					},
+				});
+				const pending = await submit<{ taskId: string }>("/api/chat/start", {
+					threadId: next,
+					briefVersion: 1,
+					submissionId: "fence-start",
+				});
+				await wait("grant-pinned worker reaches its barrier", async () => {
+					const current = await task(pending.taskId);
+					return current.jobs?.some((job) => job.workerStartedAt) &&
+						current.state === "running"
+						? true
+						: undefined;
+				});
+				await ui.navigate(`${origin}/agents?project=studio`);
+				await ui.evaluate(
+					`document.querySelector('[data-live-key="agent-builder"] form:has(input[value="permission.revoke"]):has(input[name="tool"][value="grep"]) button').click(); true`,
+				);
+				await wait("revocation fenced the worker", async () =>
+					(await task(pending.taskId)).jobs?.some(
+						(job) => job.state === "cancelled",
+					)
+						? true
+						: undefined,
+				);
+				expect((await builder())?.tools).not.toContain("grep");
+				const denied = await requestGrant("deny");
+				expect(await decision(denied, "deny")).toBe("denied");
+				const stale = await requestGrant("stale");
+				await ui.navigate(`${origin}/agents?project=studio`);
+				await ui.evaluate(
+					`const form=document.querySelector('[data-live-key="agent-builder"] form:has(textarea)'); form.elements.systemPrompt.value='Changed target after request'; form.requestSubmit(); true`,
+				);
+				await wait("target profile changed", async () =>
+					(await builder())?.revision === 2 ? true : undefined,
+				);
+				expect(await decision(stale, "approve")).toBe("stale");
+				expect((await builder())?.tools).not.toContain("grep");
+				await ui.navigate(`${origin}/settings`);
+				await ui.evaluate(
+					`const form=document.querySelector('[data-live-key="setting-stateDir"] form'); form.elements.value.value=${JSON.stringify(join(root, "future-state"))}; form.requestSubmit(); true`,
+				);
+				const staged = await wait(
+					"supervisor change staged",
+					async () => (await settingsPage()).serviceChange,
+				);
+				expect(staged).toMatchObject({
+					applyMode: "supervisor",
+					expectedActiveRevision: active.revision,
+				});
+				expect(
+					(await settingsPage()).entries.find((row) => row.key === "stateDir")
+						?.value,
+				).toBe(stateDir);
+				await ui.navigate(`${origin}/settings`);
+				await ui.evaluate(
+					`const form=document.querySelector('[data-live-key="setting-localProjects.previewIdleMs"] form'); form.elements.value.value='7000'; form.requestSubmit(); true`,
+				);
+				await wait("live preview setting recorded", async () =>
+					(await settingsPage()).entries.find(
+						(row) => row.key === "localProjects.previewIdleMs",
+					)?.value === 7000
+						? true
+						: undefined,
+				);
+				const liveExpiry = await submit<{ expiresAt: number }>(
+					`${path}/open`,
+					input,
+				);
+				expect(liveExpiry.expiresAt - Date.now()).toBeLessThan(8000);
+				await ui.close();
+			}
 			const job = both.find((j) => j.key.projectId === "studio");
 			if (!job?.workspace) throw new Error("Missing managed worktree");
-			writeFileSync(
-				join(job.workspace.path, "public", "index.html"),
-				"<!doctype html><h1>Unverified edit</h1>",
-			);
-			expect((await post(`${path}/open`, input)).status).toBe(409);
-			const response = await fetch(
-				`${origin}/tasks/${project}?packet=${packet.packetId}`,
-				{ headers: { cookie } },
-			);
-			expect(await response.text()).toContain("(stale)");
+			const index = join(job.workspace.path, "public", "index.html");
+			const verified = readFileSync(index);
+			try {
+				writeFileSync(index, "<!doctype html><h1>Unverified edit</h1>");
+				expect((await post(`${path}/open`, input)).status).toBe(409);
+				const response = await fetch(
+					`${origin}/tasks/${project}?packet=${packet.packetId}`,
+					{ headers: { cookie } },
+				);
+				expect(await response.text()).toContain("(stale)");
+			} finally {
+				writeFileSync(index, verified);
+			}
 			expect(git(join(managedRoot, "studio", "repo"), "remote")).toBe("");
 		} catch (error) {
+			await child?.stop();
 			throw new Error(`${String(error)}\n${logs}`, { cause: error });
 		} finally {
 			await browser?.close();
 			await child?.stop();
 			model.stop(true);
-			rmSync(root, { recursive: true, force: true });
+			if (keepUpgradeFixture && baselineCli)
+				console.log(`Retained private upgrade fixture at ${root}`);
+			else rmSync(root, { recursive: true, force: true });
 		}
 	},
 	180_000,
