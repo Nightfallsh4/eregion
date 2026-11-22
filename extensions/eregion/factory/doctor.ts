@@ -1,16 +1,14 @@
 import { closeSync, constants, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { Database, constants as sqlite } from "bun:sqlite";
 import {
 	legacySettingsFingerprint,
 	readPrivateSettingsDocument,
 	type SettingsManifest,
-	type StoredSettingsRevision,
 } from "./settings-service.js";
 import type { FactoryConfig } from "./cli.js";
 import { inspectOwnerResource } from "./resource-overlays.js";
-import { assertPrivate, FACTORY_SCHEMA } from "./store.js";
+import { assertPrivate, FACTORY_SCHEMA, FactoryStore } from "./store.js";
+import { FactoryMaintenance } from "./maintenance.js";
 import {
 	execCommand,
 	gitEnvironment,
@@ -67,52 +65,32 @@ type SettingsDiagnostic = {
 	activeRevision?: number;
 	legacyConflict?: boolean;
 	serviceChange?: SettingsManifest["serviceChange"];
+	maintenance?: {
+		mode: "normal" | "draining" | "frozen";
+		operationId?: string;
+		blockers: string[];
+	};
 	reason?: string;
 };
 export function inspectSettingsForDoctor(
 	stateDir: string,
 	legacy: Record<string, unknown>,
 ): { report: SettingsDiagnostic; document?: Record<string, unknown> } {
-	const state = database(stateDir);
-	if (!state.supported)
-		return {
-			report: { status: "unavailable", reason: "Unsupported state schema" },
-		};
-	if (state.schema < 19) return { report: { status: "legacy" } };
-	const path = join(stateDir, "factory.sqlite");
-	let db: Database | undefined;
+	let store: FactoryStore | undefined;
 	try {
-		// Immutable mode never creates SQLite sidecars. A live WAL is only read
-		// when the writer already owns both private sidecars.
-		if (state.walPending) {
-			assertPrivate(`${path}-wal`, "file");
-			assertPrivate(`${path}-shm`, "file");
-			db = new Database(path, { readonly: true });
-		} else
-			db = new Database(
-				`${pathToFileURL(path).href}?immutable=1`,
-				sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI,
-			);
-		const row = db
-			.query<{ body: string }, []>(
-				"SELECT body FROM settings_control_manifest WHERE id=1",
-			)
-			.get();
-		if (!row) return { report: { status: "legacy" } };
-		const manifest = JSON.parse(row.body) as SettingsManifest;
+		store = FactoryStore.readOnly(stateDir);
+		if (!store || store.schemaVersion() < 19)
+			return { report: { status: "legacy" } };
+		const manifest = store.settingsManifest();
+		if (!manifest) return { report: { status: "legacy" } };
 		if (manifest.version !== 1)
 			throw new Error("Unsupported settings manifest");
-		const revision = db
-			.query<{ body: string }, [number]>(
-				"SELECT body FROM settings_revisions WHERE revision=?",
-			)
-			.get(manifest.activeRevision);
-		const stored =
-			revision && (JSON.parse(revision.body) as StoredSettingsRevision);
+		const stored = store.settingsRevision(manifest.activeRevision);
 		if (!stored?.config) throw new Error("Missing active settings revision");
-		const secret = db.query<{ value: string }, [string]>(
-			"SELECT value FROM settings_secrets WHERE reference=?",
-		);
+		const maintenanceStatus =
+			store.schemaVersion() >= 22
+				? new FactoryMaintenance(store).status()
+				: undefined;
 		return {
 			report: {
 				status: "managed",
@@ -120,10 +98,10 @@ export function inspectSettingsForDoctor(
 				legacyConflict:
 					manifest.importMarker !== legacySettingsFingerprint(legacy),
 				serviceChange: manifest.serviceChange,
+				maintenance: maintenanceStatus,
 			},
-			document: readPrivateSettingsDocument(
-				stored.config,
-				(reference) => secret.get(reference)?.value,
+			document: readPrivateSettingsDocument(stored.config, (reference) =>
+				store?.settingsSecret(reference),
 			),
 		};
 	} catch {
@@ -135,7 +113,7 @@ export function inspectSettingsForDoctor(
 			},
 		};
 	} finally {
-		db?.close();
+		store?.close();
 	}
 }
 

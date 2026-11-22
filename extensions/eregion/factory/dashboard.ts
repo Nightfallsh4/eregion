@@ -65,8 +65,14 @@ import {
 	type OperatorOperation,
 } from "./commands.js";
 import type { FactorySettingsService } from "./settings-service.js";
+import {
+	MutationWithheldError,
+	type FactoryMaintenance,
+} from "./maintenance.js";
 import type { FactoryAgentCatalog } from "./agent-catalog.js";
 import { createDashboardSettings } from "./dashboard-settings.js";
+import { createDashboardSchedules } from "./dashboard-schedules.js";
+import type { ServiceStatus } from "./service-control.js";
 import { createDashboardAgents } from "./dashboard-agents.js";
 import type {
 	PreviewBroker,
@@ -182,6 +188,7 @@ export type DashboardFeature = (
 export interface DashboardServices {
 	secret: string;
 	features?: DashboardFeature[];
+	maintenance?: FactoryMaintenance;
 	confirmAgentPermission?: (input: {
 		requestId: string;
 		version: number;
@@ -229,6 +236,9 @@ export function createFactoryDashboard(options: {
 	registry?: ProjectRegistry;
 	chatCommands?: ChatCommands;
 	settings?: FactorySettingsService;
+	maintenance?: FactoryMaintenance;
+	serviceStatus?: () => ServiceStatus;
+	applyServiceSettings?: (revision: number, staged: number) => unknown;
 	agentCatalog?: FactoryAgentCatalog;
 	dispatcher?: CommandDispatcher;
 	previews?: PreviewBroker;
@@ -258,6 +268,16 @@ export function createFactoryDashboard(options: {
 	} = options;
 	const cursor = () => store.eventCursor();
 	const features: DashboardFeature[] = [];
+	if (actor.role === "operator" && (dispatcher || options.serviceStatus))
+		features.push(
+			createDashboardSchedules({
+				actor,
+				dispatcher,
+				status: options.serviceStatus,
+				apply: options.applyServiceSettings,
+				cursor,
+			}),
+		);
 	if (options.settings && dispatcher)
 		features.push(
 			createDashboardSettings({
@@ -358,6 +378,7 @@ export function createFactoryDashboard(options: {
 			allowsScope,
 			secrets: [options.secret],
 		}),
+		maintenance: options.maintenance,
 		currentCursor: () => store.eventCursor(),
 		actorId: actor.role === "operator" ? actor.id : undefined,
 		exactPacket: (taskId, packetId) => {
@@ -1070,6 +1091,7 @@ export function createDashboardHandler(
 			url.pathname === "/decisions" ||
 			url.pathname === "/operations" ||
 			url.pathname === "/settings" ||
+			url.pathname === "/schedules" ||
 			url.pathname === "/agents" ||
 			url.pathname === "/chat" ||
 			url.pathname.startsWith("/tasks/");
@@ -1077,6 +1099,28 @@ export function createDashboardHandler(
 			if (dashboardPage && request.method === "GET") return signInPage();
 			return new Response("Unauthorized", { status: 401 });
 		}
+		const handle = async () =>
+			handleAuthenticated(request, url, form, dashboardPage);
+		try {
+			return services.maintenance &&
+				request.method !== "GET" &&
+				request.method !== "HEAD"
+				? await services.maintenance.mutate("dashboard", handle)
+				: await handle();
+		} catch (error) {
+			if (!(error instanceof MutationWithheldError)) throw error;
+			return new Response(error.message, {
+				status: 503,
+				headers: { "Retry-After": "5", "cache-control": "no-store" },
+			});
+		}
+	};
+	async function handleAuthenticated(
+		request: Request,
+		url: URL,
+		form: boolean,
+		dashboardPage: boolean,
+	): Promise<Response> {
 		for (const feature of services.features ?? []) {
 			const response = await feature(request, url, { form, json, redirect });
 			if (response) return response;
@@ -1560,5 +1604,5 @@ export function createDashboardHandler(
 			});
 		}
 		return new Response("Not found", { status: 404 });
-	};
+	}
 }

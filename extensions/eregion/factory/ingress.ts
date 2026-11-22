@@ -49,6 +49,7 @@ export function createIngressHandler(
 	sources: SourceRegistry,
 	intake: IntakeService,
 	clock: () => number = Date.now,
+	admit: () => void = () => {},
 ): (request: Request) => Promise<Response> {
 	return async (request) => {
 		const path = /^\/hooks\/([a-zA-Z0-9_-]{1,100})$/.exec(
@@ -128,6 +129,9 @@ export function createIngressHandler(
 				? normalizeSupportMessage(delivery)
 				: normalizeMonitoringAlert(delivery);
 		try {
+			// A withheld delivery remains unacknowledged so the source may retry after
+			// the supervisor resumes; it is never recorded as accepted while frozen.
+			admit();
 			// GitHub signs the issue's creation time, not a separate delivery time.
 			if (
 				!event ||
@@ -164,12 +168,13 @@ export function startIngress(
 	sources: SourceRegistry,
 	intake: IntakeService,
 	port: number,
+	admit: () => void = () => {},
 ): ReturnType<typeof Bun.serve> {
 	return Bun.serve({
 		hostname: "127.0.0.1",
 		port,
 		maxRequestBodySize: MAX_HOOK_BYTES,
 		idleTimeout: 10,
-		fetch: createIngressHandler(sources, intake),
+		fetch: createIngressHandler(sources, intake, Date.now, admit),
 	});
 }

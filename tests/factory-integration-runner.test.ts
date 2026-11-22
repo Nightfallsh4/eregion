@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { createIntegrationRunner } from "../extensions/eregion/factory/integration-runner.js";
+import {
+	confirmedIntegrationExit,
+	createIntegrationRunner,
+} from "../extensions/eregion/factory/integration-runner.js";
 
 // A fast Podman process can stop before conmon finishes publishing the exit code.
 test("a verification exit is read only after Podman settles its stopped status", async () => {
@@ -8,6 +11,7 @@ test("a verification exit is read only after Podman settles its stopped status",
 		attempt = "fixture";
 	const executable = "/opt/eregion/factory-agent/bin/check";
 	let inspections = 0;
+	const timeline: string[] = [];
 	const run = createIntegrationRunner(
 		{ runner: "/usr/bin/podman", image },
 		"/tmp",
@@ -42,7 +46,13 @@ test("a verification exit is read only after Podman settles its stopped status",
 				]);
 			}
 			if (args[0] === "logs") return "Confirmed";
+			if (args[0] === "start" || args[0] === "rm") timeline.push(args[0]);
 			return "";
+		},
+		false,
+		{
+			starting: (id) => timeline.push(`lease:${id}`),
+			exited: (id) => timeline.push(`exit:${id}`),
 		},
 	);
 	const recipe = {
@@ -59,4 +69,43 @@ test("a verification exit is read only after Podman settles its stopped status",
 		logs: "Confirmed",
 	});
 	expect(inspections).toBe(3);
+	expect(timeline).toEqual(["lease:fixture", "start", "exit:fixture", "rm"]);
+});
+
+test("maintenance only settles an interrupted integration after a matching exit receipt", async () => {
+	const profile = {
+		runner: "/usr/bin/podman",
+		image: `sha256:${"a".repeat(64)}`,
+	};
+	const exited = {
+		Name: "eregion-verification-attempt",
+		Config: { Labels: { "org.eregion.verification": "attempt" } },
+		State: { Status: "exited", Running: false, ExitCode: 1 },
+	};
+	for (const [response, confirmed] of [
+		[[], false],
+		[[{ ...exited, Name: "other" }], false],
+		[
+			[
+				{
+					...exited,
+					State: { Status: "stopped", Running: false, ExitCode: 0 },
+				},
+			],
+			false,
+		],
+		[[exited], true],
+	] as const) {
+		expect(
+			await confirmedIntegrationExit(
+				profile,
+				"/tmp",
+				"attempt",
+				async (_command, args) => {
+					expect(args).toEqual(["container", "inspect", exited.Name]);
+					return JSON.stringify(response);
+				},
+			),
+		).toBe(confirmed);
+	}
 });

@@ -3,6 +3,8 @@ import {
 	parseAgentCommand,
 	type AgentCommand,
 	type CommandDispatcher,
+	parseScheduleCommand,
+	type ScheduleCommand,
 } from "./commands.js";
 import type {
 	AuthenticatedActor,
@@ -402,12 +404,25 @@ export function createManagementRuntime({
 					})),
 				],
 			);
+		const scheduleProjects =
+			turn.role === "first-mate"
+				? commandScopes.filter((project) =>
+						commands?.canSchedule(actor, project),
+					)
+				: [];
+		const scheduleViews = scheduleProjects.length
+			? (commands?.scheduleViews(actor) ?? [])
+					.filter((row) =>
+						scheduleProjects.includes(row.taskTemplate.projectId),
+					)
+					.slice(0, 20)
+			: [];
 		let answer:
 			| {
 					text: string;
 					proposal?: BriefProposal;
 					newProject?: NewProjectProposal;
-					command?: AgentCommand;
+					command?: AgentCommand | ScheduleCommand;
 					blockedCommand?: boolean;
 			  }
 			| undefined;
@@ -426,6 +441,28 @@ export function createManagementRuntime({
 				{
 					purpose: "conversation-discussion",
 					...(advertised.length ? { agentActions: advertised } : {}),
+					...(scheduleProjects.length
+						? {
+								scheduleActions: {
+									projectIds: scheduleProjects,
+									schedules: scheduleViews.map((row) => ({
+										scheduleId: row.scheduleId,
+										expectedVersion: row.version,
+										projectId: row.taskTemplate.projectId,
+										title: chatText(
+											row.taskTemplate.title,
+											256,
+											displaySecrets,
+										),
+										cron: row.cron,
+										nextUtc: row.nextUtc,
+										paused: row.paused,
+										archived: row.archived,
+										blocked: row.blocked,
+									})),
+								},
+							}
+						: {}),
 					messages,
 					brief,
 					...(charter
@@ -469,6 +506,9 @@ export function createManagementRuntime({
 							: "") +
 						(advertised.length
 							? ' For an explicit configuration request, return {"text":"…","command":<one exact advertised agentActions entry>}. For profile.change include a patch with systemPrompt, model or packaged skills. A grant request only prepares a decision; never approve or claim a grant is active. Do not include a nonce or actor. Otherwise omit command.'
+							: "") +
+						(scheduleProjects.length
+							? ' Only on an explicit operator instruction to schedule ordinary work, return command {"action":"schedule.save","cron":"five numeric UTC fields","taskTemplate":{"projectId":"delegated project","repoIds":["one enrolled repo"],"title":"…","request":"ordinary task brief","workflow"?:"enrolled workflow"}}. To edit include scheduleId and expectedVersion from scheduleActions. For explicit pause, resume or archive use schedule.pause with boolean paused, or schedule.archive, plus scheduleId and expectedVersion. Do not include actor, submissionId, nonce, credentials, or a grant. If details or consent are unclear, ask before issuing a command.'
 							: ""),
 				},
 				(raw) => {
@@ -494,24 +534,68 @@ export function createManagementRuntime({
 						mayDraftProject && !proposal && input.newProject !== undefined
 							? (record(input.newProject) as unknown as NewProjectProposal)
 							: undefined;
-					let command: AgentCommand | undefined;
+					let command: AgentCommand | ScheduleCommand | undefined;
 					if (input.command !== undefined) {
 						try {
 							const submitted = record(input.command);
 							if (Object.hasOwn(submitted, "nonce"))
 								throw new Error("Unexpected model nonce");
-							const candidate = parseAgentCommand({ ...submitted, nonce });
 							if (
-								advertised.some((entry) =>
-									Object.entries(entry).every(
-										([name, value]) =>
-											(candidate as unknown as Record<string, unknown>)[
-												name
-											] === value,
-									),
+								typeof submitted.action === "string" &&
+								submitted.action.startsWith("schedule.")
+							) {
+								if (
+									!scheduleProjects.length ||
+									Object.hasOwn(submitted, "submissionId")
 								)
-							)
-								command = candidate;
+									throw new Error("Schedule was not advertised");
+								const action = parseScheduleCommand(
+									submitted.action === "schedule.save"
+										? { ...submitted, submissionId: nonce }
+										: submitted,
+								);
+								const prior =
+									action.scheduleId === undefined
+										? undefined
+										: scheduleViews.find(
+												(row) =>
+													row.scheduleId === action.scheduleId &&
+													row.version === action.expectedVersion &&
+													!row.archived,
+											);
+								if (action.scheduleId !== undefined && !prior)
+									throw new Error("Schedule version not advertised");
+								if (action.action === "schedule.save") {
+									if (!scheduleProjects.includes(action.taskTemplate.projectId))
+										throw new Error("Project not advertised");
+									for (const value of [
+										action.taskTemplate.title,
+										action.taskTemplate.request,
+									])
+										if (
+											typeof value === "string" &&
+											displaySecrets?.some(
+												(secret) =>
+													secret.length >= 8 && value.includes(secret),
+											)
+										)
+											throw new Error("Credential in schedule brief");
+								}
+								command = action;
+							} else {
+								const candidate = parseAgentCommand({ ...submitted, nonce });
+								if (
+									advertised.some((entry) =>
+										Object.entries(entry).every(
+											([name, value]) =>
+												(candidate as unknown as Record<string, unknown>)[
+													name
+												] === value,
+										),
+									)
+								)
+									command = candidate;
+							}
 						} catch {
 							/* Reject malformed actions without interpreting them as commands. */
 						}
@@ -549,7 +633,9 @@ export function createManagementRuntime({
 							case "pending":
 								return `Pending authenticated operator confirmation in Decisions (${result.decisionId}). No capability was granted.`;
 							case "applied":
-								return `Applied revision ${result.revision ?? result.policyVersion}.`;
+								return result.schedule
+									? `Schedule ${result.schedule.scheduleId} saved at version ${result.schedule.version} (${result.schedule.archived ? "archived" : result.schedule.paused ? "paused" : "enabled"}); times are UTC. No release or capability was approved.`
+									: `Applied revision ${result.revision ?? result.policyVersion}.`;
 							case "fencing":
 								return "Revocation is fencing affected workers; confirmation of exit is pending.";
 							case "blocked":

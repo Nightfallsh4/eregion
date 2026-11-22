@@ -1,7 +1,8 @@
-import { Database } from "bun:sqlite";
+import { Database, constants as sqlite } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { RUNS_DIR } from "../one-for-all/constants.js";
 import {
 	type AuthenticatedActor,
@@ -76,9 +77,18 @@ import type {
 	StoredSettingsRevision,
 } from "./settings-service.js";
 
-export const FACTORY_SCHEMA = 21;
+import type { Schedule, OccurrenceResult } from "./schedules.js";
+
+export const FACTORY_SCHEMA = 23;
+const scheduleMigration = `
+ CREATE TABLE schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+ CREATE TABLE schedule_occurrences (schedule TEXT NOT NULL, minute TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(schedule,minute));
+`;
 const delegationMigration = `
  CREATE TABLE factory_commands (actor TEXT NOT NULL, nonce TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(actor,nonce));
+`;
+const maintenanceMigration = `
+ CREATE TABLE maintenance_control (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
 `;
 const agentMigration = `
  CREATE TABLE agent_revisions (kind TEXT NOT NULL, identity TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind,identity,revision));
@@ -476,6 +486,10 @@ export class FactoryStore {
 					db.exec(`${agentMigration} PRAGMA user_version=20;`);
 				if (user_version < 21)
 					db.exec(`${delegationMigration} PRAGMA user_version=21;`);
+				if (user_version < 22)
+					db.exec(`${maintenanceMigration} PRAGMA user_version=22;`);
+				if (user_version < 23)
+					db.exec(`${scheduleMigration} PRAGMA user_version=23;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -484,6 +498,72 @@ export class FactoryStore {
 		}
 	}
 
+	static readOnly(stateDir: string): FactoryStore | undefined {
+		const dir = resolve(stateDir),
+			path = join(dir, "factory.sqlite");
+		const exists = (file: string, kind: "file" | "directory") => {
+			try {
+				assertPrivate(file, kind);
+				return true;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+				throw error;
+			}
+		};
+		if (!exists(dir, "directory") || !exists(path, "file")) return;
+		const wal = exists(`${path}-wal`, "file"),
+			shm = exists(`${path}-shm`, "file");
+		if (wal && !shm && lstatSync(`${path}-wal`).size > 32)
+			throw new Error(
+				"Outstanding SQLite WAL cannot be inspected without an existing private shared-memory file",
+			);
+		const db =
+			wal && shm
+				? new Database(path, { readonly: true, strict: true })
+				: new Database(
+						`${pathToFileURL(path).href}?immutable=1`,
+						sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI,
+					);
+		const store = new FactoryStore(dir, db);
+		try {
+			if (store.schemaVersion() > FACTORY_SCHEMA)
+				throw new Error("Unsupported factory schema");
+			return store;
+		} catch (error) {
+			store.close();
+			throw error;
+		}
+	}
+	hasStateBoundArtifacts(): boolean {
+		return (
+			this.db
+				.query<{ id: number }, [string, string, string]>(
+					"SELECT id FROM artifacts WHERE root=? OR substr(root,1,length(?)+1)=? LIMIT 1",
+				)
+				.get(this.stateDir, this.stateDir, `${this.stateDir}/`) !== null
+		);
+	}
+	backupTo(file: string): void {
+		const previous = process.umask(0o077);
+		try {
+			this.db.run("VACUUM INTO ?", [file]);
+		} finally {
+			process.umask(previous);
+		}
+	}
+	verifyIntegrity(): void {
+		const result = this.db
+			.query<{ quick_check: string }, []>("PRAGMA quick_check")
+			.all();
+		if (result.length !== 1 || result[0].quick_check !== "ok")
+			throw new Error("Relocated state failed integrity verification");
+	}
+	schemaVersion(): number {
+		return (
+			this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()
+				?.user_version ?? 0
+		);
+	}
 	close(): void {
 		this.db.close();
 	}
@@ -649,6 +729,67 @@ export class FactoryStore {
 				"SELECT value FROM settings_secrets WHERE reference=?",
 			)
 			.get(reference)?.value;
+	}
+	schedules(): Schedule[] {
+		return this.db
+			.query<Body, []>("SELECT body FROM schedules ORDER BY rowid")
+			.all()
+			.map(({ body }) => JSON.parse(body));
+	}
+	schedule(id: string): Schedule | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>("SELECT body FROM schedules WHERE id=?")
+				.get(id),
+		);
+	}
+	saveSchedule(row: Schedule): void {
+		this.db.run(
+			"INSERT INTO schedules VALUES (?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+			[row.scheduleId, JSON.stringify(row)],
+		);
+	}
+	recordOccurrence(row: OccurrenceResult): void {
+		this.db.run("INSERT INTO schedule_occurrences VALUES (?,?,?)", [
+			row.scheduleId,
+			row.scheduledAtUtc,
+			JSON.stringify(row),
+		]);
+	}
+	maintenanceBlockers(): string[] {
+		const ids = (sql: string, prefix: string) =>
+			this.db
+				.query<{ id: string }, []>(sql)
+				.all()
+				.map(({ id }) => `${prefix}:${id}`);
+		return [
+			...ids("SELECT id FROM jobs WHERE state='running'", "worker"),
+			...ids(
+				"SELECT id FROM local_verifications WHERE status IN ('running','fenced')",
+				"verification",
+			),
+			...ids(
+				"SELECT request AS id FROM release_runs WHERE json_extract(body,'$.status')='running' OR (json_extract(body,'$.intent') IS NOT NULL AND json_extract(body,'$.status')='partial')",
+				"release",
+			),
+			...ids(
+				"SELECT DISTINCT packet AS id FROM draft_publications WHERE body IS NULL",
+				"draft",
+			),
+		];
+	}
+	maintenanceState<T>(): T | undefined {
+		return decode(
+			this.db
+				.query<Body, []>("SELECT body FROM maintenance_control WHERE id=1")
+				.get(),
+		);
+	}
+	saveMaintenanceState(state: unknown): void {
+		this.db.run(
+			"INSERT INTO maintenance_control VALUES (1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+			[JSON.stringify(state)],
+		);
 	}
 
 	provisions(): ProvisionRequest[] {
@@ -2197,6 +2338,21 @@ export class FactoryStore {
 			})
 			.immediate();
 	}
+	unsettledVerifications(): { id: string; task: string }[] {
+		return this.db
+			.query<{ id: string; task: string }, []>(
+				"SELECT id,task FROM local_verifications WHERE status IN ('running','fenced')",
+			)
+			.all();
+	}
+	unsettledReleases(): ReleaseRun[] {
+		return this.db
+			.query<Body, []>(
+				"SELECT body FROM release_runs WHERE json_extract(body,'$.status')='running' OR (json_extract(body,'$.intent') IS NOT NULL AND json_extract(body,'$.status')='partial')",
+			)
+			.all()
+			.map(({ body }) => JSON.parse(body));
+	}
 	private verificationSlots(): number {
 		return (
 			this.db
@@ -2277,7 +2433,7 @@ export class FactoryStore {
 				if (
 					attempt &&
 					!this.db.run(
-						"UPDATE local_verifications SET status=? WHERE id=? AND task=? AND status='running'",
+						"UPDATE local_verifications SET status=? WHERE id=? AND task=? AND status IN ('running','fenced')",
 						[attempt.uncertain ? "fenced" : "failed", attempt.id, taskId],
 					).changes
 				)

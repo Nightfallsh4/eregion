@@ -106,7 +106,10 @@ export interface ServiceSettingsChange {
 	expectedActiveRevision: number;
 	stagedRevision: number;
 	applyMode: "restart" | "supervisor";
-	preflight: { result: "pending-supervisor"; message: string };
+	preflight: {
+		result: "pending-supervisor" | "ready" | "failed";
+		message: string;
+	};
 }
 export type ManagerRole = "first-mate" | "project-manager";
 export interface OperatorQuestion {
@@ -451,7 +454,7 @@ export interface OperatorIntent {
 }
 export type ExternalSourceKind = "github" | "support" | "monitoring";
 export type TaskSource =
-	| { kind: "manual" | "cli" | "improvement"; externalId: string }
+	| { kind: "manual" | "cli" | "improvement" | "schedule"; externalId: string }
 	| {
 			kind: ExternalSourceKind;
 			externalId: string;
