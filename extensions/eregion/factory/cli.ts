@@ -57,6 +57,7 @@ import {
 	acquireCoordinatorWriterLock,
 	readServiceStatus,
 } from "./service-control.js";
+import { FactoryMaintenance } from "./maintenance.js";
 import { startPreviewServer } from "./dashboard-previews.js";
 import { RuntimeProjectRegistry } from "./runtime-registry.js";
 import {
@@ -1161,16 +1162,17 @@ export async function runFactoryCli(
 		);
 		return;
 	}
-	const writer =
-		route === "serve"
-			? (() => {
-					parseFactoryConfig(legacy, path);
-					return acquireCoordinatorWriterLock({
-						stateDir,
-						installationPath: dirname(resolve(path)),
-					});
-				})()
-			: undefined;
+	const writer = (
+		["serve", "submit", "cancel", "resolve"] as string[]
+	).includes(route)
+		? (() => {
+				parseFactoryConfig(legacy, path);
+				return acquireCoordinatorWriterLock({
+					stateDir,
+					installationPath: dirname(resolve(path)),
+				});
+			})()
+		: undefined;
 	const store = (() => {
 		try {
 			return FactoryStore.open(stateDir);
@@ -1186,6 +1188,7 @@ export async function runFactoryCli(
 			validate: (raw) => parseFactoryConfig(raw, path),
 			bootstrapPath: resolve(path),
 		});
+		const maintenance = new FactoryMaintenance(store);
 		if (settingsService.legacyConflict && route === "serve")
 			output(
 				"Legacy settings differ from the recorded import; using the active settings revision",
@@ -1206,6 +1209,8 @@ export async function runFactoryCli(
 		}
 		const actor = { id: config.operatorId, role: "operator" } as const;
 		const now = Date.now();
+		if (["submit", "cancel", "resolve"].includes(route))
+			maintenance.admit("cli");
 		switch (route) {
 			case "submit": {
 				dispatchOperatorOperation(
@@ -1421,7 +1426,14 @@ export async function runFactoryCli(
 				break;
 			}
 			case "serve":
-				await serve(config, store, output, runtime, settingsService);
+				await serve(
+					config,
+					store,
+					output,
+					runtime,
+					settingsService,
+					maintenance,
+				);
 				break;
 		}
 	} finally {
@@ -1436,6 +1448,7 @@ async function serve(
 	output: (line: string) => void,
 	runtime: FactoryRuntimeOptions,
 	settingsService: FactorySettingsService,
+	maintenance: FactoryMaintenance,
 ): Promise<void> {
 	if (!runtime.createSandbox && !(await factoryImagePresent(config)))
 		throw new Error(
@@ -1518,17 +1531,17 @@ async function serve(
 						job.options?.agentProfiles,
 					) !== false,
 				displaySecrets: settingsService.secretsForRedaction(),
-				canStart: management
-					? (job) => {
-							const task = store.getTask(job.key.taskId);
-							return (
-								!task ||
-								(task.repoPlan && registry
-									? currentPlan(registry, task)
-									: management.ready(task))
-							);
-						}
-					: undefined,
+				canStart: (job) => {
+					if (maintenance.status().mode !== "normal") return false;
+					if (!management) return true;
+					const task = store.getTask(job.key.taskId);
+					return (
+						!task ||
+						(task.repoPlan && registry
+							? currentPlan(registry, task)
+							: management.ready(task))
+					);
+				},
 			}),
 		};
 	};
@@ -1991,6 +2004,7 @@ async function serve(
 				config.ingress.sources,
 				tasks,
 				config.ingress.port,
+				() => maintenance.admit("ingress"),
 			);
 			output(`Factory webhook receiver at http://127.0.0.1:${ingress.port}`);
 		}
@@ -2231,7 +2245,8 @@ async function serve(
 						);
 					}
 				}
-				await scheduler?.tickScheduler(now);
+				if (maintenance.status().mode === "normal")
+					await scheduler?.tickScheduler(now);
 				// Wait for every tick, even if one worker reports an error.
 				const results = await Promise.allSettled(
 					workers().map(({ service }) => service.tick()),

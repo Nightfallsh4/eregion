@@ -30,7 +30,11 @@ export interface ServiceStatus {
 	};
 	health: "healthy" | "stopped" | "blocked";
 	lastRestartAt?: number;
-	maintenance: { mode: "normal"; blockers: string[] };
+	maintenance: {
+		mode: "normal" | "draining" | "frozen";
+		operationId?: string;
+		blockers: string[];
+	};
 	activeRevision?: number;
 	stagedRevision?: number;
 }
@@ -153,6 +157,7 @@ export function readServiceStatus(options: {
 	}
 	status.activeRevision = settings.activeRevision;
 	status.stagedRevision = settings.serviceChange?.stagedRevision;
+	if (settings.maintenance) status.maintenance = settings.maintenance;
 	return status;
 }
 

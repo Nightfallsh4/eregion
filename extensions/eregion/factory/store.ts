@@ -76,9 +76,12 @@ import type {
 	StoredSettingsRevision,
 } from "./settings-service.js";
 
-export const FACTORY_SCHEMA = 21;
+export const FACTORY_SCHEMA = 22;
 const delegationMigration = `
  CREATE TABLE factory_commands (actor TEXT NOT NULL, nonce TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(actor,nonce));
+`;
+const maintenanceMigration = `
+ CREATE TABLE maintenance_control (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
 `;
 const agentMigration = `
  CREATE TABLE agent_revisions (kind TEXT NOT NULL, identity TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind,identity,revision));
@@ -476,6 +479,8 @@ export class FactoryStore {
 					db.exec(`${agentMigration} PRAGMA user_version=20;`);
 				if (user_version < 21)
 					db.exec(`${delegationMigration} PRAGMA user_version=21;`);
+				if (user_version < 22)
+					db.exec(`${maintenanceMigration} PRAGMA user_version=22;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -649,6 +654,19 @@ export class FactoryStore {
 				"SELECT value FROM settings_secrets WHERE reference=?",
 			)
 			.get(reference)?.value;
+	}
+	maintenanceState<T>(): T | undefined {
+		return decode(
+			this.db
+				.query<Body, []>("SELECT body FROM maintenance_control WHERE id=1")
+				.get(),
+		);
+	}
+	saveMaintenanceState(state: unknown): void {
+		this.db.run(
+			"INSERT INTO maintenance_control VALUES (1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+			[JSON.stringify(state)],
+		);
 	}
 
 	provisions(): ProvisionRequest[] {

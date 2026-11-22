@@ -67,6 +67,11 @@ type SettingsDiagnostic = {
 	activeRevision?: number;
 	legacyConflict?: boolean;
 	serviceChange?: SettingsManifest["serviceChange"];
+	maintenance?: {
+		mode: "normal" | "draining" | "frozen";
+		operationId?: string;
+		blockers: string[];
+	};
 	reason?: string;
 };
 export function inspectSettingsForDoctor(
@@ -113,6 +118,35 @@ export function inspectSettingsForDoctor(
 		const secret = db.query<{ value: string }, [string]>(
 			"SELECT value FROM settings_secrets WHERE reference=?",
 		);
+		const maintenance =
+			state.schema < 22
+				? undefined
+				: db
+						.query<{ body: string }, []>(
+							"SELECT body FROM maintenance_control WHERE id=1",
+						)
+						.get();
+		const handoff =
+			maintenance &&
+			(JSON.parse(maintenance.body) as {
+				mode?: unknown;
+				operationId?: unknown;
+				participants?: unknown;
+			});
+		const maintenanceStatus =
+			handoff &&
+			["normal", "draining", "frozen"].includes(String(handoff.mode)) &&
+			handoff.participants &&
+			typeof handoff.participants === "object"
+				? {
+						mode: handoff.mode as "normal" | "draining" | "frozen",
+						operationId:
+							typeof handoff.operationId === "string"
+								? handoff.operationId
+								: undefined,
+						blockers: Object.keys(handoff.participants as object).sort(),
+					}
+				: undefined;
 		return {
 			report: {
 				status: "managed",
@@ -120,6 +154,7 @@ export function inspectSettingsForDoctor(
 				legacyConflict:
 					manifest.importMarker !== legacySettingsFingerprint(legacy),
 				serviceChange: manifest.serviceChange,
+				maintenance: maintenanceStatus,
 			},
 			document: readPrivateSettingsDocument(
 				stored.config,
