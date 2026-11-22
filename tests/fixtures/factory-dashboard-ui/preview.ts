@@ -337,6 +337,7 @@ const chat: NonNullable<
 > = {
 	enabled: true,
 	projectRecipes: [],
+	updateInstallationIds: [],
 	getConversation: () => ({
 		id: "fixture-conversation",
 		topics: [chatTopic],

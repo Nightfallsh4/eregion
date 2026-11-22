@@ -89,7 +89,12 @@ export function createLocalReviewService({
 			job.state !== "completed"
 		)
 			throw new Error("A completed enrolled candidate is required");
-		return worktrees.snapshot(job, repo, path);
+		return worktrees.snapshot(
+			job,
+			repo,
+			path,
+			store.getTask(key.taskId)?.selfUpdate?.baseSourceCommit,
+		);
 	}
 	async function capture(
 		taskId: string,
@@ -281,6 +286,35 @@ export function createLocalReviewService({
 			const scratch = directory();
 			try {
 				return await inspect(await snapshot(key, scratch));
+			} finally {
+				rmSync(scratch, { recursive: true, force: true });
+			}
+		},
+		async withUpdateCandidate<T>(
+			packet: ReviewPacket,
+			use: (snapshot: CandidateSnapshot) => Promise<T>,
+		): Promise<T> {
+			const task = store.getTask(packet.taskId);
+			if (
+				!task?.selfUpdate ||
+				!recipeFor(task) ||
+				packet.candidateSet.length !== 1 ||
+				!store.isCurrentReviewPacket(packet)
+			)
+				throw new Error("Current verified self-update packet required");
+			const scratch = directory();
+			try {
+				const [candidate] = await capture(task.id, scratch);
+				if (
+					!candidate ||
+					candidateSetDigest([candidate.revision]) !==
+						candidateSetDigest(packet.candidateSet)
+				)
+					throw new Error("Exact self-update candidate changed");
+				const result = await use(candidate);
+				if (!recipeFor(task) || !store.isCurrentReviewPacket(packet))
+					throw new Error("Review evidence changed during packaging");
+				return result;
 			} finally {
 				rmSync(scratch, { recursive: true, force: true });
 			}

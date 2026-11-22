@@ -82,6 +82,7 @@ export function createDashboardChat({
 	return {
 		enabled: Boolean(commands),
 		projectRecipes: commands?.projectRecipes ?? [],
+		updateInstallationIds: commands?.updateInstallationIds ?? [],
 		getConversation() {
 			return {
 				...chat.getConversation(actor, (id) => {
@@ -107,6 +108,7 @@ export function createDashboardChat({
 					"topics",
 					"messages",
 					"start",
+					"self-update",
 					"create-project",
 					"new-project-brief",
 					"briefs",
@@ -140,11 +142,14 @@ export function createDashboardChat({
 							Date.now(),
 							secrets,
 						);
-					if (action === "start") {
-						const result = commands.startTask(
-							actor,
-							input as unknown as StartChatTask,
-						);
+					if (action === "start" || action === "self-update") {
+						const result =
+							action === "self-update"
+								? commands.startSelfUpdate(
+										actor,
+										input as unknown as import("./commands.js").StartSelfUpdate,
+									)
+								: commands.startTask(actor, input as unknown as StartChatTask);
 						return {
 							threadId,
 							taskId: result.id,
@@ -266,6 +271,10 @@ export function chatPage(
 		chat.enabled && brief && !topic?.taskId && brief.repoIds.length
 			? `<form method="post" action="/api/chat/start">${formBody(`start-${brief.threadId}-${brief.version}`)}${hidden("briefVersion", brief.version)}<button>Start task from brief v${brief.version}</button></form>`
 			: "";
+	const selfUpdate =
+		chat.enabled && brief && !topic?.taskId && chat.updateInstallationIds.length
+			? `<form method="post" action="/api/chat/self-update">${formBody(`self-update-${brief.threadId}-${brief.version}`)}${hidden("briefVersion", brief.version)}<label>Target installation <select name="targetInstallationId">${chat.updateInstallationIds.map((id) => `<option>${escapeHtml(id)}</option>`).join("")}</select></label><button>Start self-update from this brief</button></form>`
+			: "";
 	const projectDraft =
 		chat.projectRecipes.length &&
 		topic &&
@@ -286,7 +295,7 @@ export function chatPage(
 			.map((b) =>
 				b.kind === "new-project"
 					? `<details data-live-key="brief-${b.version}"${b.version === latest?.version ? " open" : ""}><summary>New-project brief v${b.version} · ${escapeHtml(b.title)}</summary><h3>Goals</h3><ul>${b.goals.map((goal) => `<li>${escapeHtml(goal)}</li>`).join("")}</ul><pre>${escapeHtml(b.request)}</pre><h3>Product acceptance criteria</h3><ul>${b.acceptanceCriteria.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>${b.version === latest?.version ? createProject : ""}</details>`
-					: `<details data-live-key="brief-${b.version}" ${b.version === brief?.version ? "open" : ""}><summary>Brief v${b.version}${b.version === brief?.version ? " (current)" : " (superseded)"} · ${escapeHtml(b.title)}</summary><p>${escapeHtml(b.projectId)} · ${b.repoIds.length ? escapeHtml(b.repoIds.join(", ")) : "Choose exact repositories before starting"} · Workflow: ${escapeHtml(b.workflow ?? "project default")}</p><pre>${escapeHtml(b.request)}</pre><h3>Product acceptance criteria</h3><ul>${b.acceptanceCriteria.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>${b.version === brief?.version ? start : ""}</details>`,
+					: `<details data-live-key="brief-${b.version}" ${b.version === brief?.version ? "open" : ""}><summary>Brief v${b.version}${b.version === brief?.version ? " (current)" : " (superseded)"} · ${escapeHtml(b.title)}</summary><p>${escapeHtml(b.projectId)} · ${b.repoIds.length ? escapeHtml(b.repoIds.join(", ")) : "Choose exact repositories before starting"} · Workflow: ${escapeHtml(b.workflow ?? "project default")}</p><pre>${escapeHtml(b.request)}</pre><h3>Product acceptance criteria</h3><ul>${b.acceptanceCriteria.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>${b.version === brief?.version ? start + selfUpdate : ""}</details>`,
 			)
 			.join("") ?? "";
 	const evidenceLink = (packetId: string, stale: boolean) =>
@@ -366,7 +375,7 @@ export async function chatRoute(
 		url.pathname,
 	);
 	const action =
-		/^\/api\/chat\/(topics|messages|start|briefs|new-project-brief|create-project)$/.exec(
+		/^\/api\/chat\/(topics|messages|start|self-update|briefs|new-project-brief|create-project)$/.exec(
 			url.pathname,
 		);
 	const root = url.pathname === "/api/chat",

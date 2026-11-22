@@ -134,6 +134,12 @@ import {
 } from "./improvement.js";
 import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
 import {
+	FIRST_MATE,
+	SELF_FIX_RESOURCE,
+	parseQuickFixPolicy,
+	quickFixPolicyAt,
+} from "./quick-fix-policy.js";
+import {
 	gitEnvironment,
 	safeComponent,
 	safeMountPath,
@@ -459,18 +465,26 @@ export function parseFactoryConfig(
 		config.ingress = { sources, port };
 	}
 	if (input.delegation !== undefined) {
-		const { firstMateProjects } = record(input.delegation);
-		if (
-			!management ||
-			!Array.isArray(firstMateProjects) ||
-			firstMateProjects.length > 100 ||
-			new Set(firstMateProjects).size !== firstMateProjects.length ||
-			firstMateProjects.some(
-				(id) => typeof id !== "string" || !projectRegistry?.project(id),
+		const { firstMateProjects, quickFix } = record(input.delegation);
+		if (firstMateProjects !== undefined) {
+			if (
+				!management ||
+				!Array.isArray(firstMateProjects) ||
+				firstMateProjects.length > 100 ||
+				new Set(firstMateProjects).size !== firstMateProjects.length ||
+				firstMateProjects.some(
+					(id) => typeof id !== "string" || !projectRegistry?.project(id),
+				)
 			)
+				throw new Error("Invalid First Mate project delegation");
+			config.firstMateProjects = firstMateProjects;
+		}
+		const quickFixPolicy = parseQuickFixPolicy(quickFix);
+		if (
+			quickFixPolicy.enabled &&
+			(!management || !projectRegistry?.project(quickFixPolicy.projectId))
 		)
-			throw new Error("Invalid First Mate project delegation");
-		config.firstMateProjects = firstMateProjects;
+			throw new Error("Quick-fix delegation requires a managed project");
 	}
 	if (input.localProjects !== undefined) {
 		const settings = record(input.localProjects);
@@ -849,6 +863,8 @@ function recoverOutcome(
 	}
 }
 
+import { coordinatorUpdates } from "./update-bootstrap.js";
+
 type Provisioner = Pick<WorktreeProvisioner, "resolveBase" | "ensureWorktree"> &
 	Partial<Pick<WorktreeProvisioner, "acceptReviewerCandidate">>;
 type Sandbox = Pick<
@@ -874,6 +890,7 @@ interface FactoryRuntimeOptions {
 	applyServiceSettings?: (revision: number, staged: number) => unknown;
 	trial?: boolean;
 	relocated?: boolean;
+	updateEnrollmentPath?: string;
 	onTick?: () => void;
 	scheduleNow?: () => number;
 	worktrees?: Provisioner & Pick<WorktreeProvisioner, "validate">;
@@ -1998,6 +2015,27 @@ async function serve(
 		registry,
 		runtimeRepos,
 	);
+	let updateServices:
+		| Awaited<ReturnType<typeof coordinatorUpdates>>
+		| undefined;
+	const enrollmentPath =
+		runtime.updateEnrollmentPath ??
+		process.env.EREGION_FACTORY_UPDATE_ENROLLMENT;
+	if (enrollmentPath && localReview && !runtime.trial) {
+		try {
+			updateServices = await coordinatorUpdates({
+				modulePath: enrollmentPath,
+				store,
+				operatorId: config.operatorId,
+				withSnapshot: (packet, use) =>
+					localReview.withUpdateCandidate(packet, use),
+			});
+		} catch {
+			output(
+				"Self-update installation disabled: trusted updater or enrollment is unavailable",
+			);
+		}
+	}
 	const resources = resourceService(config, store, broker, localReview);
 	let resourcesInitialised = false;
 	if (maintenance.mode === "normal") {
@@ -2483,12 +2521,33 @@ async function serve(
 					);
 				}
 			: undefined);
+	const chatCommands =
+		management && localReview && registry && tasks && repoPlans
+			? createChatCommands({
+					store,
+					registry,
+					operatorId: config.operatorId,
+					tasks,
+					repoPlans,
+					provisioning,
+					updateInstallation: (id) => updateServices?.build.installationFor(id),
+					updateInstallationIds: updateServices?.build.installationIds(),
+				})
+			: undefined;
+	const resourcesForImprovement = new Map(config.improvement?.allowedResources);
+	for (const id of updateServices?.build.installationIds() ?? []) {
+		const target = updateServices!.build.installationFor(id)!;
+		resourcesForImprovement.set(target.projectId, [
+			...(resourcesForImprovement.get(target.projectId) ?? []),
+			SELF_FIX_RESOURCE,
+		]);
+	}
 	const improvement =
-		config.improvement && improvementProvider
+		resourcesForImprovement.size && improvementProvider
 			? createImprovementService({
 					store,
 					provider: improvementProvider,
-					allowedResources: config.improvement.allowedResources,
+					allowedResources: resourcesForImprovement,
 				})
 			: undefined;
 	const stop = () => controller.abort();
@@ -2506,6 +2565,8 @@ async function serve(
 	let nextImprovementInbox = 0;
 	let provisionTurn: Promise<unknown> | undefined;
 	let previewTurn: Promise<unknown> | undefined;
+	let updateTurn: Promise<unknown> | undefined;
+	let nextUpdateCheck = 0;
 	let nextProvision = 0;
 	let nextRecovery = 0;
 	let normalTick = false;
@@ -2513,6 +2574,7 @@ async function serve(
 		...(normalTick ? ["timer:coordinator"] : []),
 		...(provisionTurn ? ["broker:provision"] : []),
 		...(previewTurn ? ["broker:preview"] : []),
+		...(updateTurn ? ["broker:update"] : []),
 		...(improvementTurn ? ["broker:improvement"] : []),
 		...(resourceTurn ? ["broker:resources"] : []),
 		...(managementTurns.size ? ["broker:management"] : []),
@@ -2553,18 +2615,11 @@ async function serve(
 						management,
 						previews,
 						previewEnabled,
-						chatCommands:
-							management && localReview && registry && tasks && repoPlans
-								? createChatCommands({
-										store,
-										registry,
-										operatorId: config.operatorId,
-										tasks,
-										repoPlans,
-										provisioning,
-									})
-								: undefined,
+						chatCommands,
 						localReview,
+						updates: updateServices?.approvals,
+						updateHistory:
+							updateServices && (() => updateServices!.receiver.history()),
 						resources,
 						resourceEnrollments: config.improvement?.localResources,
 						capabilities: {
@@ -2676,6 +2731,158 @@ async function serve(
 		}
 
 		async function tickNormal(now: number) {
+			if (updateServices && !updateTurn && now >= nextUpdateCheck) {
+				nextUpdateCheck = now + 5000;
+				updateTurn = (async () => {
+					await updateServices!.approvals.deliver();
+					const { policy, revision } = quickFixPolicyAt(store);
+					if (
+						management &&
+						chatCommands &&
+						revision &&
+						policy.enabled &&
+						maintenance.mode === "normal"
+					) {
+						const sponsored = new Set(
+							store.tasks().map((task) => task.selfUpdate?.proposalId),
+						);
+						const proposal = store
+							.improvementProposals()
+							.find(
+								(proposal) =>
+									proposal.subject?.kind === "self-fix" &&
+									proposal.projectId === policy.projectId &&
+									!sponsored.has(proposal.proposalId),
+							);
+						if (
+							proposal &&
+							(await management.considerSelfFix({
+								projectId: proposal.projectId,
+								subjectId: proposal.proposalId,
+								policyRevision: revision,
+								stage: "sponsor",
+								summary: proposal.observedPattern,
+							})) &&
+							maintenance.mode === "normal"
+						) {
+							try {
+								chatCommands.sponsorSelfFix(FIRST_MATE, {
+									proposalId: proposal.proposalId,
+									proposalVersion: proposal.version,
+									submissionId: proposal.proposalId,
+								});
+							} catch {
+								/* Show an operator-start-required proposal in Updates. */
+							}
+						}
+						const pending = store
+							.decisions()
+							.find(
+								(decision) =>
+									decision.status === "pending" &&
+									decision.kind === "update_install" &&
+									decision.scope.projectId === policy.projectId,
+							);
+						if (pending?.kind === "update_install") {
+							const { candidateId, artifactDigest } = pending.payload;
+							if (
+								(
+									await updateServices!.approvals.evaluateQuickFix(
+										candidateId,
+										revision,
+									)
+								).eligible &&
+								(await management.considerSelfFix({
+									projectId: pending.scope.projectId,
+									subjectId: candidateId,
+									policyRevision: revision,
+									stage: "install",
+									summary: `Trusted checks and exact display-copy classification passed. Approved artifact would be ${artifactDigest}.`,
+								})) &&
+								maintenance.mode === "normal"
+							) {
+								try {
+									await updateServices!.approvals.approveQuickFixInstall(
+										FIRST_MATE,
+										{
+											candidateId,
+											policyRevision: revision,
+											submissionId: candidateId,
+										},
+									);
+								} catch {
+									/* Leave the versioned decision in the operator inbox. */
+								}
+							}
+						}
+					}
+					if (maintenance.mode !== "normal") return;
+					const requested = new Set(
+						store
+							.decisions()
+							.flatMap((decision) =>
+								decision.kind === "update_install"
+									? [decision.payload.candidateId]
+									: [],
+							),
+					);
+					for (const task of store.tasks("review-ready")) {
+						const target = task.selfUpdate?.targetInstallationId;
+						const packet = target && store.latestReviewPacket(task.id);
+						if (
+							!packet ||
+							!target ||
+							store
+								.updateCandidates(target)
+								.some(
+									(candidate) =>
+										candidate.packetId === packet.packetId &&
+										requested.has(candidate.candidateId),
+								)
+						)
+							continue;
+						try {
+							const candidate = await updateServices!.build.stageUpdate({
+								packetId: packet.packetId,
+								packetVersion: packet.version,
+								targetInstallationId: target,
+							});
+							updateServices!.approvals.requestUpdateApproval(
+								candidate.candidateId,
+							);
+							break;
+						} catch (error) {
+							store.recordUpdateBlocker(
+								task.id,
+								error instanceof Error
+									? `Self-update packaging blocked: ${error.message}`.slice(
+											0,
+											1024,
+										)
+									: "Self-update packaging blocked",
+								Date.now(),
+							);
+						}
+					}
+				})()
+					.catch(() =>
+						output(
+							"Update handoff unavailable; will retry without replaying installation",
+						),
+					)
+					.finally(() => {
+						updateTurn = undefined;
+					});
+			} else if (!updateServices) {
+				for (const task of store
+					.tasks("review-ready")
+					.filter((entry) => entry.selfUpdate))
+					store.recordUpdateBlocker(
+						task.id,
+						"Self-update installation disabled: no trusted updater and recoverable baseline are enrolled",
+						now,
+					);
+			}
 			if (
 				provisioning &&
 				!provisionTurn &&
@@ -2848,7 +3055,8 @@ async function serve(
 						localReview
 							.verifyLocalTask(task.id)
 							.then((packet) => {
-								if (packet) localReview.requestLocalReview(packet.packetId);
+								if (packet && !task.selfUpdate)
+									localReview.requestLocalReview(packet.packetId);
 							})
 							.catch(() => {
 								if (!controller.signal.aborted)
@@ -2879,6 +3087,7 @@ async function serve(
 			...verifications.values(),
 			improvementTurn,
 			resourceTurn,
+			updateTurn,
 			...listeners,
 		]);
 		maintenance.participants = undefined;

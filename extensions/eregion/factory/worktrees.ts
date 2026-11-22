@@ -267,14 +267,16 @@ export class WorktreeProvisioner {
 		job: FactoryJob,
 		repo: EnrolledRepo,
 		scratch: string,
+		installedSource?: string,
 	): Promise<CandidateSnapshot> {
+		const base = () => installedSource ?? this.resolveBase(repo);
 		const workspace = job.workspace;
 		if (
 			!workspace ||
 			job.state !== "completed" ||
 			!job.closed ||
 			job.baseSha !== workspace.baseSha ||
-			(await this.resolveBase(repo)) !== workspace.baseSha
+			(await base()) !== workspace.baseSha
 		)
 			throw new Error("Completed job no longer matches the enrolled base");
 		const common = await this.validate(job.key, repo, workspace);
@@ -384,8 +386,8 @@ export class WorktreeProvisioner {
 		const review =
 			job.options?.workflow && isReviewWorkflow(job.options.workflow);
 		if (
-			review &&
-			(job.reviewCommitSha !== sourceHead || tree !== committedTree)
+			(review || installedSource) &&
+			((review && job.reviewCommitSha !== sourceHead) || tree !== committedTree)
 		)
 			throw new Error("Independent review commit changed");
 		const candidate =
@@ -404,11 +406,12 @@ export class WorktreeProvisioner {
 		if (
 			!/^[a-f0-9]{40}$/.test(candidate) ||
 			(await head()) !== sourceHead ||
-			(await this.resolveBase(repo)) !== workspace.baseSha
+			(await base()) !== workspace.baseSha
 		)
 			throw new Error("Candidate refs changed during capture");
 		await git(["checkout-index", "--all"], checkout);
 		return {
+			sourceTree: tree,
 			revision: {
 				repoId: repo.repoId,
 				headSha: candidate,
@@ -562,6 +565,7 @@ export class WorktreeProvisioner {
 
 export interface CandidateSnapshot {
 	revision: CandidateRevision;
+	sourceTree?: string;
 	checkout: string;
 	changedPaths: string[];
 }

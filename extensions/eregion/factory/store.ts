@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RUNS_DIR } from "../one-for-all/constants.js";
+import { isFirstMate, quickFixPolicyAt } from "./quick-fix-policy.js";
 import {
 	type AuthenticatedActor,
 	type Canary,
@@ -81,7 +82,7 @@ import type {
 
 import type { Schedule, OccurrenceResult } from "./schedules.js";
 
-export const FACTORY_SCHEMA = 25;
+export const FACTORY_SCHEMA = 26;
 const scheduleMigration = `
  CREATE TABLE schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE schedule_occurrences (schedule TEXT NOT NULL, minute TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(schedule,minute));
@@ -93,6 +94,15 @@ const updateBuildMigration = `
 const updateApprovalMigration = `
  CREATE TABLE update_install_intents (id TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE, candidate TEXT NOT NULL UNIQUE, installation TEXT NOT NULL, body TEXT NOT NULL);
  CREATE INDEX update_intents_by_installation ON update_install_intents(installation);
+`;
+const updateFallbackMigration = `
+ DROP INDEX update_intents_by_installation;
+ ALTER TABLE update_install_intents RENAME TO update_install_intents_previous;
+ CREATE TABLE update_install_intents (id TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE, candidate TEXT NOT NULL, installation TEXT NOT NULL, body TEXT NOT NULL);
+ INSERT INTO update_install_intents SELECT * FROM update_install_intents_previous;
+ DROP TABLE update_install_intents_previous;
+ CREATE INDEX update_intents_by_installation ON update_install_intents(installation);
+ CREATE INDEX update_intents_by_candidate ON update_install_intents(candidate);
 `;
 const delegationMigration = `
  CREATE TABLE factory_commands (actor TEXT NOT NULL, nonce TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(actor,nonce));
@@ -356,6 +366,7 @@ export interface StoredOutcome {
 
 /** Persisted proposal data is opaque to the store but must have a stable finding fingerprint. */
 export interface StoredImprovementProposal {
+	subject?: { kind: "self-fix"; category: "display-copy" };
 	proposalId: string;
 	fingerprint: string;
 	version: number;
@@ -504,6 +515,8 @@ export class FactoryStore {
 					db.exec(`${updateBuildMigration} PRAGMA user_version=24;`);
 				if (user_version < 25)
 					db.exec(`${updateApprovalMigration} PRAGMA user_version=25;`);
+				if (user_version < 26)
+					db.exec(`${updateFallbackMigration} PRAGMA user_version=26;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -970,6 +983,57 @@ export class FactoryStore {
 					.all();
 		return rows.map(({ body }) => JSON.parse(body) as UpdateInstallIntent);
 	}
+	transitionUpdateIntent(
+		id: string,
+		expected: UpdateInstallIntent["status"],
+		status: UpdateInstallIntent["status"],
+		at: number,
+		actor?: AuthenticatedActor,
+	): boolean {
+		return this.db
+			.transaction(() => {
+				const row = this.updateInstallIntent(id);
+				if (row?.status !== expected) return false;
+				const request = this.getDecision(row.requestId);
+				if (
+					!request ||
+					request.kind !== "update_install" ||
+					(actor &&
+						(actor.role !== "operator" || actor.id !== request.assignee))
+				)
+					throw new Error("Update intent authority mismatch");
+				const next = {
+					...row,
+					status,
+					acknowledgedAt: status === "delivered" ? at : row.acknowledgedAt,
+				};
+				this.db.run("UPDATE update_install_intents SET body=? WHERE id=?", [
+					JSON.stringify(next),
+					id,
+				]);
+				this.event(
+					at,
+					request.scope,
+					`update.${status}`,
+					actor
+						? `Update intent ${status} by ${actor.id}`
+						: `Update intent ${status}`,
+				);
+				return true;
+			})
+			.immediate();
+	}
+	recordUpdateBlocker(taskId: string, blocker: string, at: number): void {
+		const task = this.getTask(taskId);
+		if (!task?.selfUpdate || task.blocker === blocker) return;
+		this.saveTask({ ...task, blocker });
+		this.event(
+			at,
+			{ taskId, projectId: task.projectId },
+			"update.blocked",
+			blocker,
+		);
+	}
 	openUpdateApproval(
 		candidateId: string,
 		operatorId: string,
@@ -988,15 +1052,20 @@ export class FactoryStore {
 					!this.isCurrentReviewPacket(packet)
 				)
 					throw new Error("Current staged update candidate is required");
-				const prior = this.db
-					.query<{ request: string }, [string]>(
-						"SELECT request FROM update_install_intents WHERE candidate=?",
-					)
-					.get(candidateId);
-				if (prior) {
-					const request = this.getDecision(prior.request);
-					if (request) return request;
-				}
+				const prior = decode<DecisionRequest>(
+					this.db
+						.query<Body, [string]>(
+							`SELECT body FROM decisions WHERE json_extract(body,'$.kind')='update_install' AND json_extract(body,'$.payload.candidateId')=? ORDER BY rowid DESC LIMIT 1`,
+						)
+						.get(candidateId),
+				);
+				const earlier =
+					prior && this.updateInstallIntentForRequest(prior.requestId);
+				if (
+					prior &&
+					!(earlier?.policyRevision !== undefined && earlier.status === "stale")
+				)
+					return prior;
 				return this.insertDecision(
 					{
 						kind: "update_install",
@@ -1024,6 +1093,32 @@ export class FactoryStore {
 		actor: AuthenticatedActor,
 		now: number,
 	): UpdateInstallIntent {
+		return this.#approveExactUpdate(requestId, expectedVersion, actor, now);
+	}
+	approveQuickFixInstall(
+		requestId: string,
+		expectedVersion: number,
+		actor: AuthenticatedActor,
+		policyRevision: number,
+		now: number,
+	): UpdateInstallIntent {
+		if (!isFirstMate(actor) || !Number.isSafeInteger(policyRevision))
+			throw new Error("First Mate quick-fix delegation required");
+		return this.#approveExactUpdate(
+			requestId,
+			expectedVersion,
+			actor,
+			now,
+			policyRevision,
+		);
+	}
+	#approveExactUpdate(
+		requestId: string,
+		expectedVersion: number,
+		actor: AuthenticatedActor,
+		now: number,
+		policyRevision?: number,
+	): UpdateInstallIntent {
 		return this.db
 			.transaction(() => {
 				const request = this.getDecision(requestId);
@@ -1032,10 +1127,12 @@ export class FactoryStore {
 					request.kind !== "update_install" ||
 					request.status !== "pending" ||
 					request.version !== expectedVersion ||
-					actor.role !== "operator" ||
+					(policyRevision === undefined
+						? actor.role !== "operator" || actor.id !== request.assignee
+						: !isFirstMate(actor)) ||
 					now >= request.expiresAt
 				)
-					throw new Error("Current operator update approval is required");
+					throw new Error("Current exact update approval is required");
 				const candidate = this.updateCandidate(request.payload.candidateId);
 				const packet = candidate && this.getReviewPacket(candidate.packetId);
 				if (
@@ -1047,9 +1144,27 @@ export class FactoryStore {
 					!this.isCurrentReviewPacket(packet)
 				)
 					throw new Error("Update candidate changed or is stale");
-				const active = this.updateInstallIntents(
-					candidate.targetInstallationId,
-				).find((intent) => ["queued", "delivered"].includes(intent.status));
+				const all = this.updateInstallIntents(candidate.targetInstallationId);
+				if (policyRevision !== undefined) {
+					const { revision, policy } = quickFixPolicyAt(this);
+					const task = this.getTask(candidate.taskId);
+					if (
+						revision !== policyRevision ||
+						!policy.enabled ||
+						task?.projectId !== policy.projectId ||
+						task?.selfUpdate?.sponsorship?.policyRevision !== revision ||
+						!task.selfUpdate.proposalId ||
+						candidate.targetInstallationId !== policy.installationId ||
+						all.filter((intent) => intent.policyRevision === revision).length >=
+							policy.maxInstalls
+					)
+						throw new Error(
+							"First Mate quick-fix policy or install budget is no longer current",
+						);
+				}
+				const active = all.find((intent) =>
+					["queued", "delivered"].includes(intent.status),
+				);
 				if (active)
 					throw new Error(
 						"Installation already has an active update transaction",
@@ -1061,6 +1176,11 @@ export class FactoryStore {
 					targetInstallationId: candidate.targetInstallationId,
 					artifactDigest: candidate.artifactDigest,
 					baseReleaseId: candidate.baseReleaseId,
+					packetId: candidate.packetId,
+					packetVersion: candidate.packetVersion,
+					policyRevision,
+					candidateSetDigest: candidate.candidateSetDigest,
+					buildRecipeDigest: candidate.buildRecipeDigest,
 					status: "queued",
 					createdAt: now,
 				};
@@ -1081,7 +1201,9 @@ export class FactoryStore {
 					now,
 					request.scope,
 					"update.queued",
-					"Exact approved self-update queued for safe installation",
+					policyRevision === undefined
+						? "Exact approved self-update queued for safe installation"
+						: `First Mate approved exact quick fix under policy revision ${policyRevision}`,
 				);
 				return intent;
 			})
@@ -2525,6 +2647,7 @@ export class FactoryStore {
 						key,
 						title: task.title,
 						options: spec.options,
+						baseSha: task.selfUpdate?.baseSourceCommit,
 						configFingerprint: spec.configFingerprint,
 						state: "queued",
 						runId: randomUUID(),
@@ -2726,7 +2849,12 @@ export class FactoryStore {
 					.get(packetId);
 				const packet = this.getReviewPacket(packetId);
 				const task = packet && this.getTask(packet.taskId);
-				if (!task || !packet?.recipe || !this.isCurrentReviewPacket(packet))
+				if (
+					!task ||
+					task.selfUpdate ||
+					!packet?.recipe ||
+					!this.isCurrentReviewPacket(packet)
+				)
 					throw new Error("Stale or unknown local review packet");
 				if (prior) {
 					const existing = this.getDecision(prior.request);
@@ -3959,15 +4087,18 @@ export class FactoryStore {
 							? !this.validImprovementDecision(input)
 							: input.kind === "canary"
 								? !this.validCanaryDecision(input)
-								: input.kind === "agent_permission"
-									? input.scope.projectId !== input.payload.projectId ||
-										!/^[a-f0-9]{64}$/.test(input.payload.binding) ||
-										Boolean(
-											input.scope.repoId ||
-												input.scope.jobId ||
-												input.checkpointId,
-										)
-									: input.kind !== "permission" || !this.validPermission(input)
+								: input.kind === "update_install"
+									? !this.validUpdateDecision(input)
+									: input.kind === "agent_permission"
+										? input.scope.projectId !== input.payload.projectId ||
+											!/^[a-f0-9]{64}$/.test(input.payload.binding) ||
+											Boolean(
+												input.scope.repoId ||
+													input.scope.jobId ||
+													input.checkpointId,
+											)
+										: input.kind !== "permission" ||
+											!this.validPermission(input)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -4008,6 +4139,26 @@ export class FactoryStore {
 		]);
 		this.event(now, input.scope, "decision.opened", "Decision requested");
 		return request;
+	}
+	private validUpdateDecision(
+		input: Extract<DecisionInput, { kind: "update_install" }>,
+	): boolean {
+		const { payload } = input;
+		const candidate = this.updateCandidate(payload.candidateId);
+		const task = candidate && this.getTask(candidate.taskId);
+		return Boolean(
+			input.requester.role === "coordinator" &&
+				!input.checkpointId &&
+				!input.scope.jobId &&
+				!input.scope.repoId &&
+				task?.selfUpdate &&
+				input.scope.projectId === task.projectId &&
+				input.scope.taskId === task.id &&
+				candidate?.status === "staged" &&
+				payload.artifactDigest === candidate.artifactDigest &&
+				payload.baseReleaseId === candidate.baseReleaseId &&
+				payload.targetInstallationId === candidate.targetInstallationId,
+		);
 	}
 	private validPermission(
 		input: Extract<DecisionInput, { kind: "permission" }>,
@@ -4536,6 +4687,10 @@ export class FactoryStore {
 						"Agent permission requires explicit authenticated inbox confirmation",
 					);
 				const decision = input.decision;
+				if (request.kind === "update_install" && decision.action === "approve")
+					throw new Error(
+						"Update requires an authenticated exact-install approval",
+					);
 				const designScope =
 					request.kind === "permission" &&
 					request.payload.operation === "design_signoff"

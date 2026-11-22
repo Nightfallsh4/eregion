@@ -7,6 +7,7 @@ import type {
 	Task,
 } from "./contracts.js";
 import type { FactoryStore } from "./store.js";
+import { SELF_FIX_RESOURCE } from "./quick-fix-policy.js";
 
 const day = 86_400_000;
 export const DEFAULT_IMPROVEMENT_REVIEW_INTERVAL_MS = 7 * day;
@@ -36,6 +37,7 @@ export interface ImprovementCandidate {
 }
 
 export interface ImprovementProposal extends ImprovementCandidate {
+	subject?: { kind: "self-fix"; category: "display-copy" };
 	proposalId: string;
 	version: number;
 	projectId: string;
@@ -167,7 +169,17 @@ export class ImprovementService {
 					baseline,
 				});
 				const proposal: ImprovementProposal = {
-					...candidate,
+					targetResource: candidate.targetResource,
+					observedPattern: candidate.observedPattern,
+					supportingSummaryIds: [...candidate.supportingSummaryIds],
+					predictedBenefit: candidate.predictedBenefit,
+					risk: candidate.risk,
+					measure: candidate.measure,
+					rollbackStrategy: candidate.rollbackStrategy,
+					subject:
+						candidate.targetResource === SELF_FIX_RESOURCE
+							? { kind: "self-fix", category: "display-copy" }
+							: undefined,
 					proposalId: `improvement-${fingerprint.slice(0, 24)}`,
 					version: 1,
 					projectId,
@@ -207,6 +219,7 @@ export function requestImprovement(
 	const proposal = store.getImprovementProposal(proposalId);
 	if (
 		!proposal ||
+		proposal.subject?.kind === "self-fix" ||
 		!/^(?:prompts|workflows)\/[a-zA-Z0-9_./-]{1,240}$/.test(
 			proposal.targetResource,
 		)

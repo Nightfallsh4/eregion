@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readBoundedBytes } from "./files.js";
+import { isProtectedUpdatePath } from "./update-package.js";
+import type { CandidateSnapshot } from "./worktrees.js";
 import type {
 	RecipeBinding,
 	ReleaseManifest,
@@ -9,6 +12,7 @@ import type {
 } from "./contracts.js";
 import {
 	FACTORY_SCHEMA,
+	assertPrivate,
 	candidateSetDigest,
 	type FactoryStore,
 } from "./store.js";
@@ -40,6 +44,7 @@ export interface TrustedUpdateBuilder {
 			installation: TrustedInstallation;
 			/** Owner-only scratch directory; this is never an active release root. */
 			outputDirectory: string;
+			snapshot?: CandidateSnapshot;
 		}>,
 	): Promise<TrustedBuildOutput>;
 }
@@ -48,6 +53,11 @@ export interface UpdateBuildServiceOptions {
 	store: FactoryStore;
 	installations: readonly TrustedInstallation[];
 	trustedBuild: TrustedUpdateBuilder;
+	/** Production enrollment must provide a sandboxed, owner-pinned packager. */
+	withSnapshot?: <T>(
+		packet: ReviewPacket,
+		use: (snapshot: CandidateSnapshot) => Promise<T>,
+	) => Promise<T>;
 	now?: () => number;
 }
 
@@ -72,16 +82,6 @@ function validManifest(manifest: ReleaseManifest): boolean {
 		manifest.workerImageIds.length <= 100 &&
 		new Set(manifest.workerImageIds).size === manifest.workerImageIds.length &&
 		manifest.workerImageIds.every((image) => opaqueId.test(image))
-	);
-}
-
-function sameStrings(
-	left: readonly string[],
-	right: readonly string[],
-): boolean {
-	return (
-		left.length === right.length &&
-		[...left].sort().every((entry, index) => entry === [...right].sort()[index])
 	);
 }
 
@@ -120,6 +120,15 @@ export class UpdateBuildService {
 		}
 		this.root = join(options.store.stateDir, "update-quarantine");
 		mkdirSync(this.root, { recursive: true, mode: 0o700 });
+		assertPrivate(this.root, "directory");
+	}
+
+	installationIds(): string[] {
+		return [...this.installations.keys()];
+	}
+	installationFor(id: string): TrustedInstallation | undefined {
+		const value = this.installations.get(id);
+		return value && structuredClone(value);
 	}
 
 	private installation(id: string): TrustedInstallation {
@@ -142,12 +151,18 @@ export class UpdateBuildService {
 			!task?.selfUpdate ||
 			task.selfUpdate.targetInstallationId !== input.targetInstallationId ||
 			task.projectId !== installation.projectId ||
+			!packet.evidence.provenance.realComponents ||
+			(this.options.withSnapshot &&
+				(!packet.recipe || packet.evidence.exitCode !== 0)) ||
 			!this.options.store.isCurrentReviewPacket(packet)
 		)
 			throw new Error("A current verified self-update packet is required");
 		if (
 			packet.candidateSet.length !== 1 ||
 			packet.candidateSet[0].repoId !== installation.repoId ||
+			(task.selfUpdate.baseReleaseId &&
+				task.selfUpdate.baseReleaseId !==
+					installation.activeRelease.releaseId) ||
 			packet.candidateSet[0].baseSha !==
 				installation.activeRelease.localSourceCommit
 		)
@@ -198,6 +213,26 @@ export class UpdateBuildService {
 			);
 	}
 
+	validateCandidate(candidate: UpdateCandidate): void {
+		const { packet, installation } = this.packet(candidate);
+		if (
+			!/^[a-f0-9-]{36}$/.test(candidate.candidateId) ||
+			candidate.artifactPath !==
+				join(this.root, candidate.candidateId, "package.tar") ||
+			candidate.baseReleaseId !== installation.activeRelease.releaseId ||
+			candidate.buildRecipeDigest !== installation.buildRecipe.digest ||
+			candidateSetDigest(packet.candidateSet) !== candidate.candidateSetDigest
+		)
+			throw new Error("Stale candidate binding");
+		assertPrivate(candidate.artifactPath, "file");
+		const actual = digest(
+			readBoundedBytes(candidate.artifactPath, 128 * 1024 * 1024),
+		);
+		if (actual !== candidate.artifactDigest)
+			throw new Error("Exact update package changed");
+		this.validate(candidate.manifest, actual, packet, installation);
+	}
+
 	async stageUpdate(input: {
 		packetId: string;
 		packetVersion: number;
@@ -212,16 +247,47 @@ export class UpdateBuildService {
 			throw new Error("Invalid update staging request");
 		const { packet, installation } = this.packet(input);
 		const task = this.options.store.getTask(packet.taskId)!;
+		const prior = this.options.store
+			.updateCandidates(input.targetInstallationId)
+			.find(
+				(entry) =>
+					entry.packetId === packet.packetId &&
+					entry.buildRecipeDigest === installation.buildRecipe.digest,
+			);
+		if (prior) {
+			this.validateCandidate(prior);
+			return prior;
+		}
 		const candidateId = randomUUID();
 		const directory = join(this.root, candidateId);
 		mkdirSync(directory, { mode: 0o700 });
 		try {
-			const output = await this.options.trustedBuild({
-				packet: structuredClone(packet),
-				candidateSetDigest: candidateSetDigest(packet.candidateSet),
-				installation: structuredClone(installation),
-				outputDirectory: directory,
-			});
+			const build = async (snapshot?: CandidateSnapshot) => {
+				if (
+					snapshot &&
+					(candidateSetDigest([snapshot.revision]) !==
+						candidateSetDigest(packet.candidateSet) ||
+						!snapshot.sourceTree)
+				)
+					throw new Error("Packaging snapshot does not match review evidence");
+				if (snapshot?.changedPaths.some(isProtectedUpdatePath))
+					throw new Error(
+						"Trust-root changes require an owner-controlled host upgrade",
+					);
+				const output = await this.options.trustedBuild({
+					packet: structuredClone(packet),
+					candidateSetDigest: candidateSetDigest(packet.candidateSet),
+					installation: structuredClone(installation),
+					outputDirectory: directory,
+					snapshot,
+				});
+				if (snapshot && output.manifest.localSourceTree !== snapshot.sourceTree)
+					throw new Error("Packager did not bind the exact source tree");
+				return output;
+			};
+			const output = this.options.withSnapshot
+				? await this.options.withSnapshot(packet, build)
+				: await build();
 			if (
 				!output ||
 				!(output.artifact instanceof Uint8Array) ||
@@ -258,6 +324,8 @@ export class UpdateBuildService {
 				currentReleaseId: installation.activeRelease.releaseId,
 				manifest: structuredClone(output.manifest),
 				verifiedAt: (this.options.now ?? Date.now)(),
+				verificationRecipeDigest: packet.recipe?.digest,
+				provenance: packet.evidence.provenance,
 			};
 			return this.options.store.saveUpdateCandidate(candidate);
 		} catch (error) {
@@ -272,5 +340,3 @@ export function createUpdateBuildService(
 ): UpdateBuildService {
 	return new UpdateBuildService(options);
 }
-
-export { sameStrings };

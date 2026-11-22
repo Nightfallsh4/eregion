@@ -56,6 +56,27 @@ test("only_explicit_self_update_task_has_install_intent", () => {
 			store,
 			registry,
 			operatorId: owner.id,
+			updateInstallation: (id) =>
+				id === "local-factory"
+					? {
+							installationId: id,
+							projectId: "eregion",
+							repoId: "core",
+							buildRecipe: { id: "owner", version: 1, digest: "d".repeat(64) },
+							activeRelease: {
+								releaseId: "installed",
+								baseReleaseId: "previous",
+								coordinatorPackageDigest: "e".repeat(64),
+								localSourceCommit: "a".repeat(40),
+								localSourceTree: "b".repeat(40),
+								schema: { minimum: 1, maximum: 99 },
+								checkpointCompatibility: "v1",
+								invocationCompatibility: "v1",
+								workerImageIds: ["worker"],
+							},
+							approvedWorkerImageIds: ["worker"],
+						}
+					: undefined,
 			tasks: createTaskService({ store, registry }),
 			repoPlans: createRepoPlanService({
 				store,
@@ -325,8 +346,9 @@ test("failed_or_stale_candidate_cannot_be_staged", async () =>
 			).rejects.toThrow(/package digest/i);
 		},
 		{
-			mutate: (manifest) =>
-				(manifest.coordinatorPackageDigest = "0".repeat(64)),
+			mutate: (manifest) => {
+				manifest.coordinatorPackageDigest = "0".repeat(64);
+			},
 		},
 	));
 

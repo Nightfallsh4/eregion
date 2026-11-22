@@ -185,6 +185,10 @@ export type DashboardFeature = (
 		redirect: (location: string) => Response;
 	},
 ) => Response | undefined | Promise<Response | undefined>;
+import { createDashboardUpdates } from "./dashboard-updates.js";
+import type { UpdateApprovalService } from "./update-approval.js";
+import type { UpdateJournalEntry } from "./update-journal.js";
+
 export interface DashboardServices {
 	secret: string;
 	features?: DashboardFeature[];
@@ -251,6 +255,8 @@ export function createFactoryDashboard(options: {
 	};
 	capabilities?: DashboardSnapshot["capabilities"];
 	localReview?: { validateApproval(request: DecisionRequest): Promise<void> };
+	updates?: UpdateApprovalService;
+	updateHistory?: () => Promise<UpdateJournalEntry[]>;
 	resources?: { validateApproval(request: DecisionRequest): Promise<void> };
 	resourceEnrollments?: LocalResourceEnrollment[];
 	actor: AuthenticatedActor;
@@ -267,7 +273,15 @@ export function createFactoryDashboard(options: {
 		management,
 	} = options;
 	const cursor = () => store.eventCursor();
-	const features: DashboardFeature[] = [];
+	const features: DashboardFeature[] = [
+		createDashboardUpdates({
+			store,
+			allowsScope,
+			history: options.updateHistory,
+			withdraw:
+				options.updates && ((id) => options.updates!.withdraw(actor, id)),
+		}),
+	];
 	if (actor.role === "operator" && (dispatcher || options.serviceStatus))
 		features.push(
 			createDashboardSchedules({
@@ -876,6 +890,16 @@ export function createFactoryDashboard(options: {
 			}),
 		resolveRequest: async (id, version, decision) => {
 			const request = store.getDecision(id);
+			if (request?.kind === "update_install" && decision.action === "approve") {
+				if (!options.updates || !allowsDecisionScope(request, allowsScope))
+					throw new Error("Update approval is unavailable");
+				return run("decision.resolve", () =>
+					options.updates!.approveInstall(actor, {
+						requestId: id,
+						expectedVersion: version,
+					}),
+				);
+			}
 			let verifiedPacketId: string | undefined;
 			if (request?.kind === "local_review") {
 				if (
@@ -1092,6 +1116,7 @@ export function createDashboardHandler(
 			url.pathname === "/operations" ||
 			url.pathname === "/settings" ||
 			url.pathname === "/schedules" ||
+			url.pathname === "/updates" ||
 			url.pathname === "/agents" ||
 			url.pathname === "/chat" ||
 			url.pathname.startsWith("/tasks/");

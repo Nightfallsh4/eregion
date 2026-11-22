@@ -573,6 +573,10 @@ export interface Task {
 		targetInstallationId: string;
 		threadId: ThreadId;
 		briefVersion: number;
+		baseReleaseId?: string;
+		baseSourceCommit?: string;
+		proposalId?: string;
+		sponsorship?: { policyRevision: number; submissionId: string };
 	};
 	/** Attached once by the scoped Project Manager before linked work begins. */
 	repoPlan?: RepoPlan;
@@ -677,6 +681,8 @@ export interface UpdateCandidate {
 	currentReleaseId: string;
 	manifest: ReleaseManifest;
 	verifiedAt: number;
+	verificationRecipeDigest?: string;
+	provenance?: VerificationEvidence["provenance"];
 	blocker?: string;
 }
 
@@ -687,9 +693,14 @@ export interface UpdateInstallIntent {
 	targetInstallationId: string;
 	artifactDigest: string;
 	baseReleaseId: string;
-	status: "queued" | "delivered" | "withdrawn" | "stale";
+	status: "queued" | "delivered" | "withdrawn" | "stale" | "settled";
 	createdAt: number;
 	acknowledgedAt?: number;
+	policyRevision?: number;
+	packetId?: PacketId;
+	packetVersion?: number;
+	candidateSetDigest?: string;
+	buildRecipeDigest?: string;
 }
 
 export interface ReviewPacket {
