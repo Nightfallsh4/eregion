@@ -70,6 +70,19 @@ Stock local review uses the passing automated recipe, not screenshots or manual 
 
 Logs for successful closed runs normally expire after 14 days, failures/cancellations after 30 days, with a 512 MiB cap on tracked raw files. Holds and pending evidence take precedence. Compact outcomes use a separate 180-day telemetry policy. Download needed integration evidence via the authenticated packet link while retained; source, branches and worktrees are outside this sweep.
 
+## Supervised coordinator service (Phase 04)
+
+Run the factory under a dedicated, unprivileged Linux account. Do not install the unit into an interactive Pi account, run it as root, or point it at a shared state root. The coordinator retains the existing foreground `serve` command for diagnosis and deliberate manual operation **only after the service is stopped**.
+
+1. Install the Eregion checkout under the dedicated account at `$HOME/.local/share/eregion`, create `$HOME/.config/eregion-factory/config.json` with mode `0600`, and create all configured state, clone, and workspace roots with mode `0700`. Keep the selected state root and installation private to that account.
+2. Copy `scripts/factory/eregion-factory.service` to `$HOME/.config/systemd/user/eregion-factory.service`. Its `ExecStart` assumes the installation path above; adjust that one fixed path during OS-owner bootstrap if your installation differs. Do not add shell snippets, arbitrary unit arguments, or credentials to the unit.
+3. As the dedicated account, run `systemctl --user daemon-reload`, `systemctl --user enable --now eregion-factory.service`, and (for boot without an interactive login) have the OS owner run `loginctl enable-linger FACTORY_USER`. Inspect startup with `systemctl --user status eregion-factory.service` and `journalctl --user-unit eregion-factory.service`.
+4. Run `bun run factory -- doctor --config "$EREGION_FACTORY_CONFIG"` before enabling ordinary work. It reports the read-only service projection: coordinator ownership/health, last restart, normal maintenance mode, and active versus staged settings revisions. Loading Pi or opening the dashboard never starts the daemon; closing the browser never stops it.
+
+`serve` creates one private coordinator lease for the selected state root before opening SQLite. A second writable process is rejected. If a prior process exited unclearly, the lease is deliberately not stolen: stop or fence the prior coordinator and workers, preserve state for diagnosis, then have the OS owner perform recovery. Never delete a lock merely because a browser disconnected.
+
+Supervisor-bound settings remain staged until the maintenance boundary is available. A failed service preflight leaves the known-good active revision untouched. To recover access after a bad staged identity, listener, secret, runner, or state-root change, keep the currently enabled unit and previous private config/state backup until the supervised change has passed its health check.
+
 ## First Mate chat and exact local review
 
 Open **First Mate chat** on the dashboard and create a topic for each change. Describe the request there; First Mate can hand the topic to its Project Manager without making you repeat the brief. Discussion alone never queues work. Review the current brief's project, exact repository IDs, request, acceptance criteria, and optional workflow. Correct the scope with **Draft or edit brief** if necessary, then select **Start task from brief**. Superseded briefs cannot start work. Ordinary starts do not ask for another approval; clarifications, permissions, and opted-in design sign-off still do.

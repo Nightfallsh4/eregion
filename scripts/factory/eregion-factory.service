@@ -1,0 +1,18 @@
+[Unit]
+Description=Eregion Factory coordinator
+Documentation=file:%h/.local/share/eregion/docs/factory-local-pilot.md
+After=default.target
+
+[Service]
+Type=simple
+# Install Eregion under this dedicated account, or replace this path during
+# owner bootstrap. The coordinator accepts only its private local config.
+ExecStart=/usr/bin/env bun %h/.local/share/eregion/extensions/eregion/factory/cli.ts serve --config %h/.config/eregion-factory/config.json
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -53,6 +53,10 @@ import {
 	parseRetention,
 } from "./settings-registry.js";
 import { FactorySettingsService } from "./settings-service.js";
+import {
+	acquireCoordinatorWriterLock,
+	readServiceStatus,
+} from "./service-control.js";
 import { startPreviewServer } from "./dashboard-previews.js";
 import { RuntimeProjectRegistry } from "./runtime-registry.js";
 import {
@@ -1144,17 +1148,37 @@ export async function runFactoryCli(
 		const snapshot = inspectSettingsForDoctor(stateDir, legacy);
 		output(
 			JSON.stringify(
-				await factoryDoctor(
-					parseFactoryConfig(snapshot.document ?? legacy, path),
-					snapshot.report,
-				),
+				{
+					...(await factoryDoctor(
+						parseFactoryConfig(snapshot.document ?? legacy, path),
+						snapshot.report,
+					)),
+					service: readServiceStatus({ stateDir, legacy }),
+				},
 				null,
 				2,
 			),
 		);
 		return;
 	}
-	const store = FactoryStore.open(stateDir);
+	const writer =
+		route === "serve"
+			? (() => {
+					parseFactoryConfig(legacy, path);
+					return acquireCoordinatorWriterLock({
+						stateDir,
+						installationPath: dirname(resolve(path)),
+					});
+				})()
+			: undefined;
+	const store = (() => {
+		try {
+			return FactoryStore.open(stateDir);
+		} catch (error) {
+			writer?.release();
+			throw error;
+		}
+	})();
 	try {
 		const settingsService = new FactorySettingsService({
 			store,
@@ -1402,6 +1426,7 @@ export async function runFactoryCli(
 		}
 	} finally {
 		store.close();
+		writer?.release();
 	}
 }
 
