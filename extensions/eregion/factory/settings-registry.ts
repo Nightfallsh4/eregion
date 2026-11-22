@@ -159,6 +159,11 @@ export const SETTINGS: readonly SettingDescriptor[] = Object.freeze([
 		reason:
 			"Replacement requires a supervised restart; the previous session is not changed in foreground serve",
 	}),
+	restart("piBroker.socketPath", string, {
+		scope: "host",
+		reason: "Owner-enrolled protected local socket; no worker access",
+	}),
+	restart("piBroker.installationId", string),
 	restart("management.endpoint", string),
 	restart("management.models"),
 	restart("management.timeoutMs", int(1, 30_000), {
@@ -378,6 +383,7 @@ export const resettableSettings = new Set([
 	"improvement",
 	"localProjects",
 	"management",
+	"piBroker",
 	"delegation",
 	"retention",
 ]);

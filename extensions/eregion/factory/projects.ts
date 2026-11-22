@@ -164,10 +164,11 @@ function intent(
 	const input = value as Record<string, unknown>;
 	if (!Number.isSafeInteger(input.version) || (input.version as number) < 1)
 		throw new Error("Invalid intent version");
-	const standingPreferences = strings(
-		input.standingPreferences,
-		"standing preferences",
-	);
+	const standingPreferences =
+		Array.isArray(input.standingPreferences) &&
+		!input.standingPreferences.length
+			? []
+			: strings(input.standingPreferences, "standing preferences");
 	if (
 		!input.priorities ||
 		typeof input.priorities !== "object" ||
@@ -193,10 +194,7 @@ export class ProjectRegistry {
 	intent: OperatorIntent;
 
 	constructor(projects: ProjectCharter[], operatorIntent: OperatorIntent) {
-		if (
-			!projects.length ||
-			new Set(projects.map((project) => project.id)).size !== projects.length
-		)
+		if (new Set(projects.map((project) => project.id)).size !== projects.length)
 			throw new Error("Project IDs must be unique");
 		this.projects = new Map(projects.map((project) => [project.id, project]));
 		this.intent = intent(operatorIntent, this.projects);

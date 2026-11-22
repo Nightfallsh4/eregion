@@ -678,7 +678,54 @@ export function createCommandDispatcher({
 			actor: AuthenticatedActor,
 			value: unknown,
 		): Promise<CommandResult> {
-			return applyCommand(actor, value);
+			if (!obj(value) || value.action !== "model.select")
+				return applyCommand(actor, value);
+			try {
+				admit?.();
+				assertOperator(actor, operatorId);
+				const { scope, agentId, expectedRevision, nonce, provider, model } =
+					value;
+				if (
+					!catalog ||
+					typeof scope !== "string" ||
+					typeof agentId !== "string" ||
+					typeof expectedRevision !== "number" ||
+					!posVersion(expectedRevision) ||
+					typeof nonce !== "string" ||
+					typeof provider !== "string" ||
+					typeof model !== "string" ||
+					Object.keys(value).some(
+						(key) =>
+							![
+								"action",
+								"scope",
+								"agentId",
+								"expectedRevision",
+								"nonce",
+								"provider",
+								"model",
+							].includes(key),
+					)
+				)
+					throw new Error("Invalid operator model selection");
+				const result = await catalog.setAgentModel(actor, {
+					scope,
+					agentId,
+					expectedRevision,
+					submissionId: nonce,
+					provider,
+					model,
+				});
+				return { status: "applied", revision: result.revision };
+			} catch (error) {
+				return {
+					status: "blocked",
+					reason:
+						error instanceof Error
+							? error.message
+							: "Model selection was blocked",
+				};
+			}
 		},
 		confirmPermission(
 			actor: AuthenticatedActor,

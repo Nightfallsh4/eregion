@@ -188,6 +188,12 @@ export function createModelBackedManagerProvider(
 				),
 			signal,
 			profile?.(context),
+			{
+				taskId: context.task.id,
+				jobId: context.task.id,
+				attempt: 1,
+				phaseId: "task-triage",
+			},
 		);
 }
 export interface ManagerServiceOptions {

@@ -3,6 +3,12 @@ import { readFileSync } from "node:fs";
 import { packagePath } from "../package-paths.js";
 import type { AuthenticatedActor } from "./contracts.js";
 import type { ManagementConfig, ModelRole } from "./model-provider.js";
+import {
+	parsePiModel,
+	PiBrokerError,
+	type FactoryPiModel,
+} from "./pi-broker-protocol.js";
+import type { PiBrokerClient } from "./pi-broker-transport.js";
 import type { ProjectRegistry } from "./projects.js";
 import type { FactoryStore } from "./store.js";
 import { factoryRoles, type FactoryWorkflowId } from "./workflow-policy.js";
@@ -67,6 +73,25 @@ export interface PinnedWorkflowProfiles {
 	workflow: FactoryWorkflowId;
 	profiles: Partial<Record<WorkerAgentId, PinnedAgentProfile>>;
 }
+export interface FactoryReadiness {
+	projects: "ready" | "no-projects";
+	broker: "ready" | "broker-unavailable" | "not-enrolled";
+	models: FactoryPiModel[];
+	agents: Partial<
+		Record<
+			AgentId,
+			"ready" | "not-authenticated" | "broker-unavailable" | "model-unavailable"
+		>
+	>;
+}
+export interface AgentModelSelection {
+	agentId: string;
+	scope: string;
+	expectedRevision: number;
+	provider: string;
+	model: string;
+	submissionId: string;
+}
 export interface AgentEffectiveProfile extends PinnedAgentProfile {
 	scope: string;
 	stage: string;
@@ -116,6 +141,7 @@ export class FactoryAgentCatalog {
 			profileProtocol: number;
 			workerModel: () => string | undefined;
 			managementModels?: ManagementConfig["models"];
+			piInventory?: PiBrokerClient["inventory"];
 			firstMateProjects?: readonly string[];
 			redact?: () => readonly string[];
 		},
@@ -175,6 +201,127 @@ export class FactoryAgentCatalog {
 		return target.map((agentId) => {
 			const profile = this.resolveAgentProfile({ agentId, scope });
 			return { ...profile, editable: this.canEdit(actor, agentId, scope) };
+		});
+	}
+	usesPiBroker(agentId: string): boolean {
+		return Boolean(this.opt.piInventory && Object.hasOwn(MANAGEMENT, agentId));
+	}
+	async piReadiness(
+		actor: AuthenticatedActor,
+		scope: string,
+	): Promise<FactoryReadiness> {
+		const profiles = this.getAgentCatalog(actor, scope);
+		const status: FactoryReadiness = {
+			projects: this.opt.registry.projects.size ? "ready" : "no-projects",
+			broker: this.opt.piInventory ? "broker-unavailable" : "not-enrolled",
+			models: [],
+			agents: {},
+		};
+		if (!this.opt.piInventory || !this.operator(actor)) return status;
+		try {
+			const inventory = await this.opt.piInventory();
+			status.broker = "ready";
+			status.models = inventory.models.filter(({ provider, id }) =>
+				inventory.allowed.includes(`${provider}/${id}`),
+			);
+		} catch {
+			/* An unreachable or incompatible broker does not block the dashboard. */
+		}
+		for (const profile of profiles.filter(({ agentId }) =>
+			this.usesPiBroker(agentId),
+		)) {
+			const model = status.models.find(
+				({ provider, id }) => `${provider}/${id}` === profile.model,
+			);
+			status.agents[profile.agentId] =
+				status.broker !== "ready"
+					? "broker-unavailable"
+					: model?.available
+						? "ready"
+						: model?.reason === "not-authenticated"
+							? "not-authenticated"
+							: "model-unavailable";
+		}
+		return status;
+	}
+	async setAgentModel(
+		actor: AuthenticatedActor,
+		change: AgentModelSelection,
+	): Promise<AgentEffectiveProfile> {
+		const { agentId, scope, expectedRevision, provider, model, submissionId } =
+			change;
+		if (
+			!this.operator(actor) ||
+			!this.usesPiBroker(agentId) ||
+			!this.opt.piInventory ||
+			!this.canEdit(actor, agentId, scope)
+		)
+			throw new Error(
+				"Only the operator may select models for a Pi-backed agent in scope",
+			);
+		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId))
+			throw new Error("Invalid model selection submission ID");
+		const selection = `${provider}/${model}`;
+		const parsed = parsePiModel(selection);
+		if (parsed.provider !== provider || parsed.model !== model)
+			throw new Error("Invalid Pi model selection");
+		const key = profileKey(agentId, scope);
+		const requestFingerprint = hash(
+			JSON.stringify(["model.select", key, selection, expectedRevision]),
+		);
+		const actorKey = JSON.stringify([actor.role, actor.id]);
+		const prior = () => {
+			const found = this.opt.store.savedCommand<{ revision: number }>(
+				actorKey,
+				submissionId,
+			);
+			if (!found) return;
+			if (found.fingerprint !== requestFingerprint)
+				throw new Error("Command nonce already binds different input");
+			return this.resolveAgentProfile({
+				agentId,
+				scope,
+				revision: found.result.revision,
+			});
+		};
+		const replay = prior();
+		if (replay) return replay;
+		const inventory = await this.opt.piInventory().catch(() => {
+			throw new PiBrokerError("broker-unavailable");
+		});
+		const row =
+			inventory.allowed.includes(selection) &&
+			inventory.models.find(
+				(entry) => entry.provider === provider && entry.id === model,
+			);
+		if (!row) throw new PiBrokerError("model-unavailable");
+		if (!row.available)
+			throw new PiBrokerError(row.reason ?? "model-unavailable");
+		return this.opt.store.settingsTransaction(() => {
+			const duplicate = prior();
+			if (duplicate) return duplicate;
+			const current = this.resolveAgentProfile({ agentId, scope });
+			if (current.revision !== expectedRevision)
+				throw new Error("Stale agent profile revision");
+			const patch = this.opt.store.agentRevision<ProfilePatch>(
+				"profile",
+				key,
+			)?.body;
+			const revision = expectedRevision + 1;
+			this.opt.store.saveAgentRevision("profile", key, revision, {
+				...patch,
+				model: selection,
+			});
+			this.opt.store.saveCommand(actorKey, submissionId, requestFingerprint, {
+				revision,
+			});
+			this.opt.store.recordCommandEvent(
+				Date.now(),
+				scope,
+				"model.select",
+				"applied",
+			);
+			return this.resolveAgentProfile({ agentId, scope, revision });
 		});
 	}
 	permission(
@@ -304,7 +451,9 @@ export class FactoryAgentCatalog {
 					? models?.projectManager
 					: models?.improvement;
 		const compatible = this.opt.profileProtocol === AGENT_PROFILE_PROTOCOL;
-		const editable = worker ? compatible : Boolean(defaultModel);
+		const editable = worker
+			? compatible
+			: Boolean(defaultModel) || this.usesPiBroker(agentId);
 		const row =
 			editable && input.revision !== 1
 				? this.opt.store.agentRevision<ProfilePatch>(
@@ -403,6 +552,13 @@ export class FactoryAgentCatalog {
 				this.opt.redact?.().some((s) => s && patch.systemPrompt?.includes(s)))
 		)
 			throw new Error("Invalid profile prompt");
+		if (
+			patch.model !== undefined &&
+			(!this.operator(actor) || this.usesPiBroker(agentId))
+		)
+			throw new Error(
+				"Use the operator model selection control for a Pi-backed profile",
+			);
 		if (
 			patch.model !== undefined &&
 			(!bounded(patch.model, 512) ||

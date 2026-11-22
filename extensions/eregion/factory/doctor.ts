@@ -5,7 +5,8 @@ import {
 	readPrivateSettingsDocument,
 	type SettingsManifest,
 } from "./settings-service.js";
-import type { FactoryConfig } from "./cli.js";
+import { configuredRepos, type FactoryConfig } from "./cli.js";
+import { connectPiBroker } from "./pi-broker-transport.js";
 import { inspectOwnerResource } from "./resource-overlays.js";
 import { assertPrivate, FACTORY_SCHEMA, FactoryStore } from "./store.js";
 import { FactoryMaintenance } from "./maintenance.js";
@@ -127,26 +128,31 @@ export function runnerCommand(
 		XDG_CONFIG_HOME,
 		DBUS_SESSION_BUS_ADDRESS,
 	} = process.env;
-	return (argv) =>
-		execCommand(config.sandbox.runner, argv, config.repo.clonePath, {
+	const profile = config.sandbox;
+	return async (argv) => {
+		if (!profile) throw new Error("No worker runner enrolled");
+		return execCommand(profile.runner, argv, config.repo?.clonePath ?? "/", {
 			PATH,
 			HOME,
 			XDG_RUNTIME_DIR,
 			XDG_CONFIG_HOME,
 			DBUS_SESSION_BUS_ADDRESS,
 		});
+	};
 }
 export async function factoryImagePresent(
 	config: FactoryConfig,
 ): Promise<boolean> {
+	const profile = config.sandbox;
+	if (!profile) return false;
 	return runnerCommand(config)([
 		"image",
 		"inspect",
 		"--format",
 		"{{.Id}}",
-		config.sandbox.image,
+		profile.image,
 	]).then(
-		(id) => id.trim().replace(/^sha256:/, "") === config.sandbox.image.slice(7),
+		(id) => id.trim().replace(/^sha256:/, "") === profile.image.slice(7),
 		() => false,
 	);
 }
@@ -154,16 +160,18 @@ export async function factoryImagePresent(
 export async function factoryImageProfileProtocol(
 	config: FactoryConfig,
 ): Promise<number> {
+	const profile = config.sandbox;
+	if (!profile) return 0;
 	return runnerCommand(config)([
 		"image",
 		"inspect",
 		"--format",
 		'{{.Id}} {{index .Labels "org.eregion.factory-profile-protocol"}}',
-		config.sandbox.image,
+		profile.image,
 	]).then(
 		(value) => {
 			const [id, version] = value.trim().split(/\s+/);
-			return id.replace(/^sha256:/, "") === config.sandbox.image.slice(7) &&
+			return id.replace(/^sha256:/, "") === profile.image.slice(7) &&
 				version === "1"
 				? 1
 				: 0;
@@ -177,9 +185,10 @@ export async function factoryDoctor(
 	settings?: SettingsDiagnostic,
 ) {
 	const run = runnerCommand(config);
-	const repo = config.repo.clonePath;
+	const repo = config.repo?.clonePath;
 	const git = gitEnvironment();
 	const worktrunk = async () => {
+		if (!repo) return { usable: false, reason: "no-projects" };
 		try {
 			const version = (
 				await execCommand("wt", ["--version"], repo, git)
@@ -197,6 +206,24 @@ export async function factoryDoctor(
 		}
 	};
 	const model = async () => {
+		if (config.piBroker) {
+			try {
+				const { models, allowed } = await connectPiBroker(
+					config.piBroker.socketPath,
+					config.piBroker.installationId,
+				).inventory(AbortSignal.timeout(2000));
+				const enrolled = models.filter(({ provider, id }) =>
+					allowed.includes(`${provider}/${id}`),
+				);
+				return enrolled.some((entry) => entry.available)
+					? "ready"
+					: enrolled.some((entry) => entry.reason === "not-authenticated")
+						? "not-authenticated"
+						: "model-unavailable";
+			} catch {
+				return "broker-unavailable";
+			}
+		}
 		if (!config.management) return "not enrolled";
 		try {
 			const response = await fetch(config.management.endpoint, {
@@ -239,7 +266,7 @@ export async function factoryDoctor(
 	);
 	const localResources = await Promise.all(
 		(config.improvement?.localResources ?? []).map(async (entry) => {
-			const owner = (config.repos ?? [config.repo]).find(
+			const owner = configuredRepos(config).find(
 				(repo) => repo.projectId === entry.ownerProjectId,
 			);
 			let knownGood = false;
@@ -260,6 +287,7 @@ export async function factoryDoctor(
 	);
 	return {
 		config: "valid",
+		projectReadiness: configuredRepos(config).length ? "ready" : "no-projects",
 		database: database(config.stateDir),
 		worktrunk: wt,
 		runner: { rootless, imagePresent, profileProtocol },

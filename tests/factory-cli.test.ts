@@ -31,7 +31,7 @@ function fixture(
 	launch: "confirmed" | "uncertain" | "mismatch" = "confirmed",
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "factory-cli-"));
-	const config: FactoryConfig = {
+	const config = {
 		stateDir: join(dir, "state"),
 		operatorId: "owner",
 		repo: {
@@ -48,7 +48,7 @@ function fixture(
 			},
 		},
 		sandbox: { runner: "/usr/bin/podman", image: `sha256:${"a".repeat(64)}` },
-	};
+	} satisfies FactoryConfig;
 	mkdirSync(config.repo.clonePath, { mode: 0o700 });
 	mkdirSync(config.repo.workspaceRoot, { mode: 0o700 });
 	const file = join(dir, "config.json");

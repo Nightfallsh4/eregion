@@ -112,11 +112,14 @@ import {
 } from "./resource-overlays.js";
 import {
 	createFactoryModelProvider,
+	createPiManagementProvider,
 	managementCapability as resolveManagementCapability,
 	parseManagementConfig,
 	type ManagementCapability,
 	type ManagementConfig,
 } from "./model-provider.js";
+import { connectPiBroker } from "./pi-broker-transport.js";
+import { piId } from "./pi-broker-validation.js";
 import { isCommitSha } from "./forge.js";
 import { REVIEW_BUNDLE } from "./reviewer-candidate.js";
 import { startDashboard } from "./http.js";
@@ -151,10 +154,11 @@ export interface FactoryConfig {
 	firstMateProjects?: readonly string[];
 	stateDir: string;
 	operatorId: string;
-	repo: EnrolledRepo;
+	repo?: EnrolledRepo;
 	/** If configured, overrides the legacy single enrollment. */
 	repos?: EnrolledRepo[];
-	sandbox: LinuxSandboxProfile;
+	sandbox?: LinuxSandboxProfile;
+	piBroker?: { socketPath: string; installationId: string };
 	model?: string;
 	projectRegistry?: ProjectRegistry;
 	dashboard?: { secret: string; port: number };
@@ -176,6 +180,13 @@ export interface FactoryConfig {
 		allowedResources: ReadonlyMap<string, readonly string[]>;
 		localResources?: LocalResourceEnrollment[];
 	};
+}
+export function configuredRepos(config: FactoryConfig): EnrolledRepo[] {
+	return config.repos ?? (config.repo ? [config.repo] : []);
+}
+function requireFactoryRepo(config: FactoryConfig): EnrolledRepo {
+	if (!config.repo) throw new Error("No repository is enrolled");
+	return config.repo;
 }
 function text(value: unknown, label: string, max: number): string {
 	if (
@@ -222,7 +233,7 @@ function releaseEnrollment(
 	const credentialsFile = safeMountPath(
 		text(input.credentialsFile, "release credentials path", 4096),
 	);
-	const repos = config.repos ?? [config.repo];
+	const repos = configuredRepos(config);
 	const workerRoots = [
 		config.stateDir,
 		...repos.flatMap(({ clonePath, workspaceRoot }) => [
@@ -311,7 +322,8 @@ export function parseFactoryConfig(
 	input: Record<string, unknown>,
 	path: string,
 ): FactoryConfig {
-	const sandbox = record(input.sandbox);
+	const sandbox =
+		input.sandbox === undefined ? undefined : record(input.sandbox);
 	const projectRegistry =
 		input.projects === undefined && input.intent === undefined
 			? undefined
@@ -322,7 +334,7 @@ export function parseFactoryConfig(
 			input.repo !== undefined ||
 			!projectRegistry ||
 			!Array.isArray(input.repos) ||
-			!input.repos.length ||
+			(!input.repos.length && projectRegistry.projects.size > 0) ||
 			input.repos.length > 100
 		)
 			throw new Error(
@@ -334,7 +346,23 @@ export function parseFactoryConfig(
 		input.management === undefined
 			? undefined
 			: parseManagementConfig(input.management);
-	if (management && !projectRegistry)
+	let piBroker: FactoryConfig["piBroker"];
+	if (input.piBroker !== undefined) {
+		const { socketPath, installationId, ...extra } = record(input.piBroker);
+		if (
+			management ||
+			!piId(installationId) ||
+			typeof socketPath !== "string" ||
+			Buffer.byteLength(socketPath) > 100 ||
+			Object.keys(extra).length
+		)
+			throw new Error(
+				"Invalid Pi broker enrollment; choose one management transport",
+			);
+		piBroker = { installationId, socketPath: safeMountPath(socketPath) };
+	}
+	const managed = Boolean(management || piBroker);
+	if (managed && !projectRegistry)
 		throw new Error("Management requires a project registry");
 	const config: FactoryConfig = {
 		stateDir: configStateDir(input),
@@ -343,22 +371,24 @@ export function parseFactoryConfig(
 				? undefined
 				: parseRetention(input.retention),
 		operatorId: component(input.operatorId),
-		repo: repos?.[0] ?? enrollment(input.repo),
+		repo: repos === undefined ? enrollment(input.repo) : repos[0],
 		repos,
-		sandbox: {
-			runner: safeMountPath(text(sandbox.runner, "runner path", 4096)),
-			image: text(sandbox.image, "image ID", 71),
-		},
+		sandbox: sandbox
+			? {
+					runner: safeMountPath(text(sandbox.runner, "runner path", 4096)),
+					image: text(sandbox.image, "image ID", 71),
+				}
+			: undefined,
+		piBroker,
 		model:
 			input.model === undefined
 				? undefined
 				: text(input.model, "pinned provider/model", 512),
 		projectRegistry,
 		management,
-		managementCapability: resolveManagementCapability(
-			management,
-			Boolean(projectRegistry),
-		),
+		managementCapability: piBroker
+			? "model-backed"
+			: resolveManagementCapability(management, Boolean(projectRegistry)),
 		dashboard:
 			input.dashboard === undefined
 				? undefined
@@ -379,11 +409,12 @@ export function parseFactoryConfig(
 					})(),
 	};
 	if (
-		!/^sha256:[a-f0-9]{64}$/.test(config.sandbox.image) ||
+		(!config.sandbox && (config.repo || input.localProjects !== undefined)) ||
+		(config.sandbox && !/^sha256:[a-f0-9]{64}$/.test(config.sandbox.image)) ||
 		(config.model && !/^[a-zA-Z0-9_.-]+\/[^\s]+$/.test(config.model))
 	)
 		throw new Error("Invalid Worktrunk or sandbox policy");
-	const enrolled = config.repos ?? [config.repo];
+	const enrolled = configuredRepos(config);
 	const identities = new Set<string>();
 	for (const repo of enrolled) {
 		const key = JSON.stringify([repo.projectId, repo.repoId]);
@@ -408,7 +439,7 @@ export function parseFactoryConfig(
 			throw new Error(
 				"Integration recipe repository is not enrolled for execution",
 			);
-		if (charter.integrationRecipes?.length && !management)
+		if (charter.integrationRecipes?.length && !managed)
 			throw new Error("Integration recipes require enrolled management");
 	}
 	const dirs = [
@@ -426,6 +457,17 @@ export function parseFactoryConfig(
 		)
 	)
 		throw new Error("Factory state, clone and workspaces must be separate");
+	const brokerSocketPath = piBroker?.socketPath;
+	if (
+		brokerSocketPath &&
+		dirs.some(
+			(root) =>
+				brokerSocketPath === root || brokerSocketPath.startsWith(`${root}/`),
+		)
+	)
+		throw new Error(
+			"Pi administrative socket must be outside state and worker roots",
+		);
 	for (const repo of enrolled) {
 		assertPrivate(repo.clonePath, "directory");
 		assertPrivate(repo.workspaceRoot, "directory");
@@ -468,7 +510,7 @@ export function parseFactoryConfig(
 		const { firstMateProjects, quickFix } = record(input.delegation);
 		if (firstMateProjects !== undefined) {
 			if (
-				!management ||
+				!managed ||
 				!Array.isArray(firstMateProjects) ||
 				firstMateProjects.length > 100 ||
 				new Set(firstMateProjects).size !== firstMateProjects.length ||
@@ -482,7 +524,7 @@ export function parseFactoryConfig(
 		const quickFixPolicy = parseQuickFixPolicy(quickFix);
 		if (
 			quickFixPolicy.enabled &&
-			(!management || !projectRegistry?.project(quickFixPolicy.projectId))
+			(!managed || !projectRegistry?.project(quickFixPolicy.projectId))
 		)
 			throw new Error("Quick-fix delegation requires a managed project");
 	}
@@ -492,7 +534,7 @@ export function parseFactoryConfig(
 		const list = settings.previewProjects ?? [];
 		if (
 			!config.dashboard ||
-			!management ||
+			!managed ||
 			!projectRegistry ||
 			typeof previewPort !== "number" ||
 			!Number.isSafeInteger(previewPort) ||
@@ -522,7 +564,8 @@ export function parseFactoryConfig(
 						dir.startsWith(`${root}/`) ||
 						root.startsWith(`${dir}/`),
 				) ||
-				resolve(path).startsWith(`${root}/`)
+				resolve(path).startsWith(`${root}/`) ||
+				piBroker?.socketPath.startsWith(`${root}/`)
 			)
 				throw new Error(
 					"Managed root must be separate from configuration, state and existing workers",
@@ -547,7 +590,7 @@ export function parseFactoryConfig(
 			throw new Error("Release credentials must be outside the managed root");
 	}
 	if (input.improvement !== undefined) {
-		if (!config.management?.models.improvement)
+		if (!piBroker && !config.management?.models.improvement)
 			throw new Error(
 				"Improvement configuration requires an enrolled improvement model",
 			);
@@ -591,7 +634,7 @@ function improvementEnrollment(
 	if (!Array.isArray(localResources) || localResources.length > 20)
 		throw new Error("Invalid local planner resource enrollment");
 	const targets = new Set<string>();
-	const enrolledRepos = config.repos ?? [config.repo];
+	const enrolledRepos = configuredRepos(config);
 	const enrollments = localResources.map(
 		(value: unknown): LocalResourceEnrollment => {
 			const entry = record(value);
@@ -628,7 +671,7 @@ function improvementEnrollment(
 function allowsScope(config: FactoryConfig, scope: DecisionScope): boolean {
 	if (!scope.repoId && config.projectRegistry)
 		return Boolean(config.projectRegistry.project(scope.projectId));
-	return (config.repos ?? [config.repo]).some(
+	return configuredRepos(config).some(
 		(repo) =>
 			repo.projectId === scope.projectId &&
 			(!scope.repoId || repo.repoId === scope.repoId),
@@ -640,7 +683,7 @@ function allowsRepo(
 	projectId: string,
 	repoId: string,
 ): boolean {
-	return (config.repos ?? [config.repo]).some(
+	return configuredRepos(config).some(
 		(repo) => repo.projectId === projectId && repo.repoId === repoId,
 	);
 }
@@ -712,7 +755,7 @@ function projectEnrollment(
 		? new ProjectEnrollmentService({
 				store,
 				ownerRegistry,
-				ownerRepos: config.repos ?? [config.repo],
+				ownerRepos: configuredRepos(config),
 				readOnly,
 				strictRecovery,
 				prepare: (record) => prepareProjectEnrollment(config, record),
@@ -728,9 +771,9 @@ function localReviewService(
 	registry: ProjectRegistry | undefined = config.projectRegistry,
 	repos: Parameters<
 		typeof createLocalReviewService
-	>[0]["repos"] = config.repos ?? [config.repo],
+	>[0]["repos"] = configuredRepos(config),
 ) {
-	if (!registry) return undefined;
+	if (!registry || !config.sandbox) return undefined;
 	const run = createIntegrationRunner(config.sandbox, store.stateDir);
 	const bounded = createIntegrationRunner(
 		config.sandbox,
@@ -766,7 +809,7 @@ function resourceService(
 				worktrees,
 				candidates,
 				enrollments,
-				repos: config.repos ?? [config.repo],
+				repos: configuredRepos(config),
 				operatorId: config.operatorId,
 			})
 		: undefined;
@@ -792,7 +835,8 @@ function fingerprint(config: FactoryConfig): string {
 		workspaceRoot,
 		baseRef,
 		worktrunkPolicy,
-	} = config.repo;
+	} = requireFactoryRepo(config);
+	if (!config.sandbox) throw new Error("No sandbox is enrolled");
 	return createHash("sha256")
 		.update(
 			JSON.stringify([
@@ -909,7 +953,7 @@ export class FactoryCoordinator {
 		private readonly worktrees: Provisioner = new WorktreeProvisioner(),
 		private readonly sandbox: Sandbox = new WorkerSandbox(
 			config.sandbox,
-			config.repo,
+			requireFactoryRepo(config),
 			store.stateDir,
 		),
 		private readonly options: CoordinatorOptions = {},
@@ -927,10 +971,11 @@ export class FactoryCoordinator {
 	private async advance(): Promise<void> {
 		const now = (this.options.now ?? Date.now)();
 		const configFingerprint = fingerprint(this.config);
+		const repo = requireFactoryRepo(this.config);
 		const ownsJob = (job: FactoryJob) =>
 			job.configFingerprint === configFingerprint &&
-			job.key.projectId === this.config.repo.projectId &&
-			job.key.repoId === this.config.repo.repoId;
+			job.key.projectId === repo.projectId &&
+			job.key.repoId === repo.repoId;
 		for (const row of this.store.jobs().filter(ownsJob))
 			if (!row.closed && this.options.authorised?.(row) === false)
 				this.store.cancelJob(row.key, now);
@@ -976,7 +1021,7 @@ export class FactoryCoordinator {
 					try {
 						await this.worktrees.ensureWorktree(
 							running.key,
-							this.config.repo,
+							repo,
 							input.workspace.baseSha,
 							input.workspace,
 						);
@@ -1022,7 +1067,7 @@ export class FactoryCoordinator {
 							throw new Error("Missing independent candidate verification");
 						await this.worktrees.acceptReviewerCandidate(
 							running.key,
-							this.config.repo,
+							repo,
 							input.workspace,
 							join(attempt, REVIEW_BUNDLE),
 							outcome.reviewCommitSha,
@@ -1040,9 +1085,11 @@ export class FactoryCoordinator {
 						now,
 						this.config.operatorId,
 						{
-							routeClarification: Boolean(this.config.management),
+							routeClarification: Boolean(
+								this.config.management || this.config.piBroker,
+							),
 							retryCeiling:
-								this.config.management &&
+								(this.config.management || this.config.piBroker) &&
 								this.config.projectRegistry
 									?.project(running.key.projectId)
 									?.actions.includes("add_one_retry")
@@ -1095,12 +1142,11 @@ export class FactoryCoordinator {
 		try {
 			const current = this.store.getJob(lease.key);
 			if (!current) throw new Error("Reserved job is missing");
-			const base =
-				current.baseSha ?? (await this.worktrees.resolveBase(this.config.repo));
+			const base = current.baseSha ?? (await this.worktrees.resolveBase(repo));
 			this.store.pinBase(lease, base);
 			const workspace = await this.worktrees.ensureWorktree(
 				lease.key,
-				this.config.repo,
+				repo,
 				base,
 				current.workspace,
 			);
@@ -1432,11 +1478,12 @@ async function runMutation(
 					);
 					return;
 				}
-				if (project !== config.repo.projectId)
+				const repo = requireFactoryRepo(config);
+				if (project !== repo.projectId)
 					throw new Error("Project is not enrolled");
 				const key: RepoRunKey = {
-					projectId: config.repo.projectId,
-					repoId: config.repo.repoId,
+					projectId: repo.projectId,
+					repoId: repo.repoId,
 					taskId: randomUUID(),
 					jobId: randomUUID(),
 				};
@@ -1445,7 +1492,7 @@ async function runMutation(
 					text(flags.get("title"), "title", 256),
 					{
 						request: text(flags.get("request"), "request", 24_000),
-						qualityProfile: config.repo.qualityProfile,
+						qualityProfile: repo.qualityProfile,
 						model: config.model,
 					},
 					fingerprint(config),
@@ -1554,8 +1601,7 @@ function validateCandidateBindings(
 	enrollment: ProjectEnrollmentService | undefined,
 ) {
 	const active = enrollment?.currentRuntime();
-	const repos = active?.workers.map((w) => w.repo) ??
-		config.repos ?? [config.repo];
+	const repos = active?.workers.map((w) => w.repo) ?? configuredRepos(config);
 	const registry = active?.registry;
 	const scoped = { ...config, repos, projectRegistry: registry };
 	for (const row of store.jobs()) {
@@ -1911,7 +1957,12 @@ async function serve(
 	settingsService: FactorySettingsService,
 	maintenance: FactoryMaintenance,
 ): Promise<void> {
-	if (!runtime.createSandbox && !(await factoryImagePresent(config)))
+	if (
+		config.sandbox &&
+		!runtime.createSandbox &&
+		!(await factoryImagePresent(config)) &&
+		(configuredRepos(config).length || config.localProjects)
+	)
 		throw new Error(
 			"Pinned local worker image was not found; run factory doctor (images are never pulled)",
 		);
@@ -1926,8 +1977,9 @@ async function serve(
 	);
 	if (runtime.trial) validateCandidateBindings(config, store, enrollment);
 	if (runtime.relocated) {
-		const repos = enrollment?.currentRuntime().workers.map((w) => w.repo) ??
-			config.repos ?? [config.repo];
+		const repos =
+			enrollment?.currentRuntime().workers.map((w) => w.repo) ??
+			configuredRepos(config);
 		for (const job of store.jobs()) {
 			if (!job.workspace) continue;
 			const repo = repos.find(
@@ -1955,7 +2007,11 @@ async function serve(
 	const runtimeRepos = () =>
 		enrollment
 			? enrollment.currentRuntime().workers.map(({ repo }) => repo)
-			: (config.repos ?? [config.repo]);
+			: configuredRepos(config);
+	const piEnrollment = runtime.trial ? undefined : config.piBroker;
+	const piBroker =
+		piEnrollment &&
+		connectPiBroker(piEnrollment.socketPath, piEnrollment.installationId);
 	const capacity = registry ? 2 : 1;
 	const controller = new AbortController();
 	const catalog = registry
@@ -1968,6 +2024,7 @@ async function serve(
 					: await factoryImageProfileProtocol(config),
 				workerModel: () => settingsService.effective().model,
 				managementModels: config.management?.models,
+				piInventory: piBroker?.inventory,
 				firstMateProjects: config.firstMateProjects,
 				redact: () => settingsService.secretsForRedaction(runtime.trial),
 			})
@@ -1993,7 +2050,7 @@ async function serve(
 				(actor.role === "operator" && actor.id === config.operatorId) ||
 				(actor.role === "first-mate" &&
 					actor.id === "first-mate" &&
-					Boolean(config.management) &&
+					Boolean(config.management || piBroker) &&
 					config.firstMateProjects?.includes(project) === true &&
 					Boolean(registry?.project(project))),
 		});
@@ -2004,9 +2061,14 @@ async function serve(
 		schedules,
 		operatorId: config.operatorId,
 	});
-	const modelProvider = config.management
-		? createFactoryModelProvider(config.management)
-		: undefined;
+	const modelProvider =
+		piBroker && piEnrollment
+			? createPiManagementProvider(piBroker, {
+					installationId: piEnrollment.installationId,
+				})
+			: config.management
+				? createFactoryModelProvider(config.management)
+				: undefined;
 	const localReview = localReviewService(
 		config,
 		store,
@@ -2102,7 +2164,7 @@ async function serve(
 		workerCache.set(key, worker);
 	}
 	const ownerIds = new Set(
-		(config.repos ?? [config.repo]).map((repo) => repo.projectId),
+		configuredRepos(config).map((repo) => repo.projectId),
 	);
 	await Promise.all(
 		runtimeRepos().map(async (repo) => {
@@ -2365,7 +2427,7 @@ async function serve(
 					),
 		);
 	const previews =
-		settings && localReview && registry
+		settings && localReview && registry && config.sandbox
 			? new PreviewBroker({
 					store,
 					operatorId: config.operatorId,
@@ -2469,7 +2531,8 @@ async function serve(
 						agentId: "improvement",
 						scope: "portfolio",
 					});
-					if (profile) store.pinAgentTurn(randomUUID(), profile);
+					const turnId = randomUUID();
+					if (profile) store.pinAgentTurn(turnId, profile);
 					return modelProvider.complete(
 						"improvement",
 						{
@@ -2518,6 +2581,12 @@ async function serve(
 						},
 						controller.signal,
 						profile,
+						{
+							taskId: turnId,
+							jobId: turnId,
+							attempt: 1,
+							phaseId: "improvement",
+						},
 					);
 				}
 			: undefined);

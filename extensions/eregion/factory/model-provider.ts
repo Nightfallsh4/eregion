@@ -3,6 +3,15 @@ import {
 	type PinnedAgentProfile,
 } from "./agent-catalog.js";
 
+import { randomUUID } from "node:crypto";
+import type { Context } from "@mariozechner/pi-ai";
+import {
+	parsePiModel,
+	PiBrokerError,
+	type PiTurnBinding,
+	type PiTurnClient,
+} from "./pi-broker-protocol.js";
+
 const MAX_BODY_BYTES = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -22,6 +31,11 @@ export interface ManagementConfig {
 	timeoutMs?: number;
 }
 
+export type ManagementTurnIdentity = Pick<
+	PiTurnBinding,
+	"taskId" | "jobId" | "attempt" | "phaseId"
+>;
+
 export interface FactoryModelProvider {
 	complete<T>(
 		role: ModelRole,
@@ -29,6 +43,7 @@ export interface FactoryModelProvider {
 		validate: (input: unknown) => T,
 		signal?: AbortSignal,
 		profile?: PinnedAgentProfile,
+		identity?: ManagementTurnIdentity,
 	): Promise<T>;
 }
 
@@ -193,6 +208,102 @@ function responseContent(value: unknown): unknown {
 	} catch {
 		throw new Error("Model response content is not valid JSON");
 	}
+}
+
+export function createPiManagementProvider(
+	broker: PiTurnClient,
+	options: {
+		timeoutMs?: number;
+		installationId?: string;
+	} = {},
+): FactoryModelProvider {
+	return {
+		async complete<T>(
+			role: ModelRole,
+			context: unknown,
+			validate: (input: unknown) => T,
+			signal?: AbortSignal,
+			profile?: PinnedAgentProfile,
+			identity?: ManagementTurnIdentity,
+		) {
+			if (profile?.agentId !== role || !profile.model)
+				throw new PiBrokerError("model-unavailable");
+			let model: ReturnType<typeof parsePiModel>;
+			try {
+				model = parsePiModel(profile.model);
+			} catch {
+				throw new PiBrokerError("model-unavailable");
+			}
+			if (options.installationId && !identity)
+				throw new PiBrokerError("capability-denied");
+			const timeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+			const timeoutSignal = AbortSignal.timeout(timeout);
+			const abort = signal
+				? AbortSignal.any([signal, timeoutSignal])
+				: timeoutSignal;
+			const request: Context = {
+				systemPrompt: profile.systemPrompt,
+				messages: [
+					{
+						role: "user",
+						content: json(context, "management context"),
+						timestamp: Date.now(),
+					},
+				],
+			};
+			const nonce = randomUUID();
+			const expiresAt = Date.now() + timeout;
+			const binding = {
+				installationId: options.installationId ?? "management",
+				...(identity ?? {
+					taskId: nonce,
+					jobId: nonce,
+					attempt: 1,
+					phaseId: "management",
+				}),
+				agentId: role,
+				...model,
+				policyRevision: profile.policyVersion,
+				expiresAt,
+				nonce,
+			};
+			try {
+				let result: string | undefined;
+				abort.throwIfAborted();
+				for await (const event of broker.open(binding, request, {
+					signal: abort,
+				})) {
+					if (event.type === "error")
+						throw new Error("Pi provider rejected the selected turn");
+					if (event.type !== "done") continue;
+					if (
+						event.reason !== "stop" ||
+						event.message.content.some((block) => block.type === "toolCall")
+					)
+						throw new Error(
+							"Management requires a complete JSON response without tool calls",
+						);
+					result = event.message.content
+						.map((block) => (block.type === "text" ? block.text : ""))
+						.join("");
+				}
+				abort.throwIfAborted();
+				if (result === undefined || Buffer.byteLength(result) > MAX_BODY_BYTES)
+					throw new Error("Invalid model response size");
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(result);
+				} catch {
+					throw new Error("Model response content is not valid JSON");
+				}
+				return validate(parsed);
+			} catch (error) {
+				if (timeoutSignal.aborted) throw new Error("Model turn timeout");
+				if (signal?.aborted) throw new Error("Model turn aborted");
+				throw error;
+			}
+		},
+	};
 }
 
 export function createFactoryModelProvider(

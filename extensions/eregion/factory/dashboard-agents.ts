@@ -36,7 +36,8 @@ export function createDashboardAgents({
 		["portfolio", ...projects()].filter((scope) =>
 			catalog.canView(actor, scope),
 		);
-	const view = (scope: string) => ({
+	const view = async (scope: string) => ({
+		readiness: await catalog.piReadiness(actor, scope),
 		scope,
 		scopes: scopes(),
 		profiles: catalog.getAgentCatalog(actor, scope),
@@ -49,11 +50,11 @@ export function createDashboardAgents({
 					(scope === "portfolio" || job.projectId === scope),
 			),
 	});
-	function page(
+	async function page(
 		scope: string,
 		options: { status?: number; message?: string } = {},
 	) {
-		const { profiles, capabilities, fencing } = view(scope);
+		const { profiles, capabilities, fencing, readiness } = await view(scope);
 		const cards = profiles
 			.map((profile) => {
 				const {
@@ -83,11 +84,27 @@ export function createDashboardAgents({
 				const prompt = systemPrompt.endsWith(`\n${MANAGEMENT_SAFETY}`)
 					? systemPrompt.slice(0, -MANAGEMENT_SAFETY.length - 1)
 					: systemPrompt;
-				return `<article class="decision-card" data-live-key="agent-${escapeHtml(agentId)}" data-config-version="${revision}:${policyVersion}"><h2>${escapeHtml(agentId)}</h2><p class="meta">${escapeHtml(stage)} · ${escapeHtml(scope)} · profile v${revision} · policy v${policyVersion} · <code>${escapeHtml(profile.digest.slice(0, 16))}</code></p><dl><dt>Model</dt><dd>${escapeHtml(model ?? "Installed worker model, resolved in the image")} · ${escapeHtml(provenance.model)}</dd><dt>Tools</dt><dd>${tools.map((tool) => `<code>${escapeHtml(tool)}</code>`).join(", ") || "No direct tools"} · ${escapeHtml(provenance.tools)}</dd><dt>Ordered skills</dt><dd>${skills.map(({ id, digest }) => `<code>${escapeHtml(id)}</code> <small>${escapeHtml(digest.slice(0, 16))}</small>`).join(", ") || "None"} · ${escapeHtml(provenance.skills)}</dd></dl><details><summary>Effective system prompt · ${escapeHtml(provenance.prompt)}</summary><pre>${escapeHtml(systemPrompt)}</pre></details>${profile.unavailable ? `<p>${escapeHtml(profile.unavailable)}</p>` : ""}${profile.editable ? `<details><summary>Edit for new runs</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "profile.change") + hidden("nonce", randomUUID())}<label>System prompt <textarea maxlength="24576" name="systemPrompt">${escapeHtml(prompt)}</textarea></label><label>Model <input name="model" maxlength="512" value="${escapeHtml(model ?? "")}"></label>${availableSkills.length ? `<label>Ordered packaged skill IDs (comma separated: ${escapeHtml(availableSkills.join(", "))}) <input name="skills" value="${escapeHtml(skills.map((s) => s.id).join(", "))}"></label>` : ""}<button>Save for new runs</button></form></details>` : ""}${capability?.requestGrant.map((tool) => toolControl(tool, "permission.request")).join("") ?? ""}${capability?.revokeGrant.map((tool) => toolControl(tool, "permission.revoke")).join("") ?? ""}</article>`;
+				const brokered = catalog.usesPiBroker(agentId);
+				const selection =
+					brokered && catalog.operator(actor)
+						? `<p>Pi model readiness: ${escapeHtml(readiness.agents[agentId] ?? "model-unavailable")}</p>${
+								readiness.models.some(({ available }) => available)
+									? `<form method="post" action="/api/agents/changes">${base + hidden("action", "model.select") + hidden("nonce", randomUUID())}<label>Owner-enrolled Pi model <select name="model" required><option value="">Select a model</option>${readiness.models
+											.map((row) => {
+												const id = `${row.provider}/${row.id}`;
+												return `<option value="${escapeHtml(id)}"${id === model ? " selected" : ""}${row.available ? "" : " disabled"}>${escapeHtml(id)}${row.reason ? ` (${escapeHtml(row.reason)})` : ""}</option>`;
+											})
+											.join(
+												"",
+											)}</select></label><button>Apply to new turns</button></form>`
+									: ""
+							}`
+						: "";
+				return `<article class="decision-card" data-live-key="agent-${escapeHtml(agentId)}" data-config-version="${revision}:${policyVersion}"><h2>${escapeHtml(agentId)}</h2><p class="meta">${escapeHtml(stage)} · ${escapeHtml(scope)} · profile v${revision} · policy v${policyVersion} · <code>${escapeHtml(profile.digest.slice(0, 16))}</code></p><dl><dt>Model</dt><dd>${escapeHtml(model ?? "Installed worker model, resolved in the image")} · ${escapeHtml(provenance.model)}</dd><dt>Tools</dt><dd>${tools.map((tool) => `<code>${escapeHtml(tool)}</code>`).join(", ") || "No direct tools"} · ${escapeHtml(provenance.tools)}</dd><dt>Ordered skills</dt><dd>${skills.map(({ id, digest }) => `<code>${escapeHtml(id)}</code> <small>${escapeHtml(digest.slice(0, 16))}</small>`).join(", ") || "None"} · ${escapeHtml(provenance.skills)}</dd></dl>${selection}<details><summary>Effective system prompt · ${escapeHtml(provenance.prompt)}</summary><pre>${escapeHtml(systemPrompt)}</pre></details>${profile.unavailable ? `<p>${escapeHtml(profile.unavailable)}</p>` : ""}${profile.editable ? `<details><summary>Edit for new runs</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "profile.change") + hidden("nonce", randomUUID())}<label>System prompt <textarea maxlength="24576" name="systemPrompt">${escapeHtml(prompt)}</textarea></label>${brokered ? "" : `<label>Model <input name="model" maxlength="512" value="${escapeHtml(model ?? "")}"></label>`}${availableSkills.length ? `<label>Ordered packaged skill IDs (comma separated: ${escapeHtml(availableSkills.join(", "))}) <input name="skills" value="${escapeHtml(skills.map((s) => s.id).join(", "))}"></label>` : ""}<button>Save for new runs</button></form></details>` : ""}${capability?.requestGrant.map((tool) => toolControl(tool, "permission.request")).join("") ?? ""}${capability?.revokeGrant.map((tool) => toolControl(tool, "permission.revoke")).join("") ?? ""}</article>`;
 			})
 			.join("");
 		return renderDashboardPage(
-			`<section><header class="production-heading"><p class="instrument-label">Factory configuration</p><h1>Agents</h1><p>Profile edits apply to new runs; a resumed run keeps its pinned revisions. Capability increases need an exact decision in the operator inbox. A shell-capable role is not made read-only merely by hiding file editing tools.</p></header><nav aria-label="Agent scope">${scopes()
+			`<section><header class="production-heading"><p class="instrument-label">Factory configuration</p><h1>Agents</h1><p>Profile edits apply to new runs; a resumed run keeps its pinned revisions. Capability increases need an exact decision in the operator inbox. A shell-capable role is not made read-only merely by hiding file editing tools.</p>${readiness.projects === "no-projects" ? "<p>No projects enrolled. This factory is idle.</p>" : ""}${readiness.broker !== "not-enrolled" ? `<p>Pi broker: ${escapeHtml(readiness.broker)}. Sign in or rotate credentials outside the dashboard using Pi under the dedicated broker account, then restart the broker. Provider entitlements, quota and billing depend on the selected login.</p>` : ""}</header><nav aria-label="Agent scope">${scopes()
 				.map(
 					(item) =>
 						`<a href="${escapeHtml(agentPath(item))}"${scope === item ? ' aria-current="page"' : ""}>${escapeHtml(item === "portfolio" ? "Portfolio" : item)}</a>`,
@@ -112,7 +129,7 @@ export function createDashboardAgents({
 			const scope = url.searchParams.get("project") ?? "portfolio";
 			if (request.method === "GET") {
 				if (url.pathname === "/agents") return page(scope);
-				if (url.pathname === "/api/agents") return json(view(scope));
+				if (url.pathname === "/api/agents") return json(await view(scope));
 			}
 			if (request.method !== "POST" || url.pathname !== "/api/agents/changes")
 				return;
@@ -143,6 +160,8 @@ export function createDashboardAgents({
 				expectedRevision: Number(fields.get("expectedRevision")),
 			};
 			const skills = fields.get("skills");
+			const modelSelection = String(fields.get("model") ?? "");
+			const slash = modelSelection.indexOf("/");
 			const result = await dispatcher.dispatchCommand(
 				actor,
 				action === "profile.change"
@@ -161,13 +180,19 @@ export function createDashboardAgents({
 									: {}),
 							},
 						}
-					: {
-							...common,
-							tool: fields.get("tool"),
-							expectedPolicyVersion: Number(
-								fields.get("expectedPolicyVersion"),
-							),
-						},
+					: action === "model.select" && slash > 0
+						? {
+								...common,
+								provider: modelSelection.slice(0, slash),
+								model: modelSelection.slice(slash + 1),
+							}
+						: {
+								...common,
+								tool: fields.get("tool"),
+								expectedPolicyVersion: Number(
+									fields.get("expectedPolicyVersion"),
+								),
+							},
 			);
 			if (result.status === "pending")
 				return redirect(

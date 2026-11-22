@@ -70,6 +70,10 @@ Stock local review uses the passing automated recipe, not screenshots or manual 
 
 Logs for successful closed runs normally expire after 14 days, failures/cancellations after 30 days, with a 512 MiB cap on tracked raw files. Holds and pending evidence take precedence. Compact outcomes use a separate 180-day telemetry policy. Download needed integration evidence via the authenticated packet link while retained; source, branches and worktrees are outside this sweep.
 
+## Optional Pi-backed management and idle setup
+
+See [Factory Pi broker](factory-pi-broker.md) for a zero-project configuration, separately owned broker service, Pi login, allowlist, model selection and recovery. Opening the dashboard never invokes a provider. The broker is optional: existing loopback management and offline worker images still work. Broker enrollment does not enable Internet access for project code, reviewers, testers or verification, and no provider credentials are mounted into workers.
+
 ## Supervised coordinator service (Phase 04)
 
 Run the factory under a dedicated, unprivileged Linux account. Do not install the unit into an interactive Pi account, run it as root, or point it at a shared state root. The coordinator retains the existing foreground `serve` command for diagnosis and deliberate manual operation **only after the service is stopped**.

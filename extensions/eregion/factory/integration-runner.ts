@@ -52,12 +52,12 @@ function integrationCommand(
 
 /** Missing or ambiguous runner evidence is not proof of exit. Never adopt the output of an interrupted attempt. */
 export async function confirmedIntegrationExit(
-	profile: LinuxSandboxProfile,
+	profile: LinuxSandboxProfile | undefined,
 	stateDir: string,
 	attemptId: string,
 	command: CommandTransport = execCommand,
 ): Promise<boolean> {
-	if (!safeComponent(attemptId)) return false;
+	if (!profile || !safeComponent(attemptId)) return false;
 	const run = integrationCommand(profile, stateDir, command);
 	try {
 		const name = `eregion-verification-${attemptId}`;
@@ -77,7 +77,7 @@ export async function confirmedIntegrationExit(
 }
 
 export function createIntegrationRunner(
-	profile: LinuxSandboxProfile,
+	profile: LinuxSandboxProfile | undefined,
 	stateDir: string,
 	command: CommandTransport = execCommand,
 	boundedRecipe: boolean | "update-probation" = false,
@@ -99,6 +99,7 @@ export function createIntegrationRunner(
 		const gid = process.getgid?.();
 		if (
 			process.platform !== "linux" ||
+			!profile ||
 			!uid ||
 			gid === undefined ||
 			!safeComponent(attemptId) ||

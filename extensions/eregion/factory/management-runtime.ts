@@ -153,8 +153,15 @@ export function createManagementRuntime({
 		return value;
 	}
 	const provider: FactoryModelProvider = {
-		complete: (role, context, validate, signal, pinned) =>
-			transport.complete(role, redact(context), validate, signal, pinned),
+		complete: (role, context, validate, signal, pinned, identity) =>
+			transport.complete(
+				role,
+				redact(context),
+				validate,
+				signal,
+				pinned,
+				identity,
+			),
 	};
 	const contextVersion = (projectId: string) =>
 		key(registry.project(projectId), registry.intent);
@@ -269,6 +276,12 @@ export function createManagementRuntime({
 					(reply) => validateRoute(request, reply),
 					signal,
 					profile(role, projectId, id),
+					{
+						taskId,
+						jobId: request.scope.jobId ?? id,
+						attempt: request.version,
+						phaseId: "clarification",
+					},
 				);
 			},
 			{ reason: fallback },
@@ -614,6 +627,12 @@ export function createManagementRuntime({
 					topic.projectId ?? "",
 					key("chat", turn.thread, turn.cursor, turn.version, turn.role),
 				),
+				{
+					taskId: topic.id,
+					jobId: key("chat", turn.thread, turn.cursor, turn.version, turn.role),
+					attempt: turn.version,
+					phaseId: "discussion",
+				},
 			);
 			if (
 				!signal?.aborted &&
@@ -694,6 +713,7 @@ export function createManagementRuntime({
 						},
 						signal,
 						profile("first-mate", input.projectId, id),
+						{ taskId: id, jobId: id, attempt: 1, phaseId: "quick-fix" },
 					),
 				false,
 			);
@@ -796,6 +816,12 @@ export function createManagementRuntime({
 								},
 								signal,
 								profile(role, charter.id, retryKey(role)),
+								{
+									taskId: job.key.taskId,
+									jobId: job.key.jobId,
+									attempt: job.version,
+									phaseId: "retry-review",
+								},
 							),
 						null,
 						(reason, at) => {
@@ -859,6 +885,12 @@ export function createManagementRuntime({
 								},
 								signal,
 								profile("first-mate", "", id),
+								{
+									taskId: id,
+									jobId: id,
+									attempt: 1,
+									phaseId: "portfolio-allocation",
+								},
 							),
 						null,
 					),

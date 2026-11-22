@@ -116,7 +116,8 @@ test("legacy_import_is_idempotent_and_preserves_effective_values", () => {
 test("import_preserves_dynamic_project_ids_tasks_and_previews", () => {
 	const f = fixture();
 	const config = parseFactoryConfig(f.input, f.path);
-	if (!config.projectRegistry) throw new Error("fixture charter missing");
+	if (!config.projectRegistry || !config.repo)
+		throw new Error("fixture charter or repository missing");
 	const enrollment = new ProjectEnrollmentService({
 		store: f.store,
 		ownerRegistry: config.projectRegistry,

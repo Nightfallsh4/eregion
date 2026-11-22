@@ -293,6 +293,8 @@ The pilot runs isolated Pi jobs from a private SQLite queue. A legacy `repo` enr
 
 For a two-project dashboard pilot with local manager models, exact frontend/backend verification, and supervised improvement, follow the [local factory walkthrough](docs/factory-local-pilot.md). It includes a complete JSON example and a disposable Worktrunk/Podman smoke test.
 
+For [optional Pi-backed management and zero-project setup](docs/factory-pi-broker.md), use the separately owned local broker. Workflow workers and verification remain offline; broker enrollment does not grant worker Internet access.
+
 ### Register a fixture or project
 
 - Use Bun 1.4.0, Worktrunk with schema-2 JSON output, and local rootless Podman on Linux under a dedicated unprivileged owner. Prepare a **separate** factory clone with trusted local Git configuration, a separate empty workspace root, and a separate state directory. Use canonical absolute paths, with owner-only directories (`0700`) and config (`0600`). Do not enrol your operator checkout, put host credentials in the clone, or share the coordinator UID or runner socket. Worktrunk and Git hooks are disabled for provisioning; each job gets `factory/<jobId>` at its pinned base. The factory neither merges nor removes worktrees.
