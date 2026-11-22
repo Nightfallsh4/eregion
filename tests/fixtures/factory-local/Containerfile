@@ -1,7 +1,7 @@
 # Disposable test fixture. Supply a pinned, already-present Node image.
 ARG NODE_IMAGE
 FROM ${NODE_IMAGE}
-LABEL org.eregion.factory-fixture=true
+LABEL org.eregion.factory-fixture=true org.eregion.factory-profile-protocol=1
 RUN test -x /usr/bin/node || ln -s "$(command -v node)" /usr/bin/node
 COPY worker-entry.mjs /opt/eregion/extensions/eregion/factory/worker-entry.mjs
 COPY --chmod=0755 check-pair.mjs /opt/eregion/factory-agent/bin/check-pair

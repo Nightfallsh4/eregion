@@ -1,4 +1,17 @@
 import type { AuthenticatedActor, Task } from "./contracts.js";
+import type { FactoryAgentCatalog, ProfileEdit } from "./agent-catalog.js";
+import {
+	agentCapabilities,
+	assertOperator,
+	bindPermission,
+	mayRequestGrant,
+	mayRevokeGrant,
+} from "./delegation.js";
+import type {
+	FactorySettingsService,
+	SettingsChange,
+	SettingsProposal,
+} from "./settings-service.js";
 import { chatDigest } from "./conversations.js";
 import type { ProjectRegistry } from "./projects.js";
 import { STATIC_WEB_RECIPE } from "./project-recipes.js";
@@ -96,3 +109,395 @@ export function createChatCommands(options: {
 	};
 }
 export type ChatCommands = ReturnType<typeof createChatCommands>;
+
+export type OperatorOperation =
+	| "chat.topics"
+	| "chat.messages"
+	| "chat.briefs"
+	| "chat.new-project-brief"
+	| "chat.start"
+	| "chat.create-project"
+	| "task.submit"
+	| "task.cancel"
+	| "decision.request"
+	| "decision.resolve"
+	| "preview.open"
+	| "preview.stop"
+	| "source.pause"
+	| "release.draft"
+	| "release.request"
+	| "release.apply";
+/** Preserve existing operation-specific consent and version checks behind the operator command gate. */
+export function dispatchOperatorOperation<T>(
+	actor: AuthenticatedActor,
+	operatorId: string,
+	_operation: OperatorOperation,
+	execute: () => T,
+): T {
+	assertOperator(actor, operatorId);
+	return execute();
+}
+
+export interface PermissionCommand {
+	action: "permission.request" | "permission.revoke";
+	scope: string;
+	agentId: string;
+	tool: string;
+	expectedRevision: number;
+	expectedPolicyVersion: number;
+	nonce: string;
+}
+export type AgentCommand =
+	| PermissionCommand
+	| (ProfileEdit & { action: "profile.change"; nonce: string });
+export type CommandResult =
+	| {
+			status: "applied";
+			revision?: number;
+			policyVersion?: number;
+			settings?: SettingsChange;
+	  }
+	| { status: "blocked"; reason: string; settings?: SettingsChange }
+	| { status: "staged"; settings: SettingsChange }
+	| { status: "pending"; decisionId: string }
+	| { status: "fencing"; policyVersion: number; jobIds: string[] };
+const identifier = /^[a-zA-Z0-9:_-]{1,128}$/;
+const obj = (value: unknown): value is Record<string, unknown> =>
+	Boolean(value && typeof value === "object" && !Array.isArray(value));
+const posVersion = (value: unknown) =>
+	Number.isSafeInteger(value) && Number(value) > 0;
+
+export function parseAgentCommand(value: unknown): AgentCommand {
+	if (
+		!obj(value) ||
+		typeof value.agentId !== "string" ||
+		!identifier.test(value.agentId) ||
+		typeof value.scope !== "string" ||
+		!identifier.test(value.scope) ||
+		typeof value.nonce !== "string" ||
+		!identifier.test(value.nonce) ||
+		!posVersion(value.expectedRevision)
+	)
+		throw new Error("Invalid scoped command envelope");
+	const common = ["action", "scope", "agentId", "expectedRevision", "nonce"];
+	if (
+		value.action === "profile.change" &&
+		obj(value.patch) &&
+		Object.keys(value).every((key) => [...common, "patch"].includes(key))
+	)
+		return value as unknown as AgentCommand;
+	if (
+		(value.action === "permission.request" ||
+			value.action === "permission.revoke") &&
+		typeof value.tool === "string" &&
+		identifier.test(value.tool) &&
+		posVersion(value.expectedPolicyVersion) &&
+		Object.keys(value).every((key) =>
+			[...common, "tool", "expectedPolicyVersion"].includes(key),
+		)
+	)
+		return value as unknown as AgentCommand;
+	throw new Error("Unknown action or unexpected command field");
+}
+
+export function createCommandDispatcher({
+	store,
+	catalog,
+	operatorId,
+	settings,
+	now = Date.now,
+}: {
+	store: FactoryStore;
+	catalog?: FactoryAgentCatalog;
+	operatorId: string;
+	settings?: FactorySettingsService;
+	now?: () => number;
+}) {
+	function requestPermissionChange(
+		actor: AuthenticatedActor,
+		command: PermissionCommand,
+	) {
+		const {
+			agentId,
+			scope,
+			tool,
+			nonce,
+			expectedRevision,
+			expectedPolicyVersion,
+		} = command;
+		if (
+			!catalog ||
+			command.action !== "permission.request" ||
+			!mayRequestGrant(catalog, actor, agentId, scope, tool)
+		)
+			throw new Error("Permission request is not delegated in this scope");
+		const profile = catalog.resolveAgentProfile({ agentId, scope });
+		const before = catalog.permission(agentId, scope);
+		if (
+			profile.revision !== expectedRevision ||
+			before.version !== expectedPolicyVersion
+		)
+			throw new Error("Stale agent profile or policy revision");
+		const after = catalog.permissionTransition(
+			agentId,
+			scope,
+			tool,
+			before,
+			true,
+		);
+		const timestamp = now();
+		const expiresAt = timestamp + 30 * 60_000;
+		const payload = bindPermission(actor, operatorId, nonce, expiresAt, {
+			agentId,
+			projectId: scope,
+			tool,
+			profileRevision: profile.revision,
+			profileDigest: profile.digest,
+			charterVersion: catalog.charterVersion(scope),
+			before,
+			after,
+			beforeTools: catalog.toolsForPolicy(agentId, scope, before),
+			afterTools: catalog.toolsForPolicy(agentId, scope, after),
+		});
+		return store.openAgentPermission(
+			{
+				kind: "agent_permission",
+				payload,
+				scope: { projectId: scope, taskId: `agent-profile:${agentId}` },
+				requester: actor,
+				assignee: operatorId,
+				reason: "Confirm exact workflow capability grant",
+				expiresAt,
+			},
+			timestamp,
+		);
+	}
+	function fencing() {
+		return store
+			.jobs("running")
+			.filter(
+				(job) =>
+					job.cancelRequested &&
+					catalog?.isCurrentAuthority(
+						job.key.projectId,
+						job.options?.agentProfiles,
+					) === false,
+			)
+			.map(({ key, version }) => ({
+				jobId: key.jobId,
+				projectId: key.projectId,
+				version,
+			}));
+	}
+	function applyCommand(
+		actor: AuthenticatedActor,
+		value: unknown,
+	): CommandResult {
+		try {
+			if (obj(value) && value.action === "settings.change") {
+				assertOperator(actor, operatorId);
+				if (
+					!settings ||
+					Object.keys(value).some(
+						(key) =>
+							![
+								"action",
+								"expectedRevision",
+								"expectedStagedRevision",
+								"patch",
+								"submissionId",
+							].includes(key),
+					)
+				)
+					throw new Error("Settings command unavailable");
+				const result = settings.proposeSettingsChange(
+					actor,
+					value as unknown as SettingsProposal,
+				);
+				return result.status === "applied"
+					? { status: "applied", revision: result.revision, settings: result }
+					: result.status === "staged"
+						? { status: "staged", settings: result }
+						: {
+								status: "blocked",
+								reason: result.message ?? "Settings rejected",
+								settings: result,
+							};
+			}
+			if (!catalog) throw new Error("Agent catalogue is unavailable");
+			const command = parseAgentCommand(value);
+			if (!catalog.canView(actor, command.scope))
+				throw new Error("Scope is not delegated");
+			return store.settingsTransaction(() => {
+				const id = JSON.stringify([actor.role, actor.id]);
+				const fingerprint = chatDigest(command);
+				const replay = store.savedCommand<CommandResult>(id, command.nonce);
+				if (replay) {
+					if (replay.fingerprint !== fingerprint)
+						return {
+							status: "blocked",
+							reason: "Command nonce already binds different input",
+						};
+					if (replay.result.status !== "fencing") return replay.result;
+					const pending = fencing().filter(
+						(row) =>
+							replay.result.status === "fencing" &&
+							replay.result.jobIds.includes(row.jobId),
+					);
+					return pending.length
+						? replay.result
+						: { status: "applied", policyVersion: replay.result.policyVersion };
+				}
+				let result: CommandResult;
+				if (command.action === "profile.change") {
+					const profile = catalog.editProfile(actor, command);
+					result = { status: "applied", revision: profile.revision };
+				} else if (command.action === "permission.request") {
+					result = {
+						status: "pending",
+						decisionId: requestPermissionChange(actor, command).requestId,
+					};
+				} else {
+					const {
+						agentId,
+						scope,
+						tool,
+						expectedRevision,
+						expectedPolicyVersion,
+					} = command;
+					if (
+						!mayRevokeGrant(catalog, actor, agentId, scope, tool) ||
+						catalog.resolveAgentProfile({ agentId, scope }).revision !==
+							expectedRevision
+					)
+						throw new Error("Revocation is not delegated or profile is stale");
+					const policy = catalog.applyPermission(
+						agentId,
+						scope,
+						tool,
+						expectedPolicyVersion,
+						false,
+					);
+					for (const job of store
+						.jobs()
+						.filter(
+							(job) =>
+								!job.closed &&
+								job.key.projectId === scope &&
+								!catalog.isCurrentAuthority(scope, job.options?.agentProfiles),
+						))
+						store.cancelJob(job.key, now());
+					const jobs = fencing().filter((job) => job.projectId === scope);
+					result = jobs.length
+						? {
+								status: "fencing",
+								policyVersion: policy.version,
+								jobIds: jobs.map(({ jobId }) => jobId),
+							}
+						: { status: "applied", policyVersion: policy.version };
+				}
+				store.saveCommand(id, command.nonce, fingerprint, result);
+				store.recordCommandEvent(
+					now(),
+					command.scope,
+					command.action,
+					result.status,
+				);
+				return result;
+			});
+		} catch (error) {
+			return {
+				status: "blocked",
+				reason: error instanceof Error ? error.message : "Command was blocked",
+			};
+		}
+	}
+	return {
+		requestPermissionChange,
+		capabilities(actor: AuthenticatedActor, scope: string) {
+			return catalog ? agentCapabilities(catalog, actor, scope) : [];
+		},
+		fencing,
+		applyCommand,
+		async dispatchCommand(
+			actor: AuthenticatedActor,
+			value: unknown,
+		): Promise<CommandResult> {
+			return applyCommand(actor, value);
+		},
+		confirmPermission(
+			actor: AuthenticatedActor,
+			input: {
+				requestId: string;
+				version: number;
+				binding: string;
+				action: "approve" | "deny";
+			},
+		) {
+			assertOperator(actor, operatorId);
+			if (
+				!catalog ||
+				!posVersion(input.version) ||
+				!["approve", "deny"].includes(input.action) ||
+				typeof input.binding !== "string"
+			)
+				throw new Error("Invalid explicit inbox confirmation");
+			return store.confirmAgentPermission(input, actor, now(), (request) => {
+				const {
+					agentId,
+					projectId,
+					tool,
+					profileRevision,
+					profileDigest,
+					charterVersion,
+					before,
+					after,
+					beforeTools,
+					afterTools,
+				} = request.payload;
+				if (
+					!mayRequestGrant(
+						catalog,
+						request.requester,
+						agentId,
+						projectId,
+						tool,
+					) ||
+					catalog.charterVersion(projectId) !== charterVersion ||
+					fencing().some((job) => job.projectId === projectId)
+				)
+					return false;
+				const profile = catalog.resolveAgentProfile({
+					agentId,
+					scope: projectId,
+				});
+				const current = catalog.permission(agentId, projectId);
+				if (
+					profile.revision !== profileRevision ||
+					profile.digest !== profileDigest ||
+					JSON.stringify(current) !== JSON.stringify(before)
+				)
+					return false;
+				const next = catalog.permissionTransition(
+					agentId,
+					projectId,
+					tool,
+					current,
+					true,
+				);
+				if (
+					JSON.stringify(next) !== JSON.stringify(after) ||
+					JSON.stringify(
+						catalog.toolsForPolicy(agentId, projectId, current),
+					) !== JSON.stringify(beforeTools) ||
+					JSON.stringify(catalog.toolsForPolicy(agentId, projectId, next)) !==
+						JSON.stringify(afterTools)
+				)
+					return false;
+				catalog.applyPermission(agentId, projectId, tool, before.version, true);
+				return true;
+			});
+		},
+	};
+}
+export type CommandDispatcher = ReturnType<typeof createCommandDispatcher>;

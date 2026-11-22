@@ -100,6 +100,14 @@ export type AuthenticatedActor = {
 	id: string;
 	role: "operator" | "coordinator" | "first-mate" | "project-manager";
 };
+/** Private control-manifest projection; contains no configuration values or credentials. */
+export interface ServiceSettingsChange {
+	operationId: string;
+	expectedActiveRevision: number;
+	stagedRevision: number;
+	applyMode: "restart" | "supervisor";
+	preflight: { result: "pending-supervisor"; message: string };
+}
 export type ManagerRole = "first-mate" | "project-manager";
 export interface OperatorQuestion {
 	taskId: TaskId;
@@ -167,8 +175,28 @@ export interface FactoryQuestion {
 	options?: string[];
 	allowFreeform?: boolean;
 }
+export interface AgentPermissionDiff {
+	agentId: string;
+	projectId: string;
+	tool: string;
+	profileRevision: number;
+	profileDigest: string;
+	charterVersion: number;
+	before: { version: number; grants: string[]; denied: string[] };
+	after: { version: number; grants: string[]; denied: string[] };
+	beforeTools: string[];
+	afterTools: string[];
+	binding: string;
+}
+export interface AgentPermissionConfirmation {
+	channel: "dashboard";
+	confirmedAt: number;
+	binding: string;
+	outcome: "approved" | "denied" | "stale" | "expired";
+}
 export type DecisionPayload =
 	| { kind: "clarification"; payload: { questions: FactoryQuestion[] } }
+	| { kind: "agent_permission"; payload: AgentPermissionDiff }
 	| {
 			kind: "permission";
 			payload:
@@ -243,6 +271,7 @@ export type DecisionRequest = DecisionInput & {
 	status: "pending" | "resolved" | "cancelled";
 	resolution?: { actor: AuthenticatedActor; decision: Decision };
 	thread?: DecisionThread;
+	agentConfirmation?: AgentPermissionConfirmation;
 	/** Coordinator-pinned failed attempt; never taken from a browser decision. */
 	retryVersion?: number;
 };
@@ -273,6 +302,7 @@ export interface PinnedPbtOptions {
 	qualityProfile: QualityConfig;
 	model?: string;
 	resourceOverlay?: ResourceOverlay;
+	agentProfiles?: import("./agent-catalog.js").PinnedWorkflowProfiles;
 	resourceCanaryId?: CanaryId;
 }
 export interface FactoryCheckpoint {
@@ -317,6 +347,7 @@ export interface FactoryWorkflowInvocation {
 	/** Trusted runtime entry point, never read from an invocation file. */
 	phaseEntrypoint: string;
 	plannerGuidance?: string;
+	agentProfiles?: import("./agent-catalog.js").PinnedWorkflowProfiles;
 }
 export interface CheckpointResponse {
 	key: RepoRunKey;

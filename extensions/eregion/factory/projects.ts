@@ -376,7 +376,12 @@ export function loadProjectRegistry(configPath: string): ProjectRegistry {
 	}
 	if (!input || typeof input !== "object" || Array.isArray(input))
 		throw new Error("Invalid project config");
-	const config = input as Record<string, unknown>;
+	return parseProjectRegistry(input as Record<string, unknown>);
+}
+
+export function parseProjectRegistry(
+	config: Record<string, unknown>,
+): ProjectRegistry {
 	if (!Array.isArray(config.projects))
 		throw new Error("Invalid project registry");
 	const projects = config.projects.map(charter);

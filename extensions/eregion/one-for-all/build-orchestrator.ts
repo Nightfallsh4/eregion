@@ -301,6 +301,7 @@ export async function runBuildWorkflow(
 			claudeLifecycle,
 			permissionContext: factory ? undefined : ctx,
 			factoryEntrypoint: factory?.phaseEntrypoint,
+			factoryProfiles: factory?.agentProfiles,
 			permissionWorkflow: "B",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {

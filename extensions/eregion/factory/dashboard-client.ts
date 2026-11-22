@@ -501,6 +501,19 @@ function initializeDashboard() {
 			}
 			if (!protectedNode(current)) return false;
 			if (
+				current.dataset.configVersion &&
+				fresh?.dataset.configVersion &&
+				current.dataset.configVersion !== fresh.dataset.configVersion &&
+				!current.querySelector("[data-stale-config-draft]")
+			) {
+				const warning = document.createElement("p");
+				warning.dataset.staleConfigDraft = "";
+				warning.className = "alert";
+				warning.textContent =
+					"The effective revision changed. Your draft keeps its original revision and cannot overwrite newer settings.";
+				current.prepend(warning);
+			}
+			if (
 				current.dataset.binding &&
 				decisionUpdate(
 					current.dataset,

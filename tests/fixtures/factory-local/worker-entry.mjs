@@ -23,6 +23,12 @@ function activity(event) {
 	);
 }
 if (options.request.startsWith("Barrier:")) {
+	if (
+		options.request.startsWith("Barrier: verify profile grant") &&
+		(options.agentProfiles?.protocol !== 1 ||
+			!options.agentProfiles.profiles.builder?.tools.includes("grep"))
+	)
+		throw new Error("Fixture did not receive the confirmed tool pin");
 	activity({ role: "builder", stage: "build-1", kind: "started" });
 	activity({
 		role: "builder",

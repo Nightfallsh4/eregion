@@ -678,6 +678,7 @@ export class ConversationStore {
 			newProject?: NewProjectProposal;
 		},
 		secrets?: readonly string[],
+		applyAction?: () => string,
 	): void {
 		this.db
 			.transaction(() => {
@@ -702,13 +703,14 @@ export class ConversationStore {
 					],
 				);
 				if (!changed.changes || !reply) return;
+				const outcome = applyAction?.();
 				this.message(
 					topic,
 					turn.role,
 					turn.role === "project-manager"
 						? `project-manager:${topic.project}`
 						: "first-mate",
-					reply.text,
+					outcome ? `${reply.text}\n\nFactory command: ${outcome}` : reply.text,
 					now,
 				);
 				if (

@@ -71,7 +71,25 @@ import { conversationMigration, ConversationStore } from "./conversations.js";
 import type { ProvisionRequest } from "./provisioning.js";
 import type { PreviewRecord } from "./preview-broker.js";
 
-export const FACTORY_SCHEMA = 18;
+import type {
+	SettingsManifest,
+	StoredSettingsRevision,
+} from "./settings-service.js";
+
+export const FACTORY_SCHEMA = 21;
+const delegationMigration = `
+ CREATE TABLE factory_commands (actor TEXT NOT NULL, nonce TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(actor,nonce));
+`;
+const agentMigration = `
+ CREATE TABLE agent_revisions (kind TEXT NOT NULL, identity TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind,identity,revision));
+ CREATE TABLE agent_turn_profiles (turn TEXT PRIMARY KEY, body TEXT NOT NULL);
+`;
+const settingsMigration = `
+ CREATE TABLE settings_control_manifest (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
+ CREATE TABLE settings_revisions (revision INTEGER PRIMARY KEY, body TEXT NOT NULL);
+ CREATE UNIQUE INDEX settings_by_submission ON settings_revisions(json_extract(body,'$.actorId'), json_extract(body,'$.submissionId'));
+ CREATE TABLE settings_secrets (reference TEXT PRIMARY KEY, value TEXT NOT NULL);
+`;
 const projectPreviewMigration = `
  CREATE TABLE project_provisions (id TEXT PRIMARY KEY, thread TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
  CREATE TABLE previews (id TEXT PRIMARY KEY, packet TEXT NOT NULL, binding TEXT NOT NULL UNIQUE, body TEXT NOT NULL);
@@ -452,6 +470,12 @@ export class FactoryStore {
 					db.exec(`${enrollmentMigration} PRAGMA user_version=17;`);
 				if (user_version < 18)
 					db.exec(`${projectPreviewMigration} PRAGMA user_version=18;`);
+				if (user_version < 19)
+					db.exec(`${settingsMigration} PRAGMA user_version=19;`);
+				if (user_version < 20)
+					db.exec(`${agentMigration} PRAGMA user_version=20;`);
+				if (user_version < 21)
+					db.exec(`${delegationMigration} PRAGMA user_version=21;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -462,6 +486,169 @@ export class FactoryStore {
 
 	close(): void {
 		this.db.close();
+	}
+
+	recordCommandEvent(
+		now: number,
+		projectId: string,
+		action: string,
+		status: string,
+	): void {
+		this.event(
+			now,
+			{ projectId, taskId: "" },
+			"agent.command",
+			`${action}: ${status}`,
+		);
+	}
+	savedCommand<T>(
+		actor: string,
+		nonce: string,
+	): { fingerprint: string; result: T } | undefined {
+		const row = this.db
+			.query<{ fingerprint: string; body: string }, [string, string]>(
+				"SELECT fingerprint,body FROM factory_commands WHERE actor=? AND nonce=?",
+			)
+			.get(actor, nonce);
+		return row
+			? { fingerprint: row.fingerprint, result: JSON.parse(row.body) }
+			: undefined;
+	}
+	saveCommand(
+		actor: string,
+		nonce: string,
+		fingerprint: string,
+		result: unknown,
+	): void {
+		this.db.run("INSERT INTO factory_commands VALUES (?,?,?,?)", [
+			actor,
+			nonce,
+			fingerprint,
+			JSON.stringify(result),
+		]);
+	}
+	agentRevision<T>(
+		kind: "profile" | "policy",
+		identity: string,
+		revision?: number,
+	): { revision: number; body: T } | undefined {
+		const row =
+			revision === undefined
+				? this.db
+						.query<{ revision: number; body: string }, [string, string]>(
+							"SELECT revision,body FROM agent_revisions WHERE kind=? AND identity=? ORDER BY revision DESC LIMIT 1",
+						)
+						.get(kind, identity)
+				: this.db
+						.query<
+							{ revision: number; body: string },
+							[string, string, number]
+						>(
+							"SELECT revision,body FROM agent_revisions WHERE kind=? AND identity=? AND revision=?",
+						)
+						.get(kind, identity, revision);
+		return row
+			? { revision: row.revision, body: JSON.parse(row.body) }
+			: undefined;
+	}
+	saveAgentRevision(
+		kind: "profile" | "policy",
+		identity: string,
+		revision: number,
+		body: unknown,
+	): void {
+		this.db.run("INSERT INTO agent_revisions VALUES (?,?,?,?)", [
+			kind,
+			identity,
+			revision,
+			JSON.stringify(body),
+		]);
+	}
+	pinAgentTurn(
+		turn: string,
+		profile: import("./agent-catalog.js").PinnedAgentProfile,
+	): void {
+		this.db.run("INSERT OR IGNORE INTO agent_turn_profiles VALUES (?,?)", [
+			turn,
+			JSON.stringify(profile),
+		]);
+	}
+	agentTurnProfile(
+		turn: string,
+	): import("./agent-catalog.js").PinnedAgentProfile | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM agent_turn_profiles WHERE turn=?",
+				)
+				.get(turn),
+		);
+	}
+	settingsTransaction<T>(operation: () => T): T {
+		return this.db.transaction(operation).immediate();
+	}
+	settingsManifest(): SettingsManifest | undefined {
+		return decode(
+			this.db
+				.query<Body, []>(
+					"SELECT body FROM settings_control_manifest WHERE id=1",
+				)
+				.get(),
+		);
+	}
+	saveSettingsManifest(manifest: SettingsManifest): void {
+		this.db.run(
+			"INSERT INTO settings_control_manifest VALUES (1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+			[JSON.stringify(manifest)],
+		);
+	}
+	settingsRevision(revision: number): StoredSettingsRevision | undefined {
+		return decode(
+			this.db
+				.query<Body, [number]>(
+					"SELECT body FROM settings_revisions WHERE revision=?",
+				)
+				.get(revision),
+		);
+	}
+	settingsSubmission(
+		actorId: string,
+		submissionId: string,
+	): StoredSettingsRevision | undefined {
+		return decode(
+			this.db
+				.query<Body, [string, string]>(
+					"SELECT body FROM settings_revisions WHERE json_extract(body,'$.actorId')=? AND json_extract(body,'$.submissionId')=?",
+				)
+				.get(actorId, submissionId),
+		);
+	}
+	settingsHistory(): StoredSettingsRevision[] {
+		return this.db
+			.query<Body, []>(
+				"SELECT body FROM settings_revisions ORDER BY revision DESC LIMIT 50",
+			)
+			.all()
+			.map(({ body }) => JSON.parse(body));
+	}
+	saveSettingsRevision(revision: StoredSettingsRevision): void {
+		this.db.run("INSERT INTO settings_revisions VALUES (?,?)", [
+			revision.revision,
+			JSON.stringify(revision),
+		]);
+	}
+	saveSettingsSecret(reference: string, value: string): void {
+		this.db.run("INSERT INTO settings_secrets VALUES (?,?)", [
+			reference,
+			value,
+		]);
+	}
+	settingsSecret(reference: string): string | undefined {
+		return this.db
+			.query<{ value: string }, [string]>(
+				"SELECT value FROM settings_secrets WHERE reference=?",
+			)
+			.get(reference)?.value;
 	}
 
 	provisions(): ProvisionRequest[] {
@@ -670,6 +857,7 @@ export class FactoryStore {
 	activateProjectEnrollment(
 		expectedGeneration: number,
 		revision: number,
+		publishSettings?: () => void,
 	): number {
 		return this.db
 			.transaction(() => {
@@ -688,6 +876,7 @@ export class FactoryStore {
 					"INSERT INTO project_runtime_generation(id,generation,revision) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,revision=excluded.revision",
 					[generation, revision],
 				);
+				publishSettings?.();
 				return generation;
 			})
 			.immediate();
@@ -3399,7 +3588,15 @@ export class FactoryStore {
 							? !this.validImprovementDecision(input)
 							: input.kind === "canary"
 								? !this.validCanaryDecision(input)
-								: input.kind !== "permission" || !this.validPermission(input)
+								: input.kind === "agent_permission"
+									? input.scope.projectId !== input.payload.projectId ||
+										!/^[a-f0-9]{64}$/.test(input.payload.binding) ||
+										Boolean(
+											input.scope.repoId ||
+												input.scope.jobId ||
+												input.checkpointId,
+										)
+									: input.kind !== "permission" || !this.validPermission(input)
 		)
 			throw new Error("Invalid decision payload");
 		if (
@@ -3564,7 +3761,86 @@ export class FactoryStore {
 				),
 		);
 	}
+	openAgentPermission(
+		input: Extract<DecisionInput, { kind: "agent_permission" }>,
+		now: number,
+	): DecisionRequest {
+		return this.db
+			.transaction(
+				() =>
+					this.decisions().find(
+						(request) =>
+							request.kind === "agent_permission" &&
+							request.payload.binding === input.payload.binding,
+					) ?? this.insertDecision(input, now),
+			)
+			.immediate();
+	}
+	confirmAgentPermission(
+		input: {
+			requestId: string;
+			version: number;
+			binding: string;
+			action: "approve" | "deny";
+		},
+		actor: AuthenticatedActor,
+		now: number,
+		apply: (
+			request: Extract<DecisionRequest, { kind: "agent_permission" }>,
+		) => boolean,
+	): DecisionRequest {
+		return this.db
+			.transaction(() => {
+				const request = this.getDecision(input.requestId);
+				if (
+					request?.kind !== "agent_permission" ||
+					actor.role !== "operator" ||
+					actor.id !== request.assignee ||
+					request.payload.binding !== input.binding ||
+					!["approve", "deny"].includes(input.action)
+				)
+					throw new Error(
+						"Agent permission confirmation binding or authority mismatch",
+					);
+				if (request.version !== input.version || request.status !== "pending")
+					throw new Error("Stale decision version");
+				const outcome =
+					now >= request.expiresAt
+						? "expired"
+						: input.action === "deny"
+							? "denied"
+							: apply(request)
+								? "approved"
+								: "stale";
+				const result: DecisionRequest = {
+					...request,
+					status: "resolved",
+					version: request.version + 1,
+					resolution: {
+						actor,
+						decision: { action: outcome === "approved" ? "approve" : "deny" },
+					},
+					agentConfirmation: {
+						channel: "dashboard",
+						binding: request.payload.binding,
+						confirmedAt: now,
+						outcome,
+					},
+				};
+				this.saveDecision(result);
+				this.event(
+					now,
+					request.scope,
+					"agent.permission",
+					`Agent permission confirmation: ${outcome}`,
+				);
+				return result;
+			})
+			.immediate();
+	}
 	openDecision(input: DecisionInput, now = Date.now()): DecisionRequest {
+		if (input.kind === "agent_permission")
+			throw new Error("Use the scoped agent permission workflow");
 		return this.db
 			.transaction(() => {
 				if (input.kind === "improvement") {
@@ -3884,6 +4160,10 @@ export class FactoryStore {
 					now >= request.expiresAt
 				)
 					throw new Error("Decision scope, authority or expiry mismatch");
+				if (request.kind === "agent_permission")
+					throw new Error(
+						"Agent permission requires explicit authenticated inbox confirmation",
+					);
 				const decision = input.decision;
 				const designScope =
 					request.kind === "permission" &&

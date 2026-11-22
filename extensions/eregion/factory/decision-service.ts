@@ -46,6 +46,10 @@ export function resolveOperatorDecision(
 	const request = store.getDecision(requestId);
 	if (!request || !allowsDecisionScope(request, allowsScope))
 		throw new Error("Unknown decision in this enrollment");
+	if (request.kind === "agent_permission")
+		throw new Error(
+			"Agent permission requires explicit authenticated inbox confirmation",
+		);
 	if (
 		request.kind === "permission" &&
 		request.payload.operation === "design_signoff" &&

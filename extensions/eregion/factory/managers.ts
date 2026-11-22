@@ -166,6 +166,9 @@ export function validateModelManagerReply(
 export function createModelBackedManagerProvider(
 	provider: FactoryModelProvider,
 	signal?: AbortSignal,
+	profile?: (
+		context: ManagerContext,
+	) => import("./agent-catalog.js").PinnedAgentProfile | undefined,
 ): ManagerProvider {
 	return async (context) =>
 		provider.complete(
@@ -184,6 +187,7 @@ export function createModelBackedManagerProvider(
 					context.project?.repoIds,
 				),
 			signal,
+			profile?.(context),
 		);
 }
 export interface ManagerServiceOptions {

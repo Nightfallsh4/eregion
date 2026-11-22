@@ -15,8 +15,14 @@ const tools = new Set(["read", "write", "edit", "grep", "find", "ls", "bash"]);
 
 export default function factoryWorker(pi: ExtensionAPI): void {
 	if (process.argv[2] === "--factory-phase") {
+		const allow: unknown = JSON.parse(
+			process.env.EREGION_FACTORY_PHASE_TOOLS ?? "[]",
+		);
+		const enrolled = new Set(
+			Array.isArray(allow) ? allow.filter((tool) => tools.has(tool)) : [],
+		);
 		pi.on("tool_call", (event, ctx) => {
-			if (!tools.has(event.toolName))
+			if (!enrolled.has(event.toolName))
 				return { block: true, reason: "Tool unavailable in factory mode" };
 			const input = event.input as Record<string, unknown>;
 			const path = input.path ?? input.directory;

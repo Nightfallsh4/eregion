@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { ChatCommands, StartChatTask } from "./commands.js";
+import {
+	dispatchOperatorOperation,
+	type ChatCommands,
+	type OperatorOperation,
+	type StartChatTask,
+} from "./commands.js";
 import type {
 	AuthenticatedActor,
 	DecisionScope,
@@ -97,95 +102,116 @@ export function createDashboardChat({
 			return describeStatus(task?.state).label;
 		},
 		mutate(action: string, input: Record<string, unknown>) {
-			if (!commands)
-				throw new Error(
-					"Chat starts require model-backed management and local review",
-				);
-			if (action === "topics")
-				return {
-					threadId: chat.createTopic(
-						actor,
-						input as { submissionId: string; title: string },
-						secrets,
-					),
-				};
-			const threadId = typeof input.threadId === "string" ? input.threadId : "";
-			assertScope(threadId);
-			if (action === "messages")
-				return chat.postMessage(
-					actor,
-					input as { threadId: string; submissionId: string; text: string },
-					Date.now(),
-					secrets,
-				);
-			if (action === "start") {
-				const result = commands.startTask(
-					actor,
-					input as unknown as StartChatTask,
-				);
-				return {
-					threadId,
-					taskId: result.id,
-					status: describeStatus(result.state).label,
-				};
-			}
-			if (action === "create-project") {
-				const row = commands.requestProject(
-					actor,
-					input as unknown as RequestProject,
-				);
-				return {
-					threadId,
-					requestId: row.requestId,
-					phase: row.phase,
-					taskId: row.taskId,
-					blocker: row.blocker,
-				};
-			}
-			if (action === "new-project-brief") {
-				if (!commands.projectRecipes.length)
-					throw new Error("Managed project provisioning is not enrolled");
-				const proposal = record(input.proposal) as unknown as NewProjectBrief;
-				return chat.idempotent(
-					actor,
-					input.submissionId as string,
-					[action, threadId, input.expectedVersion, proposal],
-					() =>
-						chat.proposeNewProjectBrief(
+			if (
+				![
+					"topics",
+					"messages",
+					"start",
+					"create-project",
+					"new-project-brief",
+					"briefs",
+				].includes(action)
+			)
+				throw new Error("Unknown chat action");
+			return dispatchOperatorOperation(
+				actor,
+				actor.id,
+				`chat.${action}` as OperatorOperation,
+				() => {
+					if (!commands)
+						throw new Error(
+							"Chat starts require model-backed management and local review",
+						);
+					if (action === "topics")
+						return {
+							threadId: chat.createTopic(
+								actor,
+								input as { submissionId: string; title: string },
+								secrets,
+							),
+						};
+					const threadId =
+						typeof input.threadId === "string" ? input.threadId : "";
+					assertScope(threadId);
+					if (action === "messages")
+						return chat.postMessage(
 							actor,
-							threadId,
-							input.expectedVersion as number,
-							proposal,
+							input as { threadId: string; submissionId: string; text: string },
+							Date.now(),
 							secrets,
-						),
-				);
-			}
-			if (action === "briefs") {
-				const proposal = record(input.proposal) as unknown as BriefProposal;
-				const project = allProjects().find(
-					({ id }) => id === proposal.projectId,
-				);
-				if (
-					!project ||
-					!Array.isArray(proposal.repoIds) ||
-					proposal.repoIds.some((id) => !project.repoIds.includes(id))
-				)
-					throw new Error("Select repositories from an enrolled project");
-				return chat.idempotent(
-					actor,
-					input.submissionId as string,
-					["brief", threadId, input.expectedVersion, proposal],
-					() =>
-						chat.operatorBrief(
+						);
+					if (action === "start") {
+						const result = commands.startTask(
 							actor,
+							input as unknown as StartChatTask,
+						);
+						return {
 							threadId,
-							input.expectedVersion as number,
-							proposal,
-							secrets,
-						),
-				);
-			}
-			throw new Error("Unknown chat action");
+							taskId: result.id,
+							status: describeStatus(result.state).label,
+						};
+					}
+					if (action === "create-project") {
+						const row = commands.requestProject(
+							actor,
+							input as unknown as RequestProject,
+						);
+						return {
+							threadId,
+							requestId: row.requestId,
+							phase: row.phase,
+							taskId: row.taskId,
+							blocker: row.blocker,
+						};
+					}
+					if (action === "new-project-brief") {
+						if (!commands.projectRecipes.length)
+							throw new Error("Managed project provisioning is not enrolled");
+						const proposal = record(
+							input.proposal,
+						) as unknown as NewProjectBrief;
+						return chat.idempotent(
+							actor,
+							input.submissionId as string,
+							[action, threadId, input.expectedVersion, proposal],
+							() =>
+								chat.proposeNewProjectBrief(
+									actor,
+									threadId,
+									input.expectedVersion as number,
+									proposal,
+									secrets,
+								),
+						);
+					}
+					if (action === "briefs") {
+						const proposal = record(input.proposal) as unknown as BriefProposal;
+						const project = allProjects().find(
+							({ id }) => id === proposal.projectId,
+						);
+						if (
+							!project ||
+							!Array.isArray(proposal.repoIds) ||
+							proposal.repoIds.some((id) => !project.repoIds.includes(id))
+						)
+							throw new Error("Select repositories from an enrolled project");
+						return chat.idempotent(
+							actor,
+							input.submissionId as string,
+							["brief", threadId, input.expectedVersion, proposal],
+							() =>
+								chat.operatorBrief(
+									actor,
+									threadId,
+									input.expectedVersion as number,
+									proposal,
+									secrets,
+								),
+						);
+					}
+					throw new Error("Unknown chat action");
+				},
+			);
 		},
 	};
 }

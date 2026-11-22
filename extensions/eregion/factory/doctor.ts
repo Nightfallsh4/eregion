@@ -1,5 +1,13 @@
 import { closeSync, constants, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Database, constants as sqlite } from "bun:sqlite";
+import {
+	legacySettingsFingerprint,
+	readPrivateSettingsDocument,
+	type SettingsManifest,
+	type StoredSettingsRevision,
+} from "./settings-service.js";
 import type { FactoryConfig } from "./cli.js";
 import { inspectOwnerResource } from "./resource-overlays.js";
 import { assertPrivate, FACTORY_SCHEMA } from "./store.js";
@@ -54,6 +62,83 @@ function database(dir: string) {
 	}
 }
 
+type SettingsDiagnostic = {
+	status: "legacy" | "managed" | "unavailable";
+	activeRevision?: number;
+	legacyConflict?: boolean;
+	serviceChange?: SettingsManifest["serviceChange"];
+	reason?: string;
+};
+export function inspectSettingsForDoctor(
+	stateDir: string,
+	legacy: Record<string, unknown>,
+): { report: SettingsDiagnostic; document?: Record<string, unknown> } {
+	const state = database(stateDir);
+	if (!state.supported)
+		return {
+			report: { status: "unavailable", reason: "Unsupported state schema" },
+		};
+	if (state.schema < 19) return { report: { status: "legacy" } };
+	const path = join(stateDir, "factory.sqlite");
+	let db: Database | undefined;
+	try {
+		// Immutable mode never creates SQLite sidecars. A live WAL is only read
+		// when the writer already owns both private sidecars.
+		if (state.walPending) {
+			assertPrivate(`${path}-wal`, "file");
+			assertPrivate(`${path}-shm`, "file");
+			db = new Database(path, { readonly: true });
+		} else
+			db = new Database(
+				`${pathToFileURL(path).href}?immutable=1`,
+				sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI,
+			);
+		const row = db
+			.query<{ body: string }, []>(
+				"SELECT body FROM settings_control_manifest WHERE id=1",
+			)
+			.get();
+		if (!row) return { report: { status: "legacy" } };
+		const manifest = JSON.parse(row.body) as SettingsManifest;
+		if (manifest.version !== 1)
+			throw new Error("Unsupported settings manifest");
+		const revision = db
+			.query<{ body: string }, [number]>(
+				"SELECT body FROM settings_revisions WHERE revision=?",
+			)
+			.get(manifest.activeRevision);
+		const stored =
+			revision && (JSON.parse(revision.body) as StoredSettingsRevision);
+		if (!stored?.config) throw new Error("Missing active settings revision");
+		const secret = db.query<{ value: string }, [string]>(
+			"SELECT value FROM settings_secrets WHERE reference=?",
+		);
+		return {
+			report: {
+				status: "managed",
+				activeRevision: manifest.activeRevision,
+				legacyConflict:
+					manifest.importMarker !== legacySettingsFingerprint(legacy),
+				serviceChange: manifest.serviceChange,
+			},
+			document: readPrivateSettingsDocument(
+				stored.config,
+				(reference) => secret.get(reference)?.value,
+			),
+		};
+	} catch {
+		return {
+			report: {
+				status: "unavailable",
+				reason:
+					"Could not inspect a private settings snapshot. Stop foreground serve and retry.",
+			},
+		};
+	} finally {
+		db?.close();
+	}
+}
+
 export function runnerCommand(
 	config: FactoryConfig,
 ): (argv: string[]) => Promise<string> {
@@ -88,7 +173,31 @@ export async function factoryImagePresent(
 	);
 }
 
-export async function factoryDoctor(config: FactoryConfig) {
+export async function factoryImageProfileProtocol(
+	config: FactoryConfig,
+): Promise<number> {
+	return runnerCommand(config)([
+		"image",
+		"inspect",
+		"--format",
+		'{{.Id}} {{index .Labels "org.eregion.factory-profile-protocol"}}',
+		config.sandbox.image,
+	]).then(
+		(value) => {
+			const [id, version] = value.trim().split(/\s+/);
+			return id.replace(/^sha256:/, "") === config.sandbox.image.slice(7) &&
+				version === "1"
+				? 1
+				: 0;
+		},
+		() => 0,
+	);
+}
+
+export async function factoryDoctor(
+	config: FactoryConfig,
+	settings?: SettingsDiagnostic,
+) {
 	const run = runnerCommand(config);
 	const repo = config.repo.clonePath;
 	const git = gitEnvironment();
@@ -127,18 +236,20 @@ export async function factoryDoctor(config: FactoryConfig) {
 			return "unreachable";
 		}
 	};
-	const [wt, rootless, imagePresent, reachability] = await Promise.all([
-		worktrunk(),
-		run(["info", "--format", "{{.Host.Security.Rootless}}"]).then(
-			(output) =>
-				process.platform === "linux" &&
-				Boolean(process.getuid?.()) &&
-				output.trim() === "true",
-			() => false,
-		),
-		factoryImagePresent(config),
-		model(),
-	]);
+	const [wt, rootless, imagePresent, reachability, profileProtocol] =
+		await Promise.all([
+			worktrunk(),
+			run(["info", "--format", "{{.Host.Security.Rootless}}"]).then(
+				(output) =>
+					process.platform === "linux" &&
+					Boolean(process.getuid?.()) &&
+					output.trim() === "true",
+				() => false,
+			),
+			factoryImagePresent(config),
+			model(),
+			factoryImageProfileProtocol(config),
+		]);
 	const recipes = [
 		...(config.projectRegistry?.projects.values() ?? []),
 	].flatMap((project) =>
@@ -173,7 +284,8 @@ export async function factoryDoctor(config: FactoryConfig) {
 		config: "valid",
 		database: database(config.stateDir),
 		worktrunk: wt,
-		runner: { rootless, imagePresent },
+		runner: { rootless, imagePresent, profileProtocol },
+		settings: settings ?? { status: "legacy" },
 		capabilities: {
 			dashboard: config.dashboard ? "enabled" : "disabled",
 			management: config.managementCapability,

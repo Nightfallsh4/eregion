@@ -62,6 +62,7 @@ export class PreviewBroker {
 		{
 			access?: string;
 			idle: number;
+			lastAccess: number;
 			deadline: number;
 			launchBy: number;
 			files: Map<string, Buffer>;
@@ -80,6 +81,7 @@ export class PreviewBroker {
 			): Promise<T>;
 			build(checkout: string, packet: ReviewPacket): Promise<Buffer>;
 			toolchainDigest: string;
+			limits?: () => { capacity: number; idleMs: number };
 			signal?: AbortSignal;
 			now?: () => number;
 		},
@@ -91,6 +93,14 @@ export class PreviewBroker {
 					state: "stopped",
 					expiresAt: undefined,
 				});
+	}
+	private limits() {
+		return (
+			this.options.limits?.() ?? {
+				capacity: PREVIEW_CAPACITY,
+				idleMs: PREVIEW_IDLE_MS,
+			}
+		);
 	}
 	private now() {
 		return (this.options.now ?? Date.now)();
@@ -247,18 +257,21 @@ export class PreviewBroker {
 		if (!bytes) throw new Error("Preview artifact expired");
 		const files = loadStaticBundle(bytes, row.artifactDigest);
 		this.sweep();
-		if (
-			!this.#sessions.has(row.previewId) &&
-			this.#sessions.size >= PREVIEW_CAPACITY
-		)
-			throw new Error("Two previews are already open; stop one and retry");
+		const { capacity, idleMs } = this.limits();
+		if (!this.#sessions.has(row.previewId) && this.#sessions.size >= capacity)
+			throw new Error(
+				capacity === 2
+					? "Two previews are already open; stop one and retry"
+					: "Preview capacity reached; stop one and retry",
+			);
 		this.revoke(row.previewId);
 		const now = this.now(),
 			grant = token(),
-			expiresAt = now + PREVIEW_IDLE_MS,
+			expiresAt = now + idleMs,
 			launchBy = now + 60_000;
 		this.#sessions.set(row.previewId, {
 			idle: expiresAt,
+			lastAccess: now,
 			deadline: now + MAX_SESSION_MS,
 			launchBy,
 			files,
@@ -292,7 +305,7 @@ export class PreviewBroker {
 			!row ||
 			row.state !== "running" ||
 			!session ||
-			session.idle <= this.now() ||
+			session.lastAccess + this.limits().idleMs <= this.now() ||
 			session.deadline <= this.now() ||
 			(!session.access && session.launchBy <= this.now()) ||
 			!this.current(row)
@@ -305,9 +318,15 @@ export class PreviewBroker {
 		if (!session || session.access !== previewDigest(credential)) return;
 		const bytes = session.files.get(path);
 		if (bytes) {
-			const next = Math.min(this.now() + PREVIEW_IDLE_MS, session.deadline);
+			session.lastAccess = this.now();
+			const next = Math.min(
+				session.lastAccess + this.limits().idleMs,
+				session.deadline,
+			);
 			// Persist in coarse increments so a page of assets is not a write storm.
-			if (next - session.idle >= 60_000) {
+			if (
+				Math.abs(next - session.idle) >= Math.min(60_000, this.limits().idleMs)
+			) {
 				session.idle = next;
 				const row = this.options.store.getPreview(id);
 				if (row) this.options.store.savePreview({ ...row, expiresAt: next });

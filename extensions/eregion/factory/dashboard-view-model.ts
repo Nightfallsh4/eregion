@@ -120,6 +120,8 @@ function scopeSummary(request: DecisionRequest): string {
 				.join(", ");
 		case "local_review":
 			return `packet ${request.payload.packetId}`;
+		case "agent_permission":
+			return `${request.payload.agentId} · ${request.payload.tool}`;
 		case "permission":
 			return {
 				"dependency-access": "Dependency access",

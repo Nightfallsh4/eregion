@@ -618,6 +618,7 @@ export async function runWorkflow(
 			claudeLifecycle,
 			permissionContext: factory ? undefined : ctx,
 			factoryEntrypoint: factory?.phaseEntrypoint,
+			factoryProfiles: factory?.agentProfiles,
 			permissionWorkflow: useDesignReview ? "DPBT" : "PBT",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {

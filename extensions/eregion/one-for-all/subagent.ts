@@ -18,6 +18,10 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import { PHASE_TIMEOUT_MS } from "./constants.js";
 import {
+	resolveFactoryPhase,
+	type PinnedWorkflowProfiles,
+} from "../factory/agent-catalog.js";
+import {
 	HerdrAbortError,
 	HerdrError,
 	herdrAgentGet,
@@ -90,6 +94,7 @@ export interface SubagentOptions {
 	profile?: string;
 	/** Start a child with the factory's trusted, headless Pi SDK entry. */
 	factoryEntrypoint?: string;
+	factoryProfiles?: PinnedWorkflowProfiles;
 	factoryReviewerEnv?: NodeJS.ProcessEnv;
 	factoryDesignPath?: string;
 }
@@ -473,6 +478,13 @@ async function runSubagentHeadless(
 			"No authenticated model is available for PBT subagents. Select an authenticated model in the parent session or set PBT_FLOW_MODEL=provider/model.",
 		);
 	}
+	const profile = options.factoryEntrypoint
+		? resolveFactoryPhase(
+				options.factoryProfiles,
+				options.agentPath,
+				options.tools,
+			)
+		: undefined;
 	const args = options.factoryEntrypoint
 		? ["--factory-phase"]
 		: buildPiSubagentArgs({
@@ -523,10 +535,15 @@ async function runSubagentHeadless(
 				JSON.stringify({
 					agentPath: options.agentPath,
 					effort: options.effort,
-					model: options.model,
+					model: profile?.model ?? options.model,
 					sessionPath: options.sessionPath,
 					task: options.task,
-					tools: options.tools,
+					tools: profile?.tools ?? options.tools,
+					resources: profile && {
+						protocol: 1,
+						systemPrompt: profile.systemPrompt,
+						skills: profile.skills,
+					},
 				}),
 			);
 		}

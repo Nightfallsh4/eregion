@@ -313,6 +313,7 @@ export async function runReviewWorkflow(
 		claudeLifecycle,
 		permissionContext: factory ? undefined : ctx,
 		factoryEntrypoint: factory?.phaseEntrypoint,
+		factoryProfiles: factory?.agentProfiles,
 		permissionWorkflow: useDesignReview ? "DPBR" : "PBR",
 		activityLogPath: state.activityLogPath!,
 		onProgress: (event: ProgressEvent) => {

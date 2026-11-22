@@ -52,6 +52,21 @@ export function isReviewWorkflow(id: FactoryWorkflowId): boolean {
 	return id.includes("pbr");
 }
 
+export function factoryRoles(
+	workflow: string,
+): import("./agent-catalog.js").WorkerAgentId[] {
+	const id = workflow === "pbt" ? "pbt-interactive" : workflow;
+	if (!isFactoryWorkflow(id)) return [];
+	if (id === "b") return ["builder", "get-docs"];
+	return [
+		...(isDesignWorkflow(id) ? ["designer" as const] : []),
+		id.endsWith("-interactive") ? "planner-interactive" : "planner-simple",
+		"builder",
+		"get-docs",
+		isReviewWorkflow(id) ? "reviewer" : "tester",
+	];
+}
+
 export function selectFactoryWorkflow(
 	task: Task,
 	charter: ProjectCharter,
