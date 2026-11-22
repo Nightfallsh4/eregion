@@ -37,6 +37,7 @@ import {
 	type TaskState,
 	type VerificationEvidence,
 	type UpdateCandidate,
+	type UpdateInstallIntent,
 	type WorkerActivity,
 	type WorkerOutcome,
 	type WorktreeLease,
@@ -80,7 +81,7 @@ import type {
 
 import type { Schedule, OccurrenceResult } from "./schedules.js";
 
-export const FACTORY_SCHEMA = 24;
+export const FACTORY_SCHEMA = 25;
 const scheduleMigration = `
  CREATE TABLE schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE schedule_occurrences (schedule TEXT NOT NULL, minute TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(schedule,minute));
@@ -88,6 +89,10 @@ const scheduleMigration = `
 const updateBuildMigration = `
  CREATE TABLE update_candidates (id TEXT PRIMARY KEY, installation TEXT NOT NULL, packet TEXT NOT NULL, body TEXT NOT NULL);
  CREATE INDEX update_candidates_by_installation ON update_candidates(installation);
+`;
+const updateApprovalMigration = `
+ CREATE TABLE update_install_intents (id TEXT PRIMARY KEY, request TEXT NOT NULL UNIQUE, candidate TEXT NOT NULL UNIQUE, installation TEXT NOT NULL, body TEXT NOT NULL);
+ CREATE INDEX update_intents_by_installation ON update_install_intents(installation);
 `;
 const delegationMigration = `
  CREATE TABLE factory_commands (actor TEXT NOT NULL, nonce TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(actor,nonce));
@@ -497,6 +502,8 @@ export class FactoryStore {
 					db.exec(`${scheduleMigration} PRAGMA user_version=23;`);
 				if (user_version < 24)
 					db.exec(`${updateBuildMigration} PRAGMA user_version=24;`);
+				if (user_version < 25)
+					db.exec(`${updateApprovalMigration} PRAGMA user_version=25;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -925,6 +932,158 @@ export class FactoryStore {
 							: (candidate.blocker ?? "Self-update packaging blocked"),
 					);
 				return candidate;
+			})
+			.immediate();
+	}
+
+	updateInstallIntent(id: string): UpdateInstallIntent | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM update_install_intents WHERE id=?",
+				)
+				.get(id),
+		);
+	}
+	updateInstallIntentForRequest(
+		requestId: string,
+	): UpdateInstallIntent | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>(
+					"SELECT body FROM update_install_intents WHERE request=?",
+				)
+				.get(requestId),
+		);
+	}
+	updateInstallIntents(installationId?: string): UpdateInstallIntent[] {
+		const rows = installationId
+			? this.db
+					.query<Body, [string]>(
+						"SELECT body FROM update_install_intents WHERE installation=? ORDER BY rowid DESC",
+					)
+					.all(installationId)
+			: this.db
+					.query<Body, []>(
+						"SELECT body FROM update_install_intents ORDER BY rowid DESC",
+					)
+					.all();
+		return rows.map(({ body }) => JSON.parse(body) as UpdateInstallIntent);
+	}
+	openUpdateApproval(
+		candidateId: string,
+		operatorId: string,
+		now: number,
+	): DecisionRequest {
+		return this.db
+			.transaction(() => {
+				const candidate = this.updateCandidate(candidateId);
+				const packet = candidate && this.getReviewPacket(candidate.packetId);
+				const task = packet && this.getTask(packet.taskId);
+				if (
+					!candidate ||
+					candidate.status !== "staged" ||
+					!packet ||
+					!task?.selfUpdate ||
+					!this.isCurrentReviewPacket(packet)
+				)
+					throw new Error("Current staged update candidate is required");
+				const prior = this.db
+					.query<{ request: string }, [string]>(
+						"SELECT request FROM update_install_intents WHERE candidate=?",
+					)
+					.get(candidateId);
+				if (prior) {
+					const request = this.getDecision(prior.request);
+					if (request) return request;
+				}
+				return this.insertDecision(
+					{
+						kind: "update_install",
+						payload: {
+							candidateId,
+							targetInstallationId: candidate.targetInstallationId,
+							artifactDigest: candidate.artifactDigest,
+							baseReleaseId: candidate.baseReleaseId,
+						},
+						requester: { role: "coordinator", id: "factory" },
+						assignee: operatorId,
+						scope: { projectId: task.projectId, taskId: task.id },
+						reason:
+							"Approve exact verified self-update package and queue its installation",
+						expiresAt: now + 30 * 86_400_000,
+					},
+					now,
+				);
+			})
+			.immediate();
+	}
+	approveUpdateInstall(
+		requestId: string,
+		expectedVersion: number,
+		actor: AuthenticatedActor,
+		now: number,
+	): UpdateInstallIntent {
+		return this.db
+			.transaction(() => {
+				const request = this.getDecision(requestId);
+				if (
+					!request ||
+					request.kind !== "update_install" ||
+					request.status !== "pending" ||
+					request.version !== expectedVersion ||
+					actor.role !== "operator" ||
+					now >= request.expiresAt
+				)
+					throw new Error("Current operator update approval is required");
+				const candidate = this.updateCandidate(request.payload.candidateId);
+				const packet = candidate && this.getReviewPacket(candidate.packetId);
+				if (
+					!candidate ||
+					candidate.status !== "staged" ||
+					candidate.artifactDigest !== request.payload.artifactDigest ||
+					candidate.baseReleaseId !== request.payload.baseReleaseId ||
+					!packet ||
+					!this.isCurrentReviewPacket(packet)
+				)
+					throw new Error("Update candidate changed or is stale");
+				const active = this.updateInstallIntents(
+					candidate.targetInstallationId,
+				).find((intent) => ["queued", "delivered"].includes(intent.status));
+				if (active)
+					throw new Error(
+						"Installation already has an active update transaction",
+					);
+				const intent: UpdateInstallIntent = {
+					intentId: randomUUID(),
+					requestId,
+					candidateId: candidate.candidateId,
+					targetInstallationId: candidate.targetInstallationId,
+					artifactDigest: candidate.artifactDigest,
+					baseReleaseId: candidate.baseReleaseId,
+					status: "queued",
+					createdAt: now,
+				};
+				this.saveDecision({
+					...request,
+					status: "resolved",
+					version: request.version + 1,
+					resolution: { actor, decision: { action: "approve" } },
+				});
+				this.db.run("INSERT INTO update_install_intents VALUES (?,?,?,?,?)", [
+					intent.intentId,
+					requestId,
+					candidate.candidateId,
+					candidate.targetInstallationId,
+					JSON.stringify(intent),
+				]);
+				this.event(
+					now,
+					request.scope,
+					"update.queued",
+					"Exact approved self-update queued for safe installation",
+				);
+				return intent;
 			})
 			.immediate();
 	}

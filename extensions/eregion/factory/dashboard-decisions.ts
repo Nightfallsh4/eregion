@@ -19,6 +19,7 @@ const kindLabel: Record<DecisionRequest["kind"], string> = {
 	agent_permission: "Agent capability grant",
 	improvement: "Improvement proposal",
 	canary: "Canary operation",
+	update_install: "Self-update installation",
 	local_review: "Local review",
 	release: "Release approval",
 };
@@ -27,6 +28,8 @@ function renderOperation(request: DecisionRequest): string {
 	switch (request.kind) {
 		case "release":
 			return `<p>Packet <code>${escapeHtml(request.payload.packetId)}</code> v${request.payload.packetVersion}</p><ol>${request.payload.actions.map(({ operation, target, candidate }) => `<li><strong>${escapeHtml(operation)} · ${escapeHtml(target)}</strong> · ${escapeHtml(candidate.repoId)}<br>Head <code>${escapeHtml(candidate.headSha)}</code> · base <code>${escapeHtml(candidate.baseSha)}</code></li>`).join("")}</ol>`;
+		case "update_install":
+			return `<p>Install exact candidate <code>${escapeHtml(request.payload.candidateId)}</code> · package <code>${escapeHtml(request.payload.artifactDigest)}</code> · base <code>${escapeHtml(request.payload.baseReleaseId)}</code></p>`;
 		case "local_review":
 			return `<p>Accept packet <code>${escapeHtml(request.payload.packetId)}</code> v${request.payload.packetVersion} · candidate set <code>${escapeHtml(request.payload.candidateSetDigest)}</code></p>`;
 		case "improvement":
@@ -93,7 +96,7 @@ function decisionForm(
 				? `<p><a href="/api/requests/${encodeURIComponent(request.requestId)}/preview" target="_blank" rel="noopener noreferrer">View static preview</a></p><button name="action" value="approve">Approve this preview</button> ${deny("Reject design")} <label>Revision feedback <input name="feedback" maxlength="4096"></label> <button class="button--secondary" name="action" value="revise">Request revision</button>`
 				: request.kind === "agent_permission"
 					? `<input type="hidden" name="grantBinding" value="${escapeHtml(request.payload.binding)}"><button name="action" value="approve">Confirm exact grant</button> ${deny("Deny grant")}`
-					: `<button name="action" value="approve">${request.kind === "local_review" ? "Accept exact packet" : request.kind === "canary" ? canaryAction(request.payload.operation) : request.kind === "release" ? "Approve exact release actions" : request.kind === "improvement" ? "Approve proposal" : request.payload.operation === "add_one_retry" ? "Allow one retry" : "Allow registry access"}</button> ${deny(request.kind === "local_review" ? "Needs work" : "Deny")}`;
+					: `<button name="action" value="approve">${request.kind === "update_install" ? "Approve and queue exact installation" : request.kind === "local_review" ? "Accept exact packet" : request.kind === "canary" ? canaryAction(request.payload.operation) : request.kind === "release" ? "Approve exact release actions" : request.kind === "improvement" ? "Approve proposal" : request.payload.operation === "add_one_retry" ? "Allow one retry" : "Allow registry access"}</button> ${deny(request.kind === "local_review" ? "Needs work" : "Deny")}`;
 	return `<form method="post" action="${action}"><input type="hidden" name="version" value="${request.version}"><input type="hidden" name="${destination === "task" ? "returnToTask" : "returnToInbox"}" value="yes">${projectId === undefined ? "" : `<input type="hidden" name="returnProject" value="${escapeHtml(projectId)}">`}${controls}</form>`;
 }
 

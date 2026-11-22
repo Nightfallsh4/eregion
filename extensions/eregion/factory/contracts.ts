@@ -233,6 +233,15 @@ export type DecisionPayload =
 			};
 	  }
 	| {
+			kind: "update_install";
+			payload: {
+				candidateId: string;
+				targetInstallationId: string;
+				artifactDigest: string;
+				baseReleaseId: string;
+			};
+	  }
+	| {
 			kind: "local_review";
 			payload: {
 				packetId: PacketId;
@@ -669,6 +678,18 @@ export interface UpdateCandidate {
 	manifest: ReleaseManifest;
 	verifiedAt: number;
 	blocker?: string;
+}
+
+export interface UpdateInstallIntent {
+	intentId: string;
+	requestId: RequestId;
+	candidateId: string;
+	targetInstallationId: string;
+	artifactDigest: string;
+	baseReleaseId: string;
+	status: "queued" | "delivered" | "withdrawn" | "stale";
+	createdAt: number;
+	acknowledgedAt?: number;
 }
 
 export interface ReviewPacket {

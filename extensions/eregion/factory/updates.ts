@@ -1,4 +1,8 @@
 export {
+	createUpdateApprovalService,
+	UpdateApprovalService,
+} from "./update-approval.js";
+export {
 	createUpdateBuildService,
 	UpdateBuildService,
 	type TrustedBuildOutput,
