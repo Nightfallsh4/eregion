@@ -1,11 +1,12 @@
 # Factory Pi broker
 
-**Current scope:** Pi-backed management turns and operator model selection. Existing
-Pi workflow workers still use their owner-installed offline image model. Worker
-broker mounts, the public-web tool, review/test egress and network grants are
-not enabled: they require separately verified per-phase containers and a
-reviewed egress enforcement profile. A test fixture image is not a Pi coding
-worker, and a tested fetcher is not a deployed worker network boundary.
+**Current scope:** Pi-backed management turns and an opt-in hosted Builder for
+chartered `b` (just-build) jobs. Without a hosted selection, Factory workers
+still use their owner-installed offline image model. Hosted planning, review,
+testing, clarification and documentation phases are not supported. The Builder
+selection is scoped to `b`; other workflows retain their independently pinned
+offline profiles. An existing hosted pin never falls back to an image model.
+The public-web tool, general worker network, and network grants are not enabled.
 
 ## Trust boundary
 
@@ -21,17 +22,22 @@ Only the dedicated coordinator account should share its access group. A process
 with access to this socket is trusted to attest coordinator job and role
 identities, but the broker independently enforces its installation ID and model
 allowlist. Each turn first receives a random capability tied to the entire
-immutable, expiring binding. The capability can open only once; replay entries
-are retained until expiry. Restart invalidates all outstanding capabilities.
+immutable, expiring binding. Management capabilities are single-turn; a hosted
+capability is issued once to a single phase and permits only that phase's
+bounded turns. Replay entries are retained until expiry. Restart invalidates
+all outstanding capabilities.
 The broker bounds the request, response, connection lifetime and number of turns
 and cancels provider I/O on disconnect or revocation. It returns only enumerated
 errors; raw provider diagnostics, headers and credentials do not cross the socket.
 Inventory does not refresh OAuth or invoke a model.
 
-A worker integration must use a distinct socket façade mounted only into a
-verified per-phase container. It must not mount the administrative socket or put
-all phase capabilities in one container. Names, environment variables and bearer
-tokens inside a shared job container do not establish this boundary.
+The coordinator gives the offline controller only its launcher socket. The
+Builder receives only its phase model socket; neither socket is mounted in
+the separate container that runs the enrolled quality commands. The bridge
+holds its broker capability only in memory. Before start, the coordinator
+inspects the pinned Podman image, effective command, environment, mounts,
+resources, and isolation. Containers retain a read-only root filesystem, no
+capabilities, and `--network=none`.
 
 ## Owner setup (manual, opt-in)
 
@@ -124,19 +130,71 @@ exclusive with `piBroker`.
 Back up private settings and SQLite state before applying a revised enrollment;
 make a separate protected backup of the broker configuration. Keep the agent
 store off workers, preview bundles and verification, including update probation.
-No schema change is needed for these settings (schema 26); older builds do not
-understand `piBroker`. Use the previous approved settings/config alongside a
-proper rollback with the coordinator stopped; do not overwrite newer task
-state with a stale database just to switch models.
+Hosted phase leases use schema 27. Back up before migration and follow the
+local pilot rollback procedure; do not overwrite newer task state with a stale
+database just to switch models.
+
+## Hosted Builder (disposable first)
+
+1. Enroll a disposable repository with a charter that permits `b` and a pinned
+   quality profile. Use a trusted, locally installed worker image containing
+   the Factory worker entrypoint, packaged agents, skills and dependencies at
+   `/opt/eregion`. Pin its full image ID. Only mark a compatible image with
+   `org.eregion.factory-profile-protocol=1` and
+   `org.eregion.factory-hosted-phase-protocol=1`. The acceptance fixture image
+   is not a production coding image.
+2. After configuring the separate broker login and allowlist, choose the
+   project in the authenticated **Agents** page. Select a model for Project
+   Manager to handle queue triage, if not already set. In **Builder → Select
+   hosted builder model**, choose the exact allowlisted model and enter limits
+   for turns, phase duration, input tokens, output tokens and concurrency.
+   Add a reported-cost ceiling for a priced model. Hosted coding uses a
+   dedicated Pi-stored credential; `pi-config` is not accepted for hosted turns.
+3. `doctor` or the Agents page checks readiness without inference. Selection
+   changes affect new attempts; they do not replace an existing model pin.
+   Turns are serialized even if a higher concurrency ceiling is entered.
+   Image inputs are not accepted. The broker conservatively charges input
+   bytes against the token budget, caps requested output, reserves against Pi's
+   advertised context window and prices for priced models, and stops on missing
+   or exhausted usage. **Reported cost is not a provider billing cap.** Provider
+   terms, billing tiers and token accounting must be checked independently.
+4. Provider calls send the phase prompt, permitted tool definitions, and tool
+   results to the selected provider. Inspect what repository data may be
+   disclosed before enrollment. The worktree holds the ordinary private Pi
+   session/checkpoint needed for repair, not the broker's auth or session data.
+   Do not publish those workflow files or include them in production artifacts.
+5. After the fake-provider acceptance passes, get separate explicit operator
+   approval before any real-provider call, including management triage. Submit
+   one bounded disposable request with `factory submit --project PROJECT
+   --workflow b --title TITLE --request REQUEST`. Inspect the tracked edit and
+   quality outcome before enrolling real projects or enabling unattended use.
+
+Use **Revoke hosted model and stop affected jobs** to return future work to the
+image model and invalidate old hosted pins. An active revocation reports fencing
+until exit is verified. Cancellation, service stop and broker loss close phase
+authority; a restart does not reopen old capabilities or replay a phase. Keep the
+worktree and checkpoint when a job is blocked. An unknown or removed container
+is not evidence of its exit: inspect the recorded job/phase identity as the
+coordinator account and do not delete its records to free capacity.
 
 ## Disposable checks
 
 ```sh
 bun test tests/factory-pi-{provider,broker,settings,network-acceptance}.test.ts tests/factory-empty-setup.test.ts tests/factory-network-fetch.test.ts
+EREGION_HOSTED_PHASE_PODMAN=1 bun test tests/factory-hosted-worker-acceptance.test.ts
 EREGION_FACTORY_DOCS_NETNS_TEST=1 bun test tests/factory-network-disposable.test.ts
 ```
 
-The second test requires Linux user namespaces, `ip`, `nsenter`, `unshare`,
+The hosted acceptance test requires rootless Podman, Worktrunk and a locally
+available `docker.io/library/node:22-bookworm` base image (or
+`EREGION_TEST_NODE_IMAGE`). It resolves the local image ID, builds without
+pulling or using network, and runs a queued edit, pinned offline quality check,
+trusted integration recipe, review packet, and active revocation against a fake
+broker. The disposable fixture runs broker
+and coordinator under the test user's account; it does not attest the production
+separate-account service setup.
+
+The network namespace test requires Linux user namespaces, `ip`, `nsenter`, `unshare`,
 `nft` and `openssl`. It creates two disposable namespaces linked only to one
 another; the simulated public address is not accessed on the Internet. It
 checks pinned HTTP(S), TLS hostname validation and zero packets to protected

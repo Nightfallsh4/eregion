@@ -1,4 +1,6 @@
 # Owner-installed system service template; never install from a candidate worktree.
+# Only the coordinator joins the broker access group. Mount neither the runtime
+# nor state directory into controller, model phase, or verification containers.
 [Unit]
 Description=Eregion factory Pi model broker
 After=network-online.target
