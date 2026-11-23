@@ -61,6 +61,7 @@ function phaseResult(value: unknown, code: number): AgentResult {
 export async function launchBrokeredPhase(options: {
 	lease: HostedPhaseLease;
 	request: HostedPhaseRequest;
+	docsDirectory?: string;
 	workspace: WorktreeLease;
 	broker: PiBrokerClient;
 	installationId: string;
@@ -156,6 +157,7 @@ export async function launchBrokeredPhase(options: {
 					throw new PiBrokerError("capability-denied");
 				options.bindContainer(id);
 			},
+			options.docsDirectory,
 		);
 		signal.throwIfAborted();
 		const process = await child.processIdentity?.();

@@ -325,7 +325,11 @@ export async function runBuildWorkflow(
 				onOutput: (output) => updateUI(ctx, state, output),
 				...progress(phase),
 			});
-		const runGetDocs = (task: string, options: GetDocsRunOptions) =>
+		const runGetDocs = (
+			task: string,
+			options: GetDocsRunOptions,
+			phase: string,
+		) =>
 			runSubagent({
 				cwd,
 				agentPath: agentPath("get-docs.md"),
@@ -336,7 +340,13 @@ export async function runBuildWorkflow(
 				signal: controller.signal,
 				tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined,
 				onOutput: (output) => updateUI(ctx, state, output),
-				...progress("get-docs", "getDocs", getDocsEffort),
+				...progress(
+					factory?.phaseExecutor
+						? `${phase}-docs-${options.round}`
+						: "get-docs",
+					"getDocs",
+					getDocsEffort,
+				),
 			});
 		const runBuilderWithGetDocs = (task: string, phase: string) =>
 			runRequesterWithGetDocs({
@@ -344,8 +354,14 @@ export async function runBuildWorkflow(
 				requesterRole: "builder",
 				initialTask: task,
 				state,
-				runRequester: (requesterTask) => runBuilderTurn(requesterTask, phase),
-				runGetDocs,
+				runRequester: (requesterTask, round) =>
+					runBuilderTurn(
+						requesterTask,
+						factory?.phaseExecutor && round
+							? `${phase}-after-docs-${round}`
+							: phase,
+					),
+				runGetDocs: (docsTask, options) => runGetDocs(docsTask, options, phase),
 				runDir,
 				workflowPrefix: "b",
 				persist: () => saveState(cwd, state, pi),

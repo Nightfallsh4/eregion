@@ -120,7 +120,7 @@ export function createDashboardAgents({
 												({ available, hostedEligible }) =>
 													available && hostedEligible !== false,
 											)
-												? `<details><summary>Select hosted builder model</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "hosted-worker.select") + hidden("nonce", randomUUID()) + hidden("budgetRevision", catalog.nextHostedBudgetRevision(agentId, scope))}<label>Allowlisted model <select name="model" required><option value="">Select a model</option>${readiness.models
+												? `<details><summary>Select hosted model</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "hosted-worker.select") + hidden("nonce", randomUUID()) + hidden("budgetRevision", catalog.nextHostedBudgetRevision(agentId, scope))}<label>Allowlisted model <select name="model" required><option value="">Select a model</option>${readiness.models
 														.filter(
 															({ available, hostedEligible }) =>
 																available && hostedEligible !== false,

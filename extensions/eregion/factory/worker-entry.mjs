@@ -133,6 +133,8 @@ function phaseGuidance() {
 	)
 		throw new Error("Unrecognised worker tool");
 	process.env.EREGION_FACTORY_PHASE_TOOLS = JSON.stringify(args.tools);
+	if (hosted && args.docsDirectory)
+		process.env.EREGION_FACTORY_DOCS_DIRECTORY = join(cwd, args.docsDirectory);
 	const resources = args.resources;
 	if (!resources) return [readFileSync(args.agentPath, "utf8")];
 	if (

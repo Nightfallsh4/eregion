@@ -235,8 +235,15 @@ export class FactoryAgentCatalog {
 		return Boolean(
 			this.opt.hostedExecution &&
 				this.opt.profileProtocol === AGENT_PROFILE_PROTOCOL &&
-				agentId === "builder" &&
-				this.opt.registry.project(scope)?.workflows.includes("b"),
+				this.#hostedJustBuildRole(agentId, scope),
+		);
+	}
+	#hostedJustBuildRole(agentId: string, scope: string): boolean {
+		return Boolean(
+			this.opt.registry.project(scope)?.workflows.includes("b") &&
+				(agentId === "builder" ||
+					(agentId === "get-docs" &&
+						this.resolveAgentProfile({ agentId: "builder", scope }).hosted)),
 		);
 	}
 	nextHostedBudgetRevision(agentId: string, scope: string): number {
@@ -399,12 +406,9 @@ export class FactoryAgentCatalog {
 			throw new Error(
 				"Only the operator may select a hosted worker model in scope",
 			);
-		if (
-			agentId !== "builder" ||
-			!this.opt.registry.project(scope)?.workflows.includes("b")
-		)
+		if (!this.#hostedJustBuildRole(agentId, scope))
 			throw new Error(
-				"Hosted selection currently applies only to the just-build Builder",
+				"Hosted selection requires just-build; Get-Docs also requires a hosted Builder",
 			);
 		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId))
 			throw new Error("Invalid model selection submission ID");
@@ -448,6 +452,8 @@ export class FactoryAgentCatalog {
 		return this.opt.store.settingsTransaction(() => {
 			const duplicate = prior();
 			if (duplicate) return duplicate;
+			if (!this.#hostedJustBuildRole(agentId, scope))
+				throw new Error("Hosted Builder selection changed");
 			const current = this.resolveAgentProfile({ agentId, scope });
 			if (current.revision !== expectedRevision)
 				throw new Error("Stale agent profile revision");
@@ -897,7 +903,9 @@ export class FactoryAgentCatalog {
 				(!profile.hosted ||
 					(this.opt.hostedExecution &&
 						pinned.workflow === "b" &&
-						profile.agentId === "builder" &&
+						(profile.agentId === "builder" ||
+							(profile.agentId === "get-docs" &&
+								pinned.profiles.builder?.hosted)) &&
 						profile.revision >
 							(this.opt.store.agentRevision<ProfilePatch>(
 								"profile",

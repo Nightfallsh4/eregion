@@ -549,6 +549,7 @@ export class WorkerSandbox {
 		bridge: PhaseBridgeMount,
 		workspace: WorktreeLease,
 		beforeStart: (id: string) => void,
+		docsDirectory?: string,
 	): Promise<WorkerProcess> {
 		await this.verify();
 		const { binding } = bridge;
@@ -562,6 +563,9 @@ export class WorkerSandbox {
 			binding.attempt !== lease.attempt ||
 			binding.phaseId !== lease.phaseId ||
 			binding.agentId !== lease.role ||
+			(lease.role === "get-docs"
+				? !docsDirectory || !/^docs\/[a-z0-9-]{1,120}$/.test(docsDirectory)
+				: docsDirectory !== undefined) ||
 			binding.budgetRevision !== lease.budgetRevision ||
 			binding.profileRevision !== lease.profileRevision ||
 			binding.policyRevision !== lease.policyRevision ||
@@ -587,6 +591,7 @@ export class WorkerSandbox {
 			JSON.stringify({
 				hosted: true,
 				bridgeSocket: "/factory-bridge/model.sock",
+				docsDirectory,
 				binding,
 				model: request.profile.hosted.model,
 				agentPath: request.agentPath,

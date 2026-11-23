@@ -30,6 +30,28 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 			const input = event.input as Record<string, unknown>;
 			const path = input.path ?? input.directory;
 			try {
+				const docsDirectory = process.env.EREGION_FACTORY_DOCS_DIRECTORY;
+				const docsWrite =
+					docsDirectory &&
+					(event.toolName === "write" || event.toolName === "edit");
+				// Keep Get-Docs paths canonical before Pi's own tool path expansion.
+				if (
+					(docsDirectory && event.toolName === "bash") ||
+					(docsWrite &&
+						(typeof path !== "string" ||
+							!path
+								.split("/")
+								.every(
+									(part) =>
+										/^[a-zA-Z0-9_. -]+$/.test(part) &&
+										part !== "." &&
+										part !== "..",
+								) ||
+							!resolve(ctx.cwd, path).startsWith(`${docsDirectory}/`)))
+				)
+					throw new Error(
+						"Get-Docs may write only relative paths in its assigned library directory",
+					);
 				const designPath = process.env.EREGION_FACTORY_DESIGN_PATH;
 				if (
 					designPath &&
@@ -109,18 +131,27 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 					throw new Error("Unsupported Reviewer shell command");
 				}
 				if (typeof path === "string") {
-					let candidate = resolve(ctx.cwd, path);
-					if (candidate !== ctx.cwd && !candidate.startsWith(`${ctx.cwd}/`))
+					const target = resolve(ctx.cwd, path);
+					if (target !== ctx.cwd && !target.startsWith(`${ctx.cwd}/`))
 						throw new Error("Path escapes workspace");
-					while (candidate !== ctx.cwd) {
+					for (
+						let candidate = target;
+						candidate !== ctx.cwd;
+						candidate = dirname(candidate)
+					) {
 						try {
-							if (lstatSync(candidate).isSymbolicLink())
-								throw new Error("Symlink requires permission");
+							const stat = lstatSync(candidate);
+							if (
+								stat.isSymbolicLink() ||
+								(docsWrite &&
+									candidate === target &&
+									(!stat.isFile() || stat.nlink !== 1))
+							)
+								throw new Error("Unsafe file for this tool");
 						} catch (error) {
 							if ((error as NodeJS.ErrnoException).code !== "ENOENT")
 								throw error;
 						}
-						candidate = dirname(candidate);
 					}
 				}
 				const decision = classifyGuardrailRequest(

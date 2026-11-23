@@ -353,10 +353,13 @@ async function dispatch(
 				signal,
 				onProgress,
 			}) {
-				if (profile.agentId !== "builder" || !sessionPath)
+				if (
+					(profile.agentId !== "builder" && profile.agentId !== "get-docs") ||
+					!sessionPath
+				)
 					throw new Error("Unsupported hosted phase role");
 				onProgress?.({
-					agent: "builder",
+					agent: profile.agentId === "get-docs" ? "getDocs" : "builder",
 					phase,
 					kind: "started",
 					message: "Hosted phase started",
@@ -366,7 +369,7 @@ async function dispatch(
 					{
 						runId: input.runId,
 						phaseId: phase,
-						role: "builder",
+						role: profile.agentId,
 						profile,
 						agentPath,
 						sessionPath,

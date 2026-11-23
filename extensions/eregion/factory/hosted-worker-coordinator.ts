@@ -6,9 +6,18 @@ import {
 	RUNS_DIR,
 } from "../one-for-all/constants.js";
 import {
+	buildGetDocsResumeTask,
+	buildGetDocsTask,
 	buildJustBuildLintRepairTask,
 	buildJustBuildTask,
 } from "../one-for-all/prompts.js";
+import {
+	MAX_FACTORY_DOCS_ROUNDS,
+	normaliseLibraryName,
+	parseGetDocsRequest,
+	validateGetDocsHandoff,
+} from "../one-for-all/get-docs.js";
+import type { GetDocsRequest } from "../one-for-all/types.js";
 import { renderQualityFailure } from "../one-for-all/quality.js";
 import { parseHandoff } from "../one-for-all/handoffs.js";
 import type { PiBlocker } from "./pi-broker-protocol.js";
@@ -53,13 +62,17 @@ export async function prepareHostedWorkerController(options: {
 		pinned?.workflow !== "b" ||
 		!builder?.hosted ||
 		Object.values(pinned.profiles).some(
-			(profile) => profile.agentId !== "builder" && profile.hosted,
+			(profile) =>
+				profile.agentId !== "builder" &&
+				profile.agentId !== "get-docs" &&
+				profile.hosted,
 		)
 	)
 		throw new Error(
 			"Hosted workflow is not supported by the isolated controller",
 		);
 	const profile = builder;
+	const docsProfile = pinned.profiles["get-docs"];
 	const budget = builder.hosted;
 	const quality = input.options.qualityProfile;
 	const authority = () => {
@@ -78,37 +91,70 @@ export async function prepareHostedWorkerController(options: {
 	let qualityIndex = 0;
 	let results: FactoryQualityResult[] = [];
 	let nextTask = buildJustBuildTask(input.options.request);
+	let docsRound = 0;
+	let pendingDocs: GetDocsRequest | undefined;
 	let qualityBusy = false;
 	let stopped = false;
-	const expected = () =>
-		stage === "phase" && !stopped && authority()
-			? {
-					runId: job.runId,
-					phaseId: cycle === 0 ? "build-1" : `build-quality-repair-${cycle}`,
-					role: "builder" as const,
-					agentPath: "/opt/eregion/agents/builder.md",
-					sessionPath: join(
-						input.workspace.path,
-						RUNS_DIR,
-						job.runId,
-						"build.jsonl",
-					),
-					profile,
-				}
-			: undefined;
+	const expected = () => {
+		if (stage !== "phase" || stopped || !authority()) return;
+		const phase = cycle === 0 ? "build-1" : `build-quality-repair-${cycle}`;
+		const role = pendingDocs ? "get-docs" : "builder";
+		const pinnedProfile = pendingDocs ? docsProfile : profile;
+		if (!pinnedProfile?.hosted) return;
+		return {
+			runId: job.runId,
+			phaseId: pendingDocs
+				? `${phase}-docs-${docsRound}`
+				: docsRound
+					? `${phase}-after-docs-${docsRound}`
+					: phase,
+			role,
+			agentPath: `/opt/eregion/agents/${role}.md`,
+			sessionPath: join(
+				input.workspace.path,
+				RUNS_DIR,
+				job.runId,
+				pendingDocs ? "get-docs.jsonl" : "build.jsonl",
+			),
+			profile: pinnedProfile,
+		} as const;
+	};
 	const launcher = createFactoryPhaseLauncher({
 		store,
 		job,
 		expected,
 		expectedTask: () => nextTask,
 		finished: (result) => {
-			if (
-				!blocked &&
-				authority() &&
-				result.exitCode === 0 &&
-				parseHandoff(result.output, "build", 1)
-			)
-				stage = "quality";
+			if (blocked || !authority() || result.exitCode !== 0) {
+				stage = "done";
+				return;
+			}
+			if (pendingDocs) {
+				const handoff = parseHandoff(result.output, "get-docs", 1);
+				if (!handoff) throw new Error("Missing hosted Get-Docs handoff");
+				validateGetDocsHandoff(handoff, pendingDocs);
+				nextTask = buildGetDocsResumeTask(pendingDocs, handoff);
+				pendingDocs = undefined;
+				return;
+			}
+			const docs = parseGetDocsRequest(result.output, "build");
+			if (docs) {
+				if (
+					!docsProfile?.hosted ||
+					docsRound >= MAX_FACTORY_DOCS_ROUNDS ||
+					normaliseLibraryName(docs.library).length > 120
+				) {
+					stage = "done";
+					throw new Error(
+						"Hosted Get-Docs request is not enrolled or exceeds its limits",
+					);
+				}
+				pendingDocs = docs;
+				docsRound++;
+				nextTask = buildGetDocsTask(docs);
+				return;
+			}
+			stage = parseHandoff(result.output, "build", 1) ? "quality" : "done";
 		},
 		async launch(lease, task, signal) {
 			const phase = expected();
@@ -116,6 +162,9 @@ export async function prepareHostedWorkerController(options: {
 			return launchBrokeredPhase({
 				lease,
 				request: { ...phase, task },
+				docsDirectory: pendingDocs
+					? `docs/${normaliseLibraryName(pendingDocs.library)}`
+					: undefined,
 				signal,
 				workspace: input.workspace,
 				broker,
@@ -222,6 +271,7 @@ export async function prepareHostedWorkerController(options: {
 				if (verified || cycle >= MAX_LINT_REPAIR_ATTEMPTS) stage = "done";
 				else {
 					stage = "phase";
+					docsRound = 0;
 					qualityIndex = 0;
 					results = [];
 					nextTask = buildJustBuildLintRepairTask(

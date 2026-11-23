@@ -70,9 +70,9 @@ Stock local review uses the passing automated recipe, not screenshots or manual 
 
 Logs for successful closed runs normally expire after 14 days, failures/cancellations after 30 days, with a 512 MiB cap on tracked raw files. Holds and pending evidence take precedence. Compact outcomes use a separate 180-day telemetry policy. Download needed integration evidence via the authenticated packet link while retained; source, branches and worktrees are outside this sweep.
 
-## Optional Pi-backed management, hosted Builder and idle setup
+## Optional Pi-backed management, hosted just-build workers and idle setup
 
-See [Factory Pi broker](factory-pi-broker.md) for a zero-project configuration, separately owned broker service, Pi login, allowlist, hosted `b` Builder budgets and recovery. Opening the dashboard never invokes a provider. The broker is optional: existing loopback management and offline worker images still work. Broker enrollment does not enable Internet access for project code, reviewers, testers or verification, and no provider credentials are mounted into workers. Approve provider data disclosure and billing before a disposable live task.
+See [Factory Pi broker](factory-pi-broker.md) for a zero-project configuration, separately owned broker service, Pi login, allowlist, hosted `b` Builder and Get-Docs budgets, and recovery. Opening the dashboard never invokes a provider. The broker is optional: existing loopback management and offline worker images still work. Broker enrollment does not enable Internet access for project code, reviewers, testers or verification, and no provider credentials are mounted into workers. Approve provider data disclosure and billing before a disposable live task.
 
 ## Supervised coordinator service (Phase 04)
 

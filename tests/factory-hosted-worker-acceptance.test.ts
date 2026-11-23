@@ -49,6 +49,15 @@ test.skipIf(!enabled)(
 			},
 		});
 		const calls: string[] = [];
+		const docsRequest = {
+			type: "get_docs_request",
+			phase: "build",
+			requestId: "fixture-lookup",
+			library: "Fixture API",
+			topic: "Fixture file format",
+			problem: "Need the format before editing",
+			why: "The change must keep the format valid",
+		};
 		const recipe = {
 			id: "fixture-check",
 			version: 1,
@@ -136,42 +145,61 @@ test.skipIf(!enabled)(
 						});
 						return;
 					}
-					const first =
-						worker && calls.filter((role) => role === "builder").length === 1;
+					const builderTurn = calls.filter((role) => role === "builder").length;
+					const first = worker && builderTurn === 2;
+					const writingDocs =
+						binding.agentId === "get-docs" &&
+						!context.messages.some((entry) => entry.role === "toolResult");
 					if (worker) await Bun.sleep(350);
-					const answer = worker
-						? {
-								phase: "build",
-								summary: "Fixture edited",
-								artifacts: [{ path: "fixture.txt", action: "modified" }],
-							}
-						: holdBuilder
-							? { kind: "dispatch", workflow: "b" }
-							: {
-									kind: "repo_plan",
-									recipeId: recipe.id,
-									plan: {
-										jobs: [
-											{
-												repoId: "app",
-												request: "Update fixture.txt",
-												dependsOn: [],
-												workflow: "b",
-											},
-										],
-										acceptance: {
-											scenario: recipe.scenario,
-											repoIds: recipe.repoIds,
-										},
-									},
-								};
+					const answer =
+						binding.agentId === "get-docs"
+							? {
+									phase: "get-docs",
+									status: "pass",
+									requestId: "fixture-lookup",
+									requesterPhase: "build",
+									library: "Fixture API",
+									topic: "Fixture file format",
+									summary: "Fixture format located",
+									artifacts: [
+										{ path: "docs/fixture-api/format.md", action: "created" },
+									],
+								}
+							: worker && builderTurn === 1
+								? docsRequest
+								: worker
+									? {
+											phase: "build",
+											summary: "Fixture edited",
+											artifacts: [{ path: "fixture.txt", action: "modified" }],
+										}
+									: holdBuilder
+										? { kind: "dispatch", workflow: "b" }
+										: {
+												kind: "repo_plan",
+												recipeId: recipe.id,
+												plan: {
+													jobs: [
+														{
+															repoId: "app",
+															request: "Update fixture.txt",
+															dependsOn: [],
+															workflow: "b",
+														},
+													],
+													acceptance: {
+														scenario: recipe.scenario,
+														repoIds: recipe.repoIds,
+													},
+												},
+											};
 					const message: AssistantMessage = {
 						role: "assistant",
 						api: "fixture",
 						provider: binding.provider,
 						model: binding.model,
 						timestamp: Date.now(),
-						stopReason: first ? "toolUse" : "stop",
+						stopReason: first || writingDocs ? "toolUse" : "stop",
 						usage: {
 							input: 30,
 							output: 10,
@@ -206,9 +234,30 @@ test.skipIf(!enabled)(
 										},
 									},
 								]
-							: [{ type: "text", text: JSON.stringify(answer) }],
+							: writingDocs
+								? [
+										{
+											type: "toolCall",
+											id: "docs-allowed",
+											name: "write",
+											arguments: {
+												path: "docs/fixture-api/format.md",
+												content: "Format: plain text.\n",
+											},
+										},
+										{
+											type: "toolCall",
+											id: "docs-denied",
+											name: "write",
+											arguments: {
+												path: "fixture.txt",
+												content: "Out of bounds\n",
+											},
+										},
+									]
+								: [{ type: "text", text: JSON.stringify(answer) }],
 					};
-					if (worker && !first) {
+					if (worker && builderTurn === 3) {
 						expect(context.messages).toContainEqual(
 							expect.objectContaining({
 								role: "toolResult",
@@ -230,7 +279,39 @@ test.skipIf(!enabled)(
 							}),
 						);
 					}
-					yield { type: "done", reason: first ? "toolUse" : "stop", message };
+					if (binding.agentId === "get-docs") {
+						expect(binding.phaseId).toBe("build-1-docs-1");
+						expect(JSON.stringify(context.messages)).toContain(
+							"Fixture file format",
+						);
+						if (!writingDocs) {
+							expect(context.messages).toContainEqual(
+								expect.objectContaining({
+									role: "toolResult",
+									toolCallId: "docs-allowed",
+									isError: false,
+								}),
+							);
+							expect(context.messages).toContainEqual(
+								expect.objectContaining({
+									role: "toolResult",
+									toolCallId: "docs-denied",
+									isError: true,
+								}),
+							);
+						}
+					}
+					if (first) {
+						expect(binding.phaseId).toBe("build-1-after-docs-1");
+						expect(JSON.stringify(context.messages)).toContain(
+							"Fixture format located",
+						);
+					}
+					yield {
+						type: "done",
+						reason: message.stopReason as "toolUse" | "stop",
+						message,
+					};
 				},
 			},
 		});
@@ -348,33 +429,35 @@ test.skipIf(!enabled)(
 				body: JSON.stringify({ secret: auth }),
 			});
 			const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
-			const selection = await fetch(`${origin}/api/agents/changes`, {
-				method: "POST",
-				headers: { cookie, origin, "content-type": "application/json" },
-				body: JSON.stringify({
-					action: "hosted-worker.select",
-					scope: "fixture",
-					agentId: "builder",
-					expectedRevision: 1,
-					nonce: "fixture-select",
-					profile: {
-						transport: "pi-broker",
-						model: "fixture/model",
-						budgetRevision: 1,
-						budget: {
-							maxTurns: 2,
-							maxPhaseMs: 60_000,
-							maxInputTokens: 50000,
-							maxOutputTokens: 512,
-							maxConcurrentTurns: 1,
+			const select = (agentId: string) =>
+				fetch(`${origin}/api/agents/changes`, {
+					method: "POST",
+					headers: { cookie, origin, "content-type": "application/json" },
+					body: JSON.stringify({
+						action: "hosted-worker.select",
+						scope: "fixture",
+						agentId,
+						expectedRevision: 1,
+						nonce: `fixture-select-${agentId}`,
+						profile: {
+							transport: "pi-broker",
+							model: "fixture/model",
+							budgetRevision: 1,
+							budget: {
+								maxTurns: 2,
+								maxPhaseMs: 60_000,
+								maxInputTokens: 50000,
+								maxOutputTokens: 512,
+								maxConcurrentTurns: 1,
+							},
 						},
-					},
-				}),
-			});
-			expect(await selection.json()).toMatchObject({
-				status: "applied",
-				revision: 2,
-			});
+					}),
+				});
+			for (const role of ["builder", "get-docs"])
+				expect(await (await select(role)).json()).toMatchObject({
+					status: "applied",
+					revision: 2,
+				});
 			const manager = await fetch(`${origin}/api/agents/changes`, {
 				method: "POST",
 				headers: { cookie, origin, "content-type": "application/json" },
@@ -424,6 +507,12 @@ test.skipIf(!enabled)(
 			expect(
 				readFileSync(join(job.workspace.path, "fixture.txt"), "utf8"),
 			).toBe("Updated through Pi\n");
+			expect(
+				readFileSync(
+					join(job.workspace.path, "docs/fixture-api/format.md"),
+					"utf8",
+				),
+			).toBe("Format: plain text.\n");
 			expect(command(job.workspace.path, "git", "diff", "--name-only")).toBe(
 				"fixture.txt",
 			);
@@ -438,10 +527,15 @@ test.skipIf(!enabled)(
 				packet?.candidateSet[0]?.baseSha,
 			);
 			const phases = store?.hostedPhases(job.key.jobId) ?? [];
-			expect(phases.map(({ role, state }) => [role, state])).toEqual([
-				["builder", "finished"],
-				["quality", "finished"],
+			expect(
+				phases.map(({ phaseId, role, state }) => [phaseId, role, state]),
+			).toEqual([
+				["build-1", "builder", "finished"],
+				["build-1-docs-1", "get-docs", "finished"],
+				["build-1-after-docs-1", "builder", "finished"],
+				["quality-0-0", "quality", "finished"],
 			]);
+			const bridgeSources = new Set<string>();
 			for (const phase of phases) {
 				const inspected = command(
 					root,
@@ -463,14 +557,21 @@ test.skipIf(!enabled)(
 							mount.Destination === "/factory-bridge",
 					),
 				).toBe(phase.role !== "quality");
+				const bridge = entry.Mounts.find(
+					(mount: { Destination: string }) =>
+						mount.Destination === "/factory-bridge",
+				);
+				if (bridge) {
+					expect(bridgeSources.has(bridge.Source)).toBe(false);
+					bridgeSources.add(bridge.Source);
+				}
 				expect(inspected).not.toContain(socketPath);
 				expect(inspected).not.toContain(brokerAgentDir);
 				expect(inspected).not.toContain(secret);
 			}
-			expect(calls.filter((role) => role === "builder")).toEqual([
-				"builder",
-				"builder",
-			]);
+			expect(
+				calls.filter((role) => role === "builder" || role === "get-docs"),
+			).toEqual(["builder", "get-docs", "get-docs", "builder", "builder"]);
 			const diagnostics: string[] = [];
 			await runFactoryCli(["doctor", "--config", config], (line) =>
 				diagnostics.push(line),
@@ -486,11 +587,11 @@ test.skipIf(!enabled)(
 				store?.jobs().find(({ title }) => title === "Revoke fixture");
 			for (
 				let i = 0;
-				i < 200 && calls.filter((role) => role === "builder").length < 3;
+				i < 200 && calls.filter((role) => role === "builder").length < 4;
 				i++
 			)
 				await Bun.sleep(100);
-			expect(calls.filter((role) => role === "builder")).toHaveLength(3);
+			expect(calls.filter((role) => role === "builder")).toHaveLength(4);
 			const revoke = await fetch(`${origin}/api/agents/changes`, {
 				method: "POST",
 				headers: { cookie, origin, "content-type": "application/json" },
@@ -516,7 +617,7 @@ test.skipIf(!enabled)(
 				cancelled &&
 					store?.hostedPhases(cancelled.key.jobId).map(({ state }) => state),
 			).toEqual(["finished"]);
-			expect(calls.filter((role) => role === "builder")).toHaveLength(3);
+			expect(calls.filter((role) => role === "builder")).toHaveLength(4);
 			const reenroll = await fetch(`${origin}/api/agents/changes`, {
 				method: "POST",
 				headers: { cookie, origin, "content-type": "application/json" },
@@ -553,12 +654,12 @@ test.skipIf(!enabled)(
 				store?.jobs().find(({ title }) => title === "Restart fixture");
 			for (
 				let i = 0;
-				i < 200 && calls.filter((role) => role === "builder").length < 4;
+				i < 200 && calls.filter((role) => role === "builder").length < 5;
 				i++
 			)
 				await Bun.sleep(100);
 			const interrupted = findInterrupted();
-			expect(calls.filter((role) => role === "builder")).toHaveLength(4);
+			expect(calls.filter((role) => role === "builder")).toHaveLength(5);
 			if (!interrupted?.workspace || !interrupted.workerId)
 				throw new Error("Missing interrupted fixture workspace");
 			const active = store?.unsettledHostedPhases(interrupted.key.jobId)[0];
@@ -589,7 +690,7 @@ test.skipIf(!enabled)(
 			expect(store?.hostedPhases(interrupted.key.jobId)).toEqual([
 				expect.objectContaining({ id: active.id, state: "finished" }),
 			]);
-			expect(calls.filter((role) => role === "builder")).toHaveLength(4);
+			expect(calls.filter((role) => role === "builder")).toHaveLength(5);
 		} finally {
 			service?.kill("SIGTERM");
 			await serviceExit?.catch(() => {});

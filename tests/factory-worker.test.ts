@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
 	mkdtempSync,
 	mkdirSync,
+	linkSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -293,6 +294,63 @@ test("factory denies raw tool permission despite a project whitelist", (t) => {
 			ctx,
 		),
 	).toMatchObject({ block: true });
+});
+
+test("hosted Get-Docs cannot write through a hard link to a file outside its library", (t) => {
+	const { cwd, ctx } = fixture(t);
+	const docs = join(cwd, "docs", "library");
+	mkdirSync(docs, { recursive: true });
+	writeFileSync(join(cwd, "other.md"), "outside the library");
+	linkSync(join(cwd, "other.md"), join(docs, "linked.md"));
+	const argv = process.argv;
+	const original = {
+		EREGION_FACTORY_DOCS_DIRECTORY: process.env.EREGION_FACTORY_DOCS_DIRECTORY,
+		EREGION_FACTORY_PHASE_TOOLS: process.env.EREGION_FACTORY_PHASE_TOOLS,
+	};
+	const check = {
+		toolCall: (
+			_event: { toolName: string; input: { path: string } },
+			_ctx: unknown,
+		): unknown => undefined,
+	};
+	try {
+		process.argv = [argv[0], argv[1], "--factory-hosted-phase"];
+		process.env.EREGION_FACTORY_DOCS_DIRECTORY = docs;
+		process.env.EREGION_FACTORY_PHASE_TOOLS = '["write"]';
+		factoryWorker({
+			on: (event: string, callback: typeof check.toolCall) => {
+				if (event === "tool_call") check.toolCall = callback;
+			},
+		} as never);
+		expect(
+			check.toolCall(
+				{ toolName: "write", input: { path: "docs/library/new.md" } },
+				ctx,
+			),
+		).toBeUndefined();
+		expect(
+			check.toolCall(
+				{ toolName: "write", input: { path: "docs/library/linked.md" } },
+				ctx,
+			),
+		).toMatchObject({ block: true });
+		expect(
+			check.toolCall(
+				{ toolName: "write", input: { path: "docs/library/lin\u00a0ked.md" } },
+				ctx,
+			),
+		).toMatchObject({ block: true });
+	} finally {
+		process.argv = argv;
+		for (const key of [
+			"EREGION_FACTORY_DOCS_DIRECTORY",
+			"EREGION_FACTORY_PHASE_TOOLS",
+		] as const) {
+			const previous = original[key];
+			if (previous === undefined) delete process.env[key];
+			else process.env[key] = previous;
+		}
+	}
 });
 
 test("ordinary_pi_clarification_unchanged", async (t) => {

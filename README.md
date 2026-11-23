@@ -293,7 +293,7 @@ The pilot runs isolated Pi jobs from a private SQLite queue. A legacy `repo` enr
 
 For a two-project dashboard pilot with local manager models, exact frontend/backend verification, and supervised improvement, follow the [local factory walkthrough](docs/factory-local-pilot.md). It includes a complete JSON example and a disposable Worktrunk/Podman smoke test.
 
-For [optional Pi-backed management, hosted `b` Builder and zero-project setup](docs/factory-pi-broker.md), use the separately owned local broker. Hosted coding requires an explicit operator model and budget selection. Containers and verification remain offline; enrollment does not grant general worker Internet access.
+For [optional Pi-backed management, hosted `b` Builder and Get-Docs, and zero-project setup](docs/factory-pi-broker.md), use the separately owned local broker. Hosted coding requires an explicit operator model and budget selection. Containers and verification remain offline; enrollment does not grant general worker Internet access.
 
 ### Register a fixture or project
 

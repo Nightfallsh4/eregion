@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
+	chmodSync,
+	cpSync,
+	existsSync,
+	readFileSync,
 	mkdirSync,
 	mkdtempSync,
 	rmSync,
@@ -491,9 +496,61 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
 	"standalone broker uses the factory Pi store, supports restart after credential rotation and keeps request auth off the wire",
 	async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-service-"));
-		const path = join(dir, "broker.sock");
-		const agentDir = join(dir, "broker-agent");
-		const config = join(dir, "config.json");
+		const distinct = process.env.EREGION_TEST_DISTINCT_BROKER_UID === "1";
+		const release = distinct ? join(dir, "release") : process.cwd();
+		const socketDir = distinct ? join(dir, "control") : dir;
+		const loginDir = distinct ? join(dir, "private") : dir;
+		const path = join(socketDir, "broker.sock");
+		const agentDir = join(loginDir, "broker-agent");
+		const config = join(loginDir, "config.json");
+		const runtime = distinct ? join(release, "bun") : process.execPath;
+		const run = (...argv: string[]) =>
+			execFileSync("podman", ["unshare", ...argv], {
+				cwd: dir,
+				timeout: 10000,
+			});
+		const brokerIdentity = [
+			"setpriv",
+			"--reuid=1",
+			"--regid=0",
+			"--clear-groups",
+			"--no-new-privs",
+		];
+		const pidPath = join(socketDir, "broker.pid");
+		const brokerCommand = distinct
+			? [
+					"podman",
+					"unshare",
+					...brokerIdentity,
+					"sh",
+					"-c",
+					'umask 027; printf "%s" "$$" >"$1"; shift; exec "$@"',
+					"sh",
+					pidPath,
+					runtime,
+				]
+			: [runtime];
+		if (distinct) {
+			chmodSync(dir, 0o755);
+			for (const [path, mode] of [
+				[release, 0o755],
+				[socketDir, 0o750],
+				[loginDir, 0o700],
+			] as const)
+				mkdirSync(path, { mode });
+			for (const entry of [
+				"node_modules",
+				"extensions",
+				"scripts",
+				"package.json",
+			])
+				cpSync(join(process.cwd(), entry), join(release, entry), {
+					recursive: true,
+					verbatimSymlinks: true,
+				});
+			cpSync(process.execPath, runtime);
+			chmodSync(runtime, 0o755);
+		}
 		const receivedAuth: (string | null)[] = [];
 		const fake = Bun.serve({
 			hostname: "127.0.0.1",
@@ -509,8 +566,16 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
 						model: "model",
 						choices: [{ index: 0, delta, finish_reason: reason }],
 					});
+				const usage = JSON.stringify({
+					id: "fixture-1",
+					model: "model",
+					object: "chat.completion.chunk",
+					created: 1,
+					choices: [],
+					usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+				});
 				return new Response(
-					`data: ${chunk({ role: "assistant", content: '{"ok":true}' }, null)}\n\ndata: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`,
+					`data: ${chunk({ role: "assistant", content: '{"ok":true}' }, null)}\n\ndata: ${chunk({}, "stop")}\n\ndata: ${usage}\n\ndata: [DONE]\n\n`,
 					{ headers: { "content-type": "text/event-stream" } },
 				);
 			},
@@ -536,20 +601,41 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
 			},
 		});
 		try {
+			if (distinct) run("chown", "-R", "1:0", loginDir, socketDir);
 			for (const value of ["first-fixture-key", "rotated-fixture-key", null]) {
-				write(
-					join(agentDir, "auth.json"),
-					value ? { fixture: { type: "api_key", key: value } } : {},
-				);
+				const login = value ? { fixture: { type: "api_key", key: value } } : {};
+				const authPath = join(agentDir, "auth.json");
+				if (distinct) {
+					run(...brokerIdentity, "rm", "-f", pidPath);
+					execFileSync(
+						"podman",
+						[
+							"unshare",
+							...brokerIdentity,
+							"sh",
+							"-c",
+							'umask 077; exec tee "$1" >/dev/null',
+							"sh",
+							authPath,
+						],
+						{ cwd: dir, input: JSON.stringify(login), timeout: 10000 },
+					);
+					expect(() => readFileSync(authPath, "utf8")).toThrow(/EACCES/);
+				} else write(authPath, login);
 				const processFixture = Bun.spawn(
 					[
-						process.execPath,
-						"scripts/factory/eregion-factory-model-broker.ts",
+						...brokerCommand,
+						join(release, "scripts/factory/eregion-factory-model-broker.ts"),
 						"--config",
 						config,
 					],
 					{
-						env: { PATH: process.env.PATH, HOME: dir },
+						cwd: distinct ? dir : release,
+						env: {
+							PATH: process.env.PATH,
+							HOME: loginDir,
+							XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+						},
 						stdout: "pipe",
 						stderr: "pipe",
 					},
@@ -584,14 +670,36 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
 					expect(
 						inventory?.models.find((m) => m.provider === "fixture"),
 					).toEqual({ provider: "fixture", id: "model", available: true });
-					const events = await collect(client.open(binding(), context));
+					if (distinct) expect(statSync(path).uid).not.toBe(process.getuid?.());
+					const turn = { ...binding(), budgetRevision: 1 };
+					const events = distinct
+						? await collect(
+								client.openHostedPhase(
+									await client.issueHostedPhase(turn, {
+										maxTurns: 1,
+										maxPhaseMs: 30_000,
+										maxInputTokens: 1000,
+										maxOutputTokens: 100,
+										maxConcurrentTurns: 1,
+									}),
+									turn,
+									context,
+								),
+							)
+						: await collect(client.open(binding(), context));
 					expect(events.at(-1)).toMatchObject({
 						type: "done",
 						message: { content: [{ type: "text", text: '{"ok":true}' }] },
 					});
 					expect(JSON.stringify({ events, inventory })).not.toContain(value);
 				} finally {
-					processFixture.kill("SIGTERM");
+					const pid =
+						distinct && existsSync(pidPath)
+							? readFileSync(pidPath, "utf8")
+							: "";
+					if (/^[1-9]\d{1,8}$/.test(pid) && processFixture.exitCode === null)
+						run(...brokerIdentity, "kill", "-TERM", pid);
+					else processFixture.kill("SIGTERM");
 					await processFixture.exited;
 					const stderr = await new Response(processFixture.stderr).text();
 					if (value) expect(stderr).not.toContain(value);
@@ -604,8 +712,9 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
 			]);
 		} finally {
 			fake.stop(true);
+			if (distinct) run("chown", "-R", "0:0", loginDir, socketDir);
 			rmSync(dir, { recursive: true, force: true });
 		}
 	},
-	10_000,
+	60_000,
 );

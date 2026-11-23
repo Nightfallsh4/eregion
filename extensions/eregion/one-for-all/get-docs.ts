@@ -97,8 +97,11 @@ export function validateGetDocsHandoff(
 	}
 }
 
+export const MAX_FACTORY_DOCS_ROUNDS = 3;
+
 export interface GetDocsRunOptions {
 	sessionPath: string;
+	round: number;
 	tui?: { agentKey: string; tabLabel: string; workflowPrefix: string };
 }
 
@@ -107,7 +110,7 @@ export interface RequesterWithGetDocsOptions {
 	requesterRole: "planner" | "builder";
 	initialTask: string;
 	state: WorkflowState;
-	runRequester(task: string): Promise<AgentResult>;
+	runRequester(task: string, docsRounds: number): Promise<AgentResult>;
 	runGetDocs(task: string, options: GetDocsRunOptions): Promise<AgentResult>;
 	runDir: string;
 	workflowPrefix: string;
@@ -123,8 +126,9 @@ export async function runRequesterWithGetDocs(
 	options: RequesterWithGetDocsOptions,
 ): Promise<AgentResult> {
 	let task = options.initialTask;
+	let round = 0;
 	while (true) {
-		const requesterResult = await options.runRequester(task);
+		const requesterResult = await options.runRequester(task, round);
 		const request = parseGetDocsRequest(
 			requesterResult.output,
 			options.requesterPhase,
@@ -155,6 +159,7 @@ export async function runRequesterWithGetDocs(
 		options.update();
 		try {
 			const docsResult = await options.runGetDocs(buildGetDocsTask(request), {
+				round: ++round,
 				sessionPath: path.join(options.runDir, "get-docs.jsonl"),
 				tui: {
 					agentKey: "get-docs",

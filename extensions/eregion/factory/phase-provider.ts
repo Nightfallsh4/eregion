@@ -28,6 +28,7 @@ export function validateHostedPhaseEnvelope(value: unknown) {
 				![
 					"hosted",
 					"bridgeSocket",
+					"docsDirectory",
 					"binding",
 					"agentPath",
 					"sessionPath",
@@ -42,6 +43,10 @@ export function validateHostedPhaseEnvelope(value: unknown) {
 		!binding.budgetRevision ||
 		!binding.profileRevision ||
 		!phaseRoles.includes(binding.agentId) ||
+		(binding.agentId === "get-docs"
+			? typeof row.docsDirectory !== "string" ||
+				!/^docs\/[a-z0-9-]{1,120}$/.test(row.docsDirectory)
+			: row.docsDirectory !== undefined) ||
 		row.agentPath !== `/opt/eregion/agents/${binding.agentId}.md` ||
 		row.model !== `${binding.provider}/${binding.model}` ||
 		typeof row.sessionPath !== "string" ||
