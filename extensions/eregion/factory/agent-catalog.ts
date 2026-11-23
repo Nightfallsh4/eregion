@@ -9,6 +9,10 @@ import {
 	type FactoryPiModel,
 } from "./pi-broker-protocol.js";
 import type { PiBrokerClient } from "./pi-broker-transport.js";
+import {
+	parseHostedWorkerProfile,
+	type HostedWorkerProfile,
+} from "./hosted-worker.js";
 import type { ProjectRegistry } from "./projects.js";
 import type { FactoryStore } from "./store.js";
 import { factoryRoles, type FactoryWorkflowId } from "./workflow-policy.js";
@@ -67,6 +71,7 @@ export interface PinnedAgentProfile {
 	systemPrompt: string;
 	skills: { id: string; digest: string }[];
 	tools: string[];
+	hosted?: HostedWorkerProfile;
 }
 export interface PinnedWorkflowProfiles {
 	protocol: 1;
@@ -80,7 +85,13 @@ export interface FactoryReadiness {
 	agents: Partial<
 		Record<
 			AgentId,
-			"ready" | "not-authenticated" | "broker-unavailable" | "model-unavailable"
+			| "ready"
+			| "budget-required"
+			| "hosted-worker-unavailable"
+			| "offline-image-model"
+			| "not-authenticated"
+			| "broker-unavailable"
+			| "model-unavailable"
 		>
 	>;
 }
@@ -91,6 +102,13 @@ export interface AgentModelSelection {
 	provider: string;
 	model: string;
 	submissionId: string;
+}
+export interface HostedWorkerProfileSelection {
+	agentId: string;
+	scope: string;
+	expectedRevision: number;
+	submissionId: string;
+	profile: HostedWorkerProfile;
 }
 export interface AgentEffectiveProfile extends PinnedAgentProfile {
 	scope: string;
@@ -105,6 +123,7 @@ interface ProfilePatch {
 	systemPrompt?: string;
 	model?: string;
 	skills?: string[];
+	hosted?: HostedWorkerProfile;
 }
 export interface ProfileEdit {
 	agentId: string;
@@ -206,6 +225,9 @@ export class FactoryAgentCatalog {
 	usesPiBroker(agentId: string): boolean {
 		return Boolean(this.opt.piInventory && Object.hasOwn(MANAGEMENT, agentId));
 	}
+	usesHostedWorkerBroker(agentId: string): boolean {
+		return Boolean(this.opt.piInventory && isWorker(agentId));
+	}
 	async piReadiness(
 		actor: AuthenticatedActor,
 		scope: string,
@@ -227,9 +249,17 @@ export class FactoryAgentCatalog {
 		} catch {
 			/* An unreachable or incompatible broker does not block the dashboard. */
 		}
-		for (const profile of profiles.filter(({ agentId }) =>
-			this.usesPiBroker(agentId),
+		for (const profile of profiles.filter(
+			({ agentId }) =>
+				this.usesPiBroker(agentId) || this.usesHostedWorkerBroker(agentId),
 		)) {
+			if (isWorker(profile.agentId)) {
+				// No hosted phase launcher exists yet; never advertise usable authority.
+				status.agents[profile.agentId] = profile.hosted
+					? "hosted-worker-unavailable"
+					: "offline-image-model";
+				continue;
+			}
 			const model = status.models.find(
 				({ provider, id }) => `${provider}/${id}` === profile.model,
 			);
@@ -319,6 +349,85 @@ export class FactoryAgentCatalog {
 				Date.now(),
 				scope,
 				"model.select",
+				"applied",
+			);
+			return this.resolveAgentProfile({ agentId, scope, revision });
+		});
+	}
+	async setHostedWorkerProfile(
+		actor: AuthenticatedActor,
+		change: HostedWorkerProfileSelection,
+	): Promise<AgentEffectiveProfile> {
+		const { agentId, scope, expectedRevision, submissionId } = change;
+		const profile = parseHostedWorkerProfile(change.profile);
+		if (
+			!this.operator(actor) ||
+			!isWorker(agentId) ||
+			!this.opt.piInventory ||
+			!this.canEdit(actor, agentId, scope)
+		)
+			throw new Error(
+				"Only the operator may select a hosted worker model in scope",
+			);
+		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId))
+			throw new Error("Invalid model selection submission ID");
+		const key = profileKey(agentId, scope);
+		const requestFingerprint = hash(
+			JSON.stringify(["hosted-worker.select", key, profile, expectedRevision]),
+		);
+		const actorKey = JSON.stringify([actor.role, actor.id]);
+		const prior = () => {
+			const found = this.opt.store.savedCommand<{ revision: number }>(
+				actorKey,
+				submissionId,
+			);
+			if (!found) return;
+			if (found.fingerprint !== requestFingerprint)
+				throw new Error("Command nonce already binds different input");
+			return this.resolveAgentProfile({
+				agentId,
+				scope,
+				revision: found.result.revision,
+			});
+		};
+		const replay = prior();
+		if (replay) return replay;
+		const inventory = await this.opt.piInventory().catch(() => {
+			throw new PiBrokerError("broker-unavailable");
+		});
+		const { provider, model } = parsePiModel(profile.model);
+		const available =
+			inventory.allowed.includes(profile.model) &&
+			inventory.models.find(
+				(entry) => entry.provider === provider && entry.id === model,
+			);
+		if (!available) throw new PiBrokerError("model-unavailable");
+		if (!available.available)
+			throw new PiBrokerError(available.reason ?? "model-unavailable");
+		return this.opt.store.settingsTransaction(() => {
+			const duplicate = prior();
+			if (duplicate) return duplicate;
+			const current = this.resolveAgentProfile({ agentId, scope });
+			if (current.revision !== expectedRevision)
+				throw new Error("Stale agent profile revision");
+			if (profile.budgetRevision !== (current.hosted?.budgetRevision ?? 0) + 1)
+				throw new Error("Invalid hosted worker budget revision");
+			const patch = this.opt.store.agentRevision<ProfilePatch>(
+				"profile",
+				key,
+			)?.body;
+			const revision = expectedRevision + 1;
+			this.opt.store.saveAgentRevision("profile", key, revision, {
+				...patch,
+				hosted: profile,
+			});
+			this.opt.store.saveCommand(actorKey, submissionId, requestFingerprint, {
+				revision,
+			});
+			this.opt.store.recordCommandEvent(
+				Date.now(),
+				scope,
+				"hosted-worker.select",
 				"applied",
 			);
 			return this.resolveAgentProfile({ agentId, scope, revision });
@@ -465,7 +574,8 @@ export class FactoryAgentCatalog {
 		if (input.revision !== undefined && input.revision !== 1 && !row)
 			throw new Error("Unknown profile revision");
 		const patch = row?.body;
-		const model = patch?.model ?? defaultModel;
+		const hosted = patch?.hosted;
+		const model = hosted?.model ?? patch?.model ?? defaultModel;
 		const systemPrompt = worker
 			? (patch?.systemPrompt ?? asset(`agents/${id}.md`))
 			: patch?.systemPrompt
@@ -492,6 +602,7 @@ export class FactoryAgentCatalog {
 			skills: resources,
 			tools,
 			model,
+			hosted,
 		};
 		return {
 			...binding,
@@ -610,6 +721,7 @@ export class FactoryAgentCatalog {
 				skills,
 				tools,
 				model,
+				hosted,
 			} = this.resolveAgentProfile({ agentId, scope, workflow });
 			profiles[agentId] = {
 				agentId,
@@ -620,6 +732,7 @@ export class FactoryAgentCatalog {
 				skills,
 				tools,
 				model,
+				hosted,
 			};
 		}
 		return { protocol: AGENT_PROFILE_PROTOCOL, workflow, profiles };
@@ -652,6 +765,8 @@ export class FactoryAgentCatalog {
 			return false;
 		return Object.values(pinned.profiles).every(
 			(profile) =>
+				// Hosted pins remain fenced until the isolated phase launcher is wired.
+				!profile.hosted &&
 				isWorker(profile.agentId) &&
 				roles.has(profile.agentId) &&
 				profile.tools.every(

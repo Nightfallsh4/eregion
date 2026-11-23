@@ -678,11 +678,47 @@ export function createCommandDispatcher({
 			actor: AuthenticatedActor,
 			value: unknown,
 		): Promise<CommandResult> {
-			if (!obj(value) || value.action !== "model.select")
+			if (
+				!obj(value) ||
+				(value.action !== "model.select" &&
+					value.action !== "hosted-worker.select")
+			)
 				return applyCommand(actor, value);
 			try {
 				admit?.();
 				assertOperator(actor, operatorId);
+				if (value.action === "hosted-worker.select") {
+					const { scope, agentId, expectedRevision, nonce, profile } = value;
+					if (
+						!catalog ||
+						typeof scope !== "string" ||
+						typeof agentId !== "string" ||
+						typeof expectedRevision !== "number" ||
+						!posVersion(expectedRevision) ||
+						typeof nonce !== "string" ||
+						Object.keys(value).some(
+							(key) =>
+								![
+									"action",
+									"scope",
+									"agentId",
+									"expectedRevision",
+									"nonce",
+									"profile",
+								].includes(key),
+						)
+					)
+						throw new Error("Invalid hosted worker selection");
+					const result = await catalog.setHostedWorkerProfile(actor, {
+						scope,
+						agentId,
+						expectedRevision,
+						submissionId: nonce,
+						profile:
+							profile as import("./hosted-worker.js").HostedWorkerProfile,
+					});
+					return { status: "applied", revision: result.revision };
+				}
 				const { scope, agentId, expectedRevision, nonce, provider, model } =
 					value;
 				if (
