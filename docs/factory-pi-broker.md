@@ -189,8 +189,8 @@ The hosted acceptance test requires rootless Podman, Worktrunk and a locally
 available `docker.io/library/node:22-bookworm` base image (or
 `EREGION_TEST_NODE_IMAGE`). It resolves the local image ID, builds without
 pulling or using network, and runs a queued edit, pinned offline quality check,
-trusted integration recipe, review packet, and active revocation against a fake
-broker. The disposable fixture runs broker
+trusted integration recipe, review packet, active revocation, and crash recovery
+without replay against a fake broker. The disposable fixture runs broker
 and coordinator under the test user's account; it does not attest the production
 separate-account service setup.
 

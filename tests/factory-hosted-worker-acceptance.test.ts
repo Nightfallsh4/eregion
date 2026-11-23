@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import {
 	cpSync,
 	mkdirSync,
@@ -59,8 +60,49 @@ test.skipIf(!enabled)(
 		};
 		let holdBuilder = false;
 		let providerCancelled = false;
-		const abort = new AbortController();
-		let serving: Promise<void> | undefined;
+		let service: ChildProcess | undefined;
+		let serviceExit: Promise<unknown> | undefined;
+		const orphanSockets = new Set<string>();
+		const log: string[] = [];
+		async function serve() {
+			const child = spawn(
+				process.execPath,
+				[
+					join(cwd, "extensions/eregion/factory/cli.ts"),
+					"serve",
+					"--config",
+					config,
+				],
+				{ cwd, stdio: ["ignore", "pipe", "pipe"] },
+			);
+			service = child;
+			serviceExit = once(child, "exit");
+			return new Promise<string>((resolve, reject) => {
+				const timer = setTimeout(
+					() =>
+						reject(
+							new Error(
+								`Fixture coordinator startup timed out: ${log.join(" ")}`,
+							),
+						),
+					10000,
+				);
+				let buffer = "";
+				child.stdout.on("data", (chunk: Buffer) => {
+					buffer += chunk.toString();
+					const origin = buffer.match(/http:\/\/127\.0\.0\.1:\d+(?=\s)/)?.[0];
+					if (origin) {
+						clearTimeout(timer);
+						resolve(origin);
+					}
+				});
+				child.stderr.on("data", (chunk: Buffer) => log.push(chunk.toString()));
+				void serviceExit?.then(() => {
+					clearTimeout(timer);
+					reject(new Error(`Fixture coordinator exited: ${log.join(" ")}`));
+				}, reject);
+			});
+		}
 		let store: FactoryStore | undefined;
 		let image: string | undefined;
 		let sandbox: WorkerSandbox | undefined;
@@ -298,26 +340,7 @@ test.skipIf(!enabled)(
 				}),
 				{ mode: 0o600 },
 			);
-			let ready!: (origin: string) => void;
-			const started = new Promise<string>((resolve) => {
-				ready = resolve;
-			});
-			const log: string[] = [];
-			serving = runFactoryCli(
-				["serve", "--config", config],
-				(line) => {
-					log.push(line);
-					const origin = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
-					if (origin) ready(origin);
-				},
-				{ signal: abort.signal },
-			);
-			const origin = await Promise.race([
-				started,
-				serving.then(() => {
-					throw new Error("Coordinator stopped before readiness");
-				}),
-			]);
+			const origin = await serve();
 			const login = await fetch(`${origin}/session`, {
 				method: "POST",
 				headers: { origin },
@@ -494,9 +517,82 @@ test.skipIf(!enabled)(
 					store?.hostedPhases(cancelled.key.jobId).map(({ state }) => state),
 			).toEqual(["finished"]);
 			expect(calls.filter((role) => role === "builder")).toHaveLength(3);
+			const reenroll = await fetch(`${origin}/api/agents/changes`, {
+				method: "POST",
+				headers: { cookie, origin, "content-type": "application/json" },
+				body: JSON.stringify({
+					action: "hosted-worker.select",
+					scope: "fixture",
+					agentId: "builder",
+					expectedRevision: 3,
+					nonce: "fixture-reenroll",
+					profile: {
+						transport: "pi-broker",
+						model: "fixture/model",
+						budgetRevision: 2,
+						budget: {
+							maxTurns: 2,
+							maxPhaseMs: 60_000,
+							maxInputTokens: 50000,
+							maxOutputTokens: 512,
+							maxConcurrentTurns: 1,
+						},
+					},
+				}),
+			});
+			expect(await reenroll.json()).toMatchObject({
+				status: "applied",
+				revision: 4,
+			});
+			providerCancelled = false;
+			await submit(
+				"Restart fixture",
+				"Interrupt the coordinator during this turn",
+			);
+			const findInterrupted = () =>
+				store?.jobs().find(({ title }) => title === "Restart fixture");
+			for (
+				let i = 0;
+				i < 200 && calls.filter((role) => role === "builder").length < 4;
+				i++
+			)
+				await Bun.sleep(100);
+			const interrupted = findInterrupted();
+			expect(calls.filter((role) => role === "builder")).toHaveLength(4);
+			if (!interrupted?.workspace || !interrupted.workerId)
+				throw new Error("Missing interrupted fixture workspace");
+			const active = store?.unsettledHostedPhases(interrupted.key.jobId)[0];
+			if (!active?.containerId)
+				throw new Error("Missing interrupted fixture phase");
+			for (const id of [interrupted.workerId, sandbox.phaseIdentity(active)]) {
+				const mounts = JSON.parse(
+					command(root, "podman", "container", "inspect", id),
+				)[0].Mounts as { Source: string; Destination: string }[];
+				for (const mount of mounts)
+					if (
+						mount.Destination === "/factory-bridge" ||
+						mount.Destination === "/factory-launch"
+					)
+						orphanSockets.add(mount.Source);
+			}
+			service?.kill("SIGKILL");
+			await serviceExit;
+			await serve();
+			for (let i = 0; i < 200 && findInterrupted()?.state === "running"; i++)
+				await Bun.sleep(100);
+			expect(["blocked", "failed"]).toContain(
+				findInterrupted()?.state ?? "missing",
+			);
+			expect(findInterrupted()?.workspace).toEqual(interrupted.workspace);
+			expect(findInterrupted()?.version).toBe(interrupted.version);
+			expect(providerCancelled).toBe(true);
+			expect(store?.hostedPhases(interrupted.key.jobId)).toEqual([
+				expect.objectContaining({ id: active.id, state: "finished" }),
+			]);
+			expect(calls.filter((role) => role === "builder")).toHaveLength(4);
 		} finally {
-			abort.abort();
-			await serving?.catch(() => {});
+			service?.kill("SIGTERM");
+			await serviceExit?.catch(() => {});
 			if (sandbox && store)
 				for (const job of store.jobs()) {
 					for (const identity of [
@@ -517,9 +613,12 @@ test.skipIf(!enabled)(
 			if (image) command(root, "podman", "rmi", image);
 			await broker.stop();
 			host.stop(true);
+			for (const dir of orphanSockets)
+				if (/^\/tmp\/eregion-(?:launch|phase)-[A-Za-z0-9]+$/.test(dir))
+					rmSync(dir, { recursive: true, force: true });
 			rmSync(root, { recursive: true, force: true });
 			expect(hostRequests).toBe(0);
 		}
 	},
-	120_000,
+	140_000,
 );

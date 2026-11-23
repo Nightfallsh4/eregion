@@ -1,6 +1,7 @@
 # Hosted Pi coding workers for the Eregion Factory — design
 
-**Status:** Approved design — implementation not yet started  
+**Status:** Approved design — implementation not yet started
+
 **Date:** 2026-11-23
 
 ## Intent
