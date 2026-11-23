@@ -7,6 +7,7 @@ import {
 } from "./settings-service.js";
 import { configuredRepos, type FactoryConfig } from "./cli.js";
 import { connectPiBroker } from "./pi-broker-transport.js";
+import { FactoryAgentCatalog } from "./agent-catalog.js";
 import { inspectOwnerResource } from "./resource-overlays.js";
 import { assertPrivate, FACTORY_SCHEMA, FactoryStore } from "./store.js";
 import { FactoryMaintenance } from "./maintenance.js";
@@ -180,6 +181,82 @@ export async function factoryImageProfileProtocol(
 	);
 }
 
+export async function factoryImageHostedProtocol(
+	config: FactoryConfig,
+): Promise<boolean> {
+	if (!config.sandbox) return false;
+	return runnerCommand(config)([
+		"image",
+		"inspect",
+		"--format",
+		'{{.Id}} {{index .Labels "org.eregion.factory-hosted-phase-protocol"}}',
+		config.sandbox.image,
+	]).then(
+		(value) => {
+			const [id, version] = value.trim().split(/\s+/);
+			return (
+				id.replace(/^sha256:/, "") === config.sandbox?.image.slice(7) &&
+				version === "1"
+			);
+		},
+		() => false,
+	);
+}
+
+async function hostedWorkerReadiness(
+	config: FactoryConfig,
+	profileProtocol: number,
+) {
+	const { piBroker, projectRegistry } = config;
+	if (
+		!piBroker ||
+		!projectRegistry ||
+		profileProtocol !== 1 ||
+		!(await factoryImageHostedProtocol(config))
+	)
+		return "disabled";
+	let store: FactoryStore | undefined;
+	try {
+		store = FactoryStore.readOnly(config.stateDir);
+		if (!store || store.schemaVersion() < 27) return "disabled";
+		const catalog = new FactoryAgentCatalog({
+			store,
+			registry: projectRegistry,
+			operatorId: config.operatorId,
+			profileProtocol,
+			hostedExecution: true,
+			workerModel: () => config.model,
+			piInventory: () =>
+				connectPiBroker(piBroker.socketPath, piBroker.installationId).inventory(
+					AbortSignal.timeout(2000),
+				),
+		});
+		const actor = { id: config.operatorId, role: "operator" } as const;
+		const scopes = [...projectRegistry.projects.keys()].filter(
+			(scope) =>
+				catalog.hostedWorkerAvailable("builder", scope) &&
+				catalog.resolveAgentProfile({ scope, agentId: "builder" }).hosted,
+		);
+		const readiness = await Promise.all(
+			scopes.map((scope) => catalog.piReadiness(actor, scope)),
+		);
+		const states = readiness.map((state) => state.agents.builder);
+		for (const status of [
+			"broker-unavailable",
+			"not-authenticated",
+			"model-unavailable",
+			"budget-required",
+			"ready",
+		] as const)
+			if (states.includes(status)) return status;
+		return "disabled";
+	} catch {
+		return "disabled";
+	} finally {
+		store?.close();
+	}
+}
+
 export async function factoryDoctor(
 	config: FactoryConfig,
 	settings?: SettingsDiagnostic,
@@ -301,6 +378,7 @@ export async function factoryDoctor(
 			release: config.release ? "enabled" : "disabled",
 		},
 		managementReachability: reachability,
+		hostedWorkers: await hostedWorkerReadiness(config, profileProtocol),
 		recipes,
 		localResources,
 	};

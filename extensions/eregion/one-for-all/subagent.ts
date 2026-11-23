@@ -19,6 +19,7 @@ import {
 import { PHASE_TIMEOUT_MS } from "./constants.js";
 import {
 	resolveFactoryPhase,
+	type PinnedAgentProfile,
 	type PinnedWorkflowProfiles,
 } from "../factory/agent-catalog.js";
 import {
@@ -60,6 +61,18 @@ export interface TuiSubagentContext {
 	workflowPrefix?: string;
 }
 
+export interface FactoryPhaseExecutor {
+	run(options: {
+		profile: PinnedAgentProfile;
+		agentPath: string;
+		task: string;
+		sessionPath?: string;
+		signal: AbortSignal;
+		phase: string;
+		onProgress?: (event: ProgressEvent) => void;
+	}): Promise<AgentResult>;
+}
+
 export interface SubagentOptions {
 	cwd: string;
 	agentPath: string;
@@ -95,6 +108,7 @@ export interface SubagentOptions {
 	/** Start a child with the factory's trusted, headless Pi SDK entry. */
 	factoryEntrypoint?: string;
 	factoryProfiles?: PinnedWorkflowProfiles;
+	factoryPhaseExecutor?: FactoryPhaseExecutor;
 	factoryReviewerEnv?: NodeJS.ProcessEnv;
 	factoryDesignPath?: string;
 }
@@ -429,6 +443,32 @@ export function buildPiSubagentArgs(
 export async function runSubagent(
 	options: SubagentOptions,
 ): Promise<AgentResult> {
+	const pinned = options.factoryProfiles
+		? resolveFactoryPhase(
+				options.factoryProfiles,
+				options.agentPath,
+				options.tools,
+			)
+		: undefined;
+	if (options.factoryPhaseExecutor && !pinned?.hosted)
+		throw new Error(
+			"Isolated factory controller cannot launch an image-model phase",
+		);
+	if (pinned?.hosted) {
+		if (!options.factoryEntrypoint || !options.factoryPhaseExecutor)
+			throw new Error("Hosted factory phase requires its isolated executor");
+		if (options.execution?.executor && options.execution.executor !== "pi")
+			throw new Error("Hosted factory phase requires the Pi executor");
+		return options.factoryPhaseExecutor.run({
+			profile: pinned,
+			agentPath: options.agentPath,
+			task: options.task,
+			sessionPath: options.sessionPath,
+			signal: options.signal,
+			phase: options.phase,
+			onProgress: options.onProgress,
+		});
+	}
 	if (options.execution?.executor === "claude") {
 		// Herdr's descriptor is Pi-tab metadata. Claude remains a foreground child
 		// process, so ignore it rather than failing the configured Claude role.

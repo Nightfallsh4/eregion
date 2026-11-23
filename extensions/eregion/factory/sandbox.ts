@@ -1,8 +1,16 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type {
 	EnrolledRepo,
+	HostedPhaseLease,
 	JobLease,
 	Liveness,
 	ProcessIdentity,
@@ -10,6 +18,34 @@ import type {
 	WorktreeLease,
 } from "./contracts.js";
 import { assertPrivate } from "./store.js";
+import type { HostedPhaseRequest } from "./phase-launcher.js";
+import type { PiTurnBinding } from "./pi-broker-protocol.js";
+
+const ENTRYPOINT = "/opt/eregion/extensions/eregion/factory/worker-entry.mjs";
+const PHASE_ENV = [
+	"PATH=/usr/local/bin:/usr/bin:/bin",
+	"HOME=/tmp/factory-home",
+	"GIT_CONFIG_NOSYSTEM=1",
+	"GIT_OPTIONAL_LOCKS=0",
+];
+export const PHASE_LAUNCH_SOCKET = "/factory-launch/launcher.sock";
+export interface PhaseBridgeMount {
+	directory: string;
+	binding: PiTurnBinding;
+}
+function privateSocketMount(path: string, name: string): string {
+	const source = safeMountPath(path);
+	assertPrivate(source, "directory");
+	const stat = lstatSync(join(source, name));
+	if (
+		readdirSync(source).length !== 1 ||
+		!stat.isSocket() ||
+		stat.uid !== process.getuid?.() ||
+		(stat.mode & 0o077) !== 0
+	)
+		throw new BoundaryRejectedError("Invalid private phase socket mount");
+	return source;
+}
 import {
 	type CommandTransport,
 	execCommand,
@@ -25,6 +61,9 @@ export interface LinuxSandboxProfile {
 }
 export interface WorkerProcess {
 	identity: string;
+	containerId?: string;
+	/** Effective host process, if it is still live; container identity is separate. */
+	processIdentity?(): Promise<ProcessIdentity | null>;
 	wait(): Promise<number>;
 	cancel(): Promise<void>;
 }
@@ -124,6 +163,129 @@ export function matchesBind(
 	);
 }
 
+export interface HostedPhaseContainerExpectation {
+	id: string;
+	image: string;
+	cwd: string;
+	mounts: BindMount[];
+	environment: string[];
+	command?: string[];
+	user?: string;
+}
+
+/** Verify the effective, not merely requested, phase specification before start. */
+export function verifyHostedPhaseContainer(
+	value: unknown,
+	expected: HostedPhaseContainerExpectation,
+): void {
+	const info = value as {
+		Id?: unknown;
+		Image?: unknown;
+		State?: { Status?: unknown };
+		Config?: {
+			WorkingDir?: unknown;
+			Env?: unknown;
+			Entrypoint?: unknown;
+			Cmd?: unknown;
+			User?: unknown;
+			Healthcheck?: { Test?: unknown };
+		};
+		HostConfig?: {
+			Privileged?: unknown;
+			ReadonlyRootfs?: unknown;
+			NetworkMode?: unknown;
+			PidMode?: unknown;
+			IpcMode?: unknown;
+			UTSMode?: unknown;
+			PidsLimit?: unknown;
+			Memory?: unknown;
+			UsernsMode?: unknown;
+			Devices?: unknown;
+			SecurityOpt?: unknown;
+			CapDrop?: unknown;
+			CapAdd?: unknown;
+			CgroupMode?: unknown;
+			LogConfig?: { Type?: unknown };
+			RestartPolicy?: { Name?: unknown; MaximumRetryCount?: unknown };
+			AutoRemove?: unknown;
+			Tmpfs?: Record<string, string>;
+			Ulimits?: { Name: string; Soft: number; Hard: number }[];
+		};
+		EffectiveCaps?: unknown;
+		BoundingCaps?: unknown;
+		Mounts?: unknown;
+	} | null;
+	const config = info?.Config;
+	const host = info?.HostConfig;
+	const exact = (actual: unknown, wanted: string[]) =>
+		Array.isArray(actual) &&
+		actual.length === wanted.length &&
+		actual.every((value, index) => value === wanted[index]);
+	const env = config?.Env;
+	if (
+		!info ||
+		info.Id !== expected.id ||
+		(info.Image !== expected.image &&
+			`sha256:${info.Image}` !== expected.image) ||
+		info.State?.Status !== "created" ||
+		config?.WorkingDir !== expected.cwd ||
+		!Array.isArray(env) ||
+		env.length !== expected.environment.length ||
+		new Set(env).size !== env.length ||
+		!expected.environment.every((entry) => env.includes(entry)) ||
+		!exact(config.Entrypoint, ["/usr/bin/node"]) ||
+		!exact(config.Cmd, expected.command ?? [ENTRYPOINT]) ||
+		!exact(config.Healthcheck?.Test, ["NONE"]) ||
+		(expected.user !== undefined &&
+			(config.User !== expected.user ||
+				host?.UsernsMode !== "private" ||
+				!exact(host.Devices, []))) ||
+		host?.Privileged !== false ||
+		host.ReadonlyRootfs !== true ||
+		host.NetworkMode !== "none" ||
+		host.PidMode !== "private" ||
+		host.IpcMode !== "private" ||
+		host.UTSMode !== "private" ||
+		host.PidsLimit !== 128 ||
+		host.Memory !== 2 * 1024 * 1024 * 1024 ||
+		host.CgroupMode !== "private" ||
+		host.LogConfig?.Type !== "none" ||
+		host.RestartPolicy?.Name !== "no" ||
+		host.RestartPolicy.MaximumRetryCount !== 0 ||
+		host.AutoRemove !== false ||
+		!host.Tmpfs ||
+		Object.keys(host.Tmpfs).length !== 1 ||
+		host.Tmpfs["/tmp"] !==
+			"rw,nosuid,nodev,size=128m,mode=1777,rprivate,tmpcopyup" ||
+		!Array.isArray(host.Ulimits) ||
+		!host.Ulimits.some(
+			({ Name, Soft, Hard }) =>
+				Name === "RLIMIT_FSIZE" && Soft === 16777216 && Hard === 16777216,
+		) ||
+		!Array.isArray(host.SecurityOpt) ||
+		!host.SecurityOpt.some(
+			(value: unknown) =>
+				value === "no-new-privileges" || value === "no-new-privileges:true",
+		) ||
+		host.SecurityOpt.some(
+			(value: unknown) =>
+				value !== "no-new-privileges" && value !== "no-new-privileges:true",
+		) ||
+		!droppedAllCapabilities(host.CapDrop, host.CapAdd) ||
+		[info.EffectiveCaps, info.BoundingCaps].some(
+			(caps) => caps != null && (!Array.isArray(caps) || caps.length > 0),
+		) ||
+		!Array.isArray(info.Mounts) ||
+		info.Mounts.length !== expected.mounts.length ||
+		!expected.mounts.every((mount) =>
+			(info.Mounts as BindMount[]).some((actual) => matchesBind(actual, mount)),
+		)
+	)
+		throw new BoundaryRejectedError(
+			"Hosted phase container specification is not permitted",
+		);
+}
+
 /** The coordinator looks up only its deterministic attempt name, never a worker-supplied PID. */
 export class WorkerSandbox {
 	constructor(
@@ -183,6 +345,32 @@ export class WorkerSandbox {
 		invocation: WorkerInvocation,
 		version = 1,
 	): Promise<WorkerProcess> {
+		return this.launchJob(workspace, invocation, version);
+	}
+	async launchController(
+		workspace: WorktreeLease,
+		invocation: WorkerInvocation,
+		lease: JobLease,
+		launcherDirectory: string,
+	): Promise<WorkerProcess> {
+		if (
+			invocation.runId !== lease.runId ||
+			invocation.key.jobId !== lease.key.jobId
+		)
+			throw new Error("Controller identity mismatch");
+		return this.launchJob(
+			workspace,
+			invocation,
+			lease.version,
+			privateSocketMount(launcherDirectory, "launcher.sock"),
+		);
+	}
+	private async launchJob(
+		workspace: WorktreeLease,
+		invocation: WorkerInvocation,
+		version: number,
+		launcherDirectory?: string,
+	): Promise<WorkerProcess> {
 		await this.verify();
 		if (!this.profile) throw new Error("Missing worker isolation profile");
 		if (
@@ -218,7 +406,11 @@ export class WorkerSandbox {
 		mkdirSync(attempt, { mode: 0o700 });
 		writeFileSync(
 			join(attempt, "invocation.json"),
-			JSON.stringify({ version, invocation }),
+			JSON.stringify({
+				version,
+				invocation,
+				...(launcherDirectory ? { launcherSocket: PHASE_LAUNCH_SOCKET } : {}),
+			}),
 			{ mode: 0o600, flag: "wx" },
 		);
 		const mounts: BindMount[] = [
@@ -226,6 +418,21 @@ export class WorkerSandbox {
 			{ Type: "bind", Source: common, Destination: common, RW: false },
 			{ Type: "bind", Source: attempt, Destination: "/factory-job", RW: true },
 		];
+		if (launcherDirectory) {
+			mounts.push({
+				Type: "bind",
+				Source: launcherDirectory,
+				Destination: "/factory-launch",
+				RW: false,
+			});
+			return this.launchIsolated(
+				identity,
+				cwd,
+				mounts,
+				[ENTRYPOINT, "--factory-controller"],
+				`${uid}:${gid}`,
+			);
+		}
 		const id = (
 			await this.run([
 				"create",
@@ -269,7 +476,7 @@ export class WorkerSandbox {
 				"--entrypoint",
 				"/usr/bin/node",
 				this.profile.image,
-				"/opt/eregion/extensions/eregion/factory/worker-entry.mjs",
+				ENTRYPOINT,
 			])
 		).trim();
 		if (!/^[a-f0-9]{64}$/.test(id))
@@ -311,23 +518,269 @@ export class WorkerSandbox {
 			);
 		}
 		await this.run(["start", id]);
+		return this.workerProcess(identity);
+	}
+	phaseAttemptDir(lease: HostedPhaseLease): string {
+		if (!safeComponent(lease.id)) throw new Error("Invalid hosted phase lease");
+		return join(this.stateDir, "hosted-phases", lease.id);
+	}
+	/** Remove transient exchange files only after a settled phase, not its workflow checkpoint. */
+	discardHostedPhasePayloads(lease: HostedPhaseLease): void {
+		const attempt = this.phaseAttemptDir(lease);
+		try {
+			assertPrivate(attempt, "directory");
+		} catch {
+			return;
+		}
+		for (const name of ["input.json", "result.json"]) {
+			try {
+				unlinkSync(join(attempt, name));
+			} catch {
+				/* Never follow candidate links or delete a directory tree. */
+			}
+		}
+	}
+	phaseIdentity(lease: HostedPhaseLease): string {
+		return `eregion-${createHash("sha256").update(this.phaseAttemptDir(lease)).digest("hex").slice(0, 48)}`;
+	}
+	async launchHostedPhase(
+		lease: HostedPhaseLease,
+		request: HostedPhaseRequest,
+		bridge: PhaseBridgeMount,
+		workspace: WorktreeLease,
+		beforeStart: (id: string) => void,
+	): Promise<WorkerProcess> {
+		await this.verify();
+		const { binding } = bridge;
+		if (
+			lease.state !== "reserved" ||
+			lease.runId !== request.runId ||
+			lease.phaseId !== request.phaseId ||
+			lease.role !== request.role ||
+			binding.taskId !== lease.key.taskId ||
+			binding.jobId !== lease.key.jobId ||
+			binding.attempt !== lease.attempt ||
+			binding.phaseId !== lease.phaseId ||
+			binding.agentId !== lease.role ||
+			binding.budgetRevision !== lease.budgetRevision ||
+			binding.profileRevision !== lease.profileRevision ||
+			binding.policyRevision !== lease.policyRevision ||
+			`${binding.provider}/${binding.model}` !== request.profile.hosted?.model
+		)
+			throw new Error("Hosted phase identity mismatch");
+		const cwd = safeMountPath(workspace.path);
+		const common = safeMountPath(
+			await this.worktrees.validate(lease.key, this.repo, workspace),
+		);
+		const bridgeSource = privateSocketMount(bridge.directory, "model.sock");
+		const attempt = safeMountPath(this.phaseAttemptDir(lease));
+		const phaseRoot = join(this.stateDir, "hosted-phases");
+		mkdirSync(phaseRoot, { mode: 0o700, recursive: true });
+		assertPrivate(phaseRoot, "directory");
+		mkdirSync(attempt, { mode: 0o700 });
+		const uid = process.getuid?.();
+		const gid = process.getgid?.();
+		if (!uid || gid === undefined)
+			throw new Error("Factory worker requires an unprivileged Linux owner");
+		writeFileSync(
+			join(attempt, "input.json"),
+			JSON.stringify({
+				hosted: true,
+				bridgeSocket: "/factory-bridge/model.sock",
+				binding,
+				model: request.profile.hosted.model,
+				agentPath: request.agentPath,
+				sessionPath: request.sessionPath,
+				task: request.task,
+				tools: request.profile.tools,
+				resources: {
+					protocol: 1,
+					systemPrompt: request.profile.systemPrompt,
+					skills: request.profile.skills,
+				},
+			}),
+			{ flag: "wx", mode: 0o600 },
+		);
+		return this.launchIsolated(
+			this.phaseIdentity(lease),
+			cwd,
+			[
+				{ Type: "bind", Source: cwd, Destination: cwd, RW: true },
+				{ Type: "bind", Source: common, Destination: common, RW: false },
+				{
+					Type: "bind",
+					Source: attempt,
+					Destination: "/factory-phase",
+					RW: true,
+				},
+				{
+					Type: "bind",
+					Source: bridgeSource,
+					Destination: "/factory-bridge",
+					RW: false,
+				},
+			],
+			[ENTRYPOINT, "--factory-hosted-phase"],
+			`${uid}:${gid}`,
+			beforeStart,
+		);
+	}
+	async launchHostedQuality(
+		lease: HostedPhaseLease,
+		workspace: WorktreeLease,
+		quality: { name: string; command: string; timeoutMs: number },
+		beforeStart: (id: string) => void,
+	): Promise<WorkerProcess> {
+		await this.verify();
+		if (lease.state !== "reserved" || lease.role !== "quality")
+			throw new Error("Invalid quality lease");
+		const cwd = safeMountPath(workspace.path);
+		const common = safeMountPath(
+			await this.worktrees.validate(lease.key, this.repo, workspace),
+		);
+		const attempt = safeMountPath(this.phaseAttemptDir(lease));
+		const phaseRoot = join(this.stateDir, "hosted-phases");
+		mkdirSync(phaseRoot, { mode: 0o700, recursive: true });
+		assertPrivate(phaseRoot, "directory");
+		mkdirSync(attempt, { mode: 0o700 });
+		const uid = process.getuid?.();
+		const gid = process.getgid?.();
+		if (!uid || gid === undefined)
+			throw new Error("Factory worker requires an unprivileged Linux owner");
+		writeFileSync(join(attempt, "input.json"), JSON.stringify(quality), {
+			flag: "wx",
+			mode: 0o600,
+		});
+		return this.launchIsolated(
+			this.phaseIdentity(lease),
+			cwd,
+			[
+				{ Type: "bind", Source: cwd, Destination: cwd, RW: true },
+				{ Type: "bind", Source: common, Destination: common, RW: false },
+				{
+					Type: "bind",
+					Source: attempt,
+					Destination: "/factory-phase",
+					RW: true,
+				},
+			],
+			[ENTRYPOINT, "--factory-quality"],
+			`${uid}:${gid}`,
+			beforeStart,
+		);
+	}
+	private async launchIsolated(
+		identity: string,
+		cwd: string,
+		mounts: BindMount[],
+		command: string[],
+		user: string,
+		beforeStart?: (id: string) => void,
+	): Promise<WorkerProcess> {
+		const image = this.profile?.image;
+		if (!image) throw new Error("Missing worker isolation profile");
+		const id = (
+			await this.run([
+				"create",
+				"--name",
+				identity,
+				"--label",
+				`org.eregion.attempt=${identity}`,
+				"--pull=never",
+				"--network=none",
+				"--http-proxy=false",
+				"--read-only",
+				"--read-only-tmpfs=false",
+				"--image-volume=ignore",
+				"--no-healthcheck",
+				"--log-driver=none",
+				"--ipc=private",
+				"--pid=private",
+				"--uts=private",
+				"--cap-drop=all",
+				"--security-opt=no-new-privileges",
+				"--userns=keep-id",
+				"--user",
+				user,
+				"--pids-limit=128",
+				"--memory=2g",
+				"--ulimit",
+				"fsize=16777216:16777216",
+				"--tmpfs",
+				"/tmp:rw,nosuid,nodev,size=128m,mode=1777",
+				...mounts.flatMap(({ Source, Destination, RW }) => [
+					"--volume",
+					`${Source}:${Destination}:${RW ? "rw" : "ro"},bind,rprivate,nosuid,nodev`,
+				]),
+				"--workdir",
+				cwd,
+				"--unsetenv-all",
+				...PHASE_ENV.flatMap((value) => ["--env", value]),
+				"--entrypoint",
+				"/usr/bin/node",
+				image,
+				...command,
+			])
+		).trim();
+		if (!/^[a-f0-9]{64}$/.test(id))
+			throw new BoundaryRejectedError("Unverifiable hosted container ID");
+		try {
+			verifyHostedPhaseContainer(await this.container(identity), {
+				id,
+				image,
+				cwd,
+				mounts,
+				environment: PHASE_ENV,
+				command,
+				user,
+			});
+			beforeStart?.(id);
+		} catch (error) {
+			await this.run(["rm", id]).catch(() => {});
+			throw new BoundaryRejectedError(
+				"Hosted container boundary could not be verified before start",
+				{ cause: error },
+			);
+		}
+		await this.run(["start", id]);
+		return this.workerProcess(identity, id);
+	}
+	private workerProcess(identity: string, containerId?: string): WorkerProcess {
 		return {
 			identity,
+			containerId,
+			processIdentity: async () => {
+				const info = await this.container(identity, containerId);
+				const pid = info?.State?.Pid;
+				const process =
+					Number.isSafeInteger(pid) && pid > 0 ? procIdentity(pid) : null;
+				if (
+					process &&
+					(await this.container(identity, containerId))?.State?.Pid === pid &&
+					processLiveness(process) === "live"
+				)
+					return process;
+				if ((await this.inspect(identity, containerId)).liveness === "dead")
+					return null;
+				throw new Error("Hosted process identity is unconfirmed");
+			},
 			wait: async () => {
-				// Poll bounded inspect calls; a worker phase can outlive the command transport timeout.
+				// Podman can briefly report a transition between running and exited.
+				let transitional = 0;
 				for (;;) {
-					const state = await this.inspect(identity);
+					const state = await this.inspect(identity, containerId);
 					if (state.liveness === "dead" && state.exitCode !== undefined)
 						return state.exitCode;
-					if (state.liveness !== "live")
+					if (state.liveness === "live") transitional = 0;
+					else if (++transitional >= 5)
 						throw new Error("Worker exit could not be verified");
 					await new Promise((resolve) => setTimeout(resolve, 500));
 				}
 			},
-			cancel: () => this.cancel(identity),
+			cancel: () => this.cancel(identity, containerId),
 		};
 	}
-	private async container(identity: string) {
+	private async container(identity: string, containerId?: string) {
 		if (!/^eregion-[a-f0-9]{48}$/.test(identity)) return undefined;
 		const result = JSON.parse(
 			await this.run(["container", "inspect", identity]),
@@ -335,15 +788,17 @@ export class WorkerSandbox {
 		const info =
 			Array.isArray(result) && result.length === 1 ? result[0] : undefined;
 		return info?.Name === identity &&
+			(!containerId || info.Id === containerId) &&
 			info.Config?.Labels?.["org.eregion.attempt"] === identity
 			? info
 			: undefined;
 	}
 	private async inspect(
 		identity: string,
+		containerId?: string,
 	): Promise<{ liveness: Liveness; exitCode?: number }> {
 		try {
-			const info = await this.container(identity);
+			const info = await this.container(identity, containerId);
 			if (!info) return { liveness: "unknown" };
 			if (
 				info.State?.Status === "running" ||
@@ -367,8 +822,16 @@ export class WorkerSandbox {
 	async exitCode(identity: string): Promise<number | undefined> {
 		return (await this.inspect(identity)).exitCode;
 	}
-	async cancel(identity: string): Promise<void> {
-		if ((await this.liveness(identity)) === "live")
-			await this.run(["stop", "--time", "5", identity]);
+	async cancel(identity: string, containerId?: string): Promise<void> {
+		if ((await this.inspect(identity, containerId)).liveness === "live")
+			await this.run(["stop", "--time", "5", containerId ?? identity]);
+	}
+	async hostedPhaseExit(phase: HostedPhaseLease): Promise<boolean> {
+		const identity = this.phaseIdentity(phase);
+		await this.cancel(identity, phase.containerId).catch(() => {});
+		return (
+			(await this.inspect(identity, phase.containerId)).liveness === "dead" &&
+			(!phase.process || processLiveness(phase.process) === "dead")
+		);
 	}
 }

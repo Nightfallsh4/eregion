@@ -360,7 +360,12 @@ export type CommandResult =
 	| { status: "blocked"; reason: string; settings?: SettingsChange }
 	| { status: "staged"; settings: SettingsChange }
 	| { status: "pending"; decisionId: string }
-	| { status: "fencing"; policyVersion: number; jobIds: string[] };
+	| {
+			status: "fencing";
+			policyVersion?: number;
+			revision?: number;
+			jobIds: string[];
+	  };
 const identifier = /^[a-zA-Z0-9:_-]{1,128}$/;
 const obj = (value: unknown): value is Record<string, unknown> =>
 	Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -681,12 +686,44 @@ export function createCommandDispatcher({
 			if (
 				!obj(value) ||
 				(value.action !== "model.select" &&
-					value.action !== "hosted-worker.select")
+					value.action !== "hosted-worker.select" &&
+					value.action !== "hosted-worker.revoke")
 			)
 				return applyCommand(actor, value);
 			try {
 				admit?.();
 				assertOperator(actor, operatorId);
+				if (value.action === "hosted-worker.revoke") {
+					const { scope, agentId, expectedRevision, nonce } = value;
+					if (
+						!catalog ||
+						typeof scope !== "string" ||
+						typeof agentId !== "string" ||
+						typeof expectedRevision !== "number" ||
+						!posVersion(expectedRevision) ||
+						typeof nonce !== "string" ||
+						Object.keys(value).some(
+							(key) =>
+								![
+									"action",
+									"scope",
+									"agentId",
+									"expectedRevision",
+									"nonce",
+								].includes(key),
+						)
+					)
+						throw new Error("Invalid hosted worker revocation");
+					const { revision, jobIds } = catalog.revokeHostedWorkerModel(actor, {
+						scope,
+						agentId,
+						expectedRevision,
+						submissionId: nonce,
+					});
+					return jobIds.length
+						? { status: "fencing", revision, jobIds }
+						: { status: "applied", revision };
+				}
 				if (value.action === "hosted-worker.select") {
 					const { scope, agentId, expectedRevision, nonce, profile } = value;
 					if (

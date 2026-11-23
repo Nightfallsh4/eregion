@@ -1,24 +1,117 @@
 // This entry lives in the read-only worker image, not the job checkout.
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	readFileSync,
+	realpathSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	AuthStorage,
 	createAgentSession,
 	DefaultResourceLoader,
+	ModelRegistry,
 	SessionManager,
 	SettingsManager,
 } from "@mariozechner/pi-coding-agent";
 
 process.umask(0o077);
 const cwd = process.cwd();
+if (process.argv[2] === "--factory-quality") {
+	const { createJiti } = await import("jiti");
+	const importer = createJiti(import.meta.url, { fsCache: false });
+	const { readBoundedJson } = await importer.import("./files.ts");
+	const { runQualityCommand } = await importer.import(
+		"../one-for-all/quality.ts",
+	);
+	const row = readBoundedJson("/factory-phase/input.json", 8192);
+	if (
+		!row ||
+		typeof row !== "object" ||
+		Object.keys(row).some(
+			(key) => !["name", "command", "timeoutMs"].includes(key),
+		) ||
+		typeof row.name !== "string" ||
+		!/^[a-zA-Z0-9_-]{1,64}$/.test(row.name) ||
+		typeof row.command !== "string" ||
+		!row.command.trim() ||
+		row.command.length > 4096 ||
+		row.command.includes("\0") ||
+		!Number.isSafeInteger(row.timeoutMs) ||
+		row.timeoutMs < 1 ||
+		row.timeoutMs > 3_600_000
+	)
+		throw new Error("Invalid pinned quality command");
+	const abort = new AbortController();
+	process.once("SIGTERM", () => abort.abort());
+	const result = await runQualityCommand(
+		cwd,
+		row.name,
+		row.command,
+		row.timeoutMs,
+		abort.signal,
+	);
+	writeFileSync("/factory-phase/result.json", JSON.stringify(result), {
+		flag: "wx",
+		mode: 0o600,
+	});
+	process.exit(result.exitCode);
+}
 const agentDir = "/opt/eregion/factory-agent";
 const extension = fileURLToPath(
 	new URL("./worker-extension.ts", import.meta.url),
 );
-const phase = process.argv[2] === "--factory-phase";
-const settingsManager = SettingsManager.inMemory({ packages: [] });
-const args = phase ? JSON.parse(readFileSync(0, "utf8")) : undefined;
+const hosted = process.argv[2] === "--factory-hosted-phase";
+const controller = process.argv[2] === "--factory-controller";
+const phase = hosted || process.argv[2] === "--factory-phase";
+const settingsManager = SettingsManager.inMemory({
+	packages: [],
+	...(hosted
+		? { retry: { enabled: false }, compaction: { enabled: false } }
+		: {}),
+});
+const readHosted = async () => {
+	const { createJiti } = await import("jiti");
+	const importer = createJiti(import.meta.url, { fsCache: false });
+	const { createFactoryPhaseProvider, validateHostedPhaseEnvelope } =
+		await importer.import("./phase-provider.ts");
+	const { connectPhaseModelBridge } = await importer.import(
+		"./phase-model-bridge.ts",
+	);
+	const { readBoundedJson } = await importer.import("./files.ts");
+	const args = validateHostedPhaseEnvelope(
+		readBoundedJson("/factory-phase/input.json", 256 * 1024),
+	);
+	const authStorage = AuthStorage.inMemory();
+	const modelRegistry = ModelRegistry.inMemory(authStorage);
+	modelRegistry.registerProvider(
+		args.binding.provider,
+		createFactoryPhaseProvider(
+			connectPhaseModelBridge(args.bridgeSocket),
+			args.binding,
+		),
+	);
+	const model = modelRegistry.find(args.binding.provider, args.binding.model);
+	if (!model) throw new Error("Pinned phase model is unavailable");
+	return { args, modelRegistry, authStorage, model };
+};
+const hostedSession = hosted
+	? await readHosted()
+	: controller
+		? (() => {
+				const authStorage = AuthStorage.inMemory();
+				return {
+					authStorage,
+					modelRegistry: ModelRegistry.inMemory(authStorage),
+				};
+			})()
+		: undefined;
+const args =
+	hostedSession?.args ??
+	(phase ? JSON.parse(readFileSync(0, "utf8")) : undefined);
 const allowedTools = new Set([
 	"read",
 	"write",
@@ -112,6 +205,13 @@ async function runPi() {
 		settingsManager,
 		resourceLoader: loader,
 		sessionManager,
+		...(hostedSession
+			? {
+					authStorage: hostedSession.authStorage,
+					modelRegistry: hostedSession.modelRegistry,
+					model: hostedSession.model,
+				}
+			: {}),
 		...(phase && args.tools.length
 			? { tools: args.tools }
 			: { noTools: "all" }),
@@ -138,8 +238,36 @@ async function runPi() {
 			if (!model || !session.modelRegistry.hasConfiguredAuth(model))
 				throw new Error("Pinned phase model is unavailable");
 			await session.setModel(model);
-			session.setThinkingLevel(args.effort || "high");
+			session.setThinkingLevel(hosted ? "off" : args.effort || "high");
+			const result = {
+				exitCode: 1,
+				output: "",
+				stderr: "",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					cost: 0,
+					turns: 0,
+				},
+			};
 			const unsubscribe = session.subscribe((event) => {
+				if (hosted) {
+					const message =
+						event.type === "message_end" ? event.message : undefined;
+					if (message?.role !== "assistant") return;
+					result.output = message.content
+						.filter((part) => part.type === "text")
+						.map((part) => part.text)
+						.join("")
+						.slice(0, 256 * 1024);
+					for (const key of ["input", "output", "cacheRead", "cacheWrite"])
+						result.usage[key] += message.usage[key];
+					result.usage.cost += message.usage.cost.total;
+					result.usage.turns++;
+					return;
+				}
 				if (
 					[
 						"tool_execution_start",
@@ -161,6 +289,13 @@ async function runPi() {
 					["aborted", "error"].includes(last.stopReason)
 				)
 					process.exitCode = 1;
+				if (hosted) {
+					result.exitCode = process.exitCode || 0;
+					writeFileSync("/factory-phase/result.json", JSON.stringify(result), {
+						flag: "wx",
+						mode: 0o600,
+					});
+				}
 			} finally {
 				unsubscribe();
 			}
@@ -174,7 +309,7 @@ async function runPi() {
 // Start it only in the outer worker; nested sessions use its loopback API.
 const modelServicePath = join(agentDir, "local-model.mjs");
 const modelService =
-	!phase && existsSync(modelServicePath)
+	!phase && !controller && existsSync(modelServicePath)
 		? await import(modelServicePath)
 		: undefined;
 if (

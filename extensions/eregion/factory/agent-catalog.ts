@@ -124,6 +124,8 @@ interface ProfilePatch {
 	model?: string;
 	skills?: string[];
 	hosted?: HostedWorkerProfile;
+	hostedRevokedThrough?: number;
+	lastHostedBudgetRevision?: number;
 }
 export interface ProfileEdit {
 	agentId: string;
@@ -163,6 +165,7 @@ export class FactoryAgentCatalog {
 			piInventory?: PiBrokerClient["inventory"];
 			firstMateProjects?: readonly string[];
 			redact?: () => readonly string[];
+			hostedExecution?: boolean;
 		},
 	) {}
 	operator(actor: AuthenticatedActor) {
@@ -228,6 +231,24 @@ export class FactoryAgentCatalog {
 	usesHostedWorkerBroker(agentId: string): boolean {
 		return Boolean(this.opt.piInventory && isWorker(agentId));
 	}
+	hostedWorkerAvailable(agentId: string, scope: string): boolean {
+		return Boolean(
+			this.opt.hostedExecution &&
+				this.opt.profileProtocol === AGENT_PROFILE_PROTOCOL &&
+				agentId === "builder" &&
+				this.opt.registry.project(scope)?.workflows.includes("b"),
+		);
+	}
+	nextHostedBudgetRevision(agentId: string, scope: string): number {
+		const patch = this.opt.store.agentRevision<ProfilePatch>(
+			"profile",
+			profileKey(agentId, scope),
+		)?.body;
+		return (
+			(patch?.hosted?.budgetRevision ?? patch?.lastHostedBudgetRevision ?? 0) +
+			1
+		);
+	}
 	async piReadiness(
 		actor: AuthenticatedActor,
 		scope: string,
@@ -254,11 +275,15 @@ export class FactoryAgentCatalog {
 				this.usesPiBroker(agentId) || this.usesHostedWorkerBroker(agentId),
 		)) {
 			if (isWorker(profile.agentId)) {
-				// No hosted phase launcher exists yet; never advertise usable authority.
-				status.agents[profile.agentId] = profile.hosted
-					? "hosted-worker-unavailable"
-					: "offline-image-model";
-				continue;
+				if (
+					!profile.hosted ||
+					!this.hostedWorkerAvailable(profile.agentId, scope)
+				) {
+					status.agents[profile.agentId] = profile.hosted
+						? "hosted-worker-unavailable"
+						: "offline-image-model";
+					continue;
+				}
 			}
 			const model = status.models.find(
 				({ provider, id }) => `${provider}/${id}` === profile.model,
@@ -266,8 +291,13 @@ export class FactoryAgentCatalog {
 			status.agents[profile.agentId] =
 				status.broker !== "ready"
 					? "broker-unavailable"
-					: model?.available
-						? "ready"
+					: model?.available &&
+							(!profile.hosted || model.hostedEligible !== false)
+						? profile.hosted &&
+							model.reportsCost &&
+							profile.hosted.budget.maxReportedCost === undefined
+							? "budget-required"
+							: "ready"
 						: model?.reason === "not-authenticated"
 							? "not-authenticated"
 							: "model-unavailable";
@@ -369,6 +399,13 @@ export class FactoryAgentCatalog {
 			throw new Error(
 				"Only the operator may select a hosted worker model in scope",
 			);
+		if (
+			agentId !== "builder" ||
+			!this.opt.registry.project(scope)?.workflows.includes("b")
+		)
+			throw new Error(
+				"Hosted selection currently applies only to the just-build Builder",
+			);
 		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId))
 			throw new Error("Invalid model selection submission ID");
 		const key = profileKey(agentId, scope);
@@ -404,22 +441,33 @@ export class FactoryAgentCatalog {
 		if (!available) throw new PiBrokerError("model-unavailable");
 		if (!available.available)
 			throw new PiBrokerError(available.reason ?? "model-unavailable");
+		if (available.hostedEligible === false)
+			throw new PiBrokerError("unsupported");
+		if (available.reportsCost && profile.budget.maxReportedCost === undefined)
+			throw new PiBrokerError("budget-required");
 		return this.opt.store.settingsTransaction(() => {
 			const duplicate = prior();
 			if (duplicate) return duplicate;
 			const current = this.resolveAgentProfile({ agentId, scope });
 			if (current.revision !== expectedRevision)
 				throw new Error("Stale agent profile revision");
-			if (profile.budgetRevision !== (current.hosted?.budgetRevision ?? 0) + 1)
-				throw new Error("Invalid hosted worker budget revision");
 			const patch = this.opt.store.agentRevision<ProfilePatch>(
 				"profile",
 				key,
 			)?.body;
+			if (
+				profile.budgetRevision !==
+				(current.hosted?.budgetRevision ??
+					patch?.lastHostedBudgetRevision ??
+					0) +
+					1
+			)
+				throw new Error("Invalid hosted worker budget revision");
 			const revision = expectedRevision + 1;
 			this.opt.store.saveAgentRevision("profile", key, revision, {
 				...patch,
 				hosted: profile,
+				lastHostedBudgetRevision: profile.budgetRevision,
 			});
 			this.opt.store.saveCommand(actorKey, submissionId, requestFingerprint, {
 				revision,
@@ -431,6 +479,84 @@ export class FactoryAgentCatalog {
 				"applied",
 			);
 			return this.resolveAgentProfile({ agentId, scope, revision });
+		});
+	}
+	revokeHostedWorkerModel(
+		actor: AuthenticatedActor,
+		change: Omit<HostedWorkerProfileSelection, "profile">,
+	): { revision: number; jobIds: string[] } {
+		const { agentId, scope, expectedRevision, submissionId } = change;
+		if (
+			!this.operator(actor) ||
+			!isWorker(agentId) ||
+			!this.canEdit(actor, agentId, scope) ||
+			!/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId)
+		)
+			throw new Error(
+				"Only the operator may revoke a hosted worker model in scope",
+			);
+		const { store } = this.opt;
+		const key = profileKey(agentId, scope);
+		const actorKey = JSON.stringify([actor.role, actor.id]);
+		const fingerprint = hash(
+			JSON.stringify(["hosted-worker.revoke", key, expectedRevision]),
+		);
+		return store.settingsTransaction(() => {
+			const prior = store.savedCommand<{ revision: number; jobIds: string[] }>(
+				actorKey,
+				submissionId,
+			);
+			if (prior) {
+				if (prior.fingerprint !== fingerprint)
+					throw new Error("Command nonce already binds different input");
+				return {
+					revision: prior.result.revision,
+					jobIds: store
+						.jobs("running")
+						.filter(({ key }) => prior.result.jobIds.includes(key.jobId))
+						.map(({ key }) => key.jobId),
+				};
+			}
+			const current = this.resolveAgentProfile({ agentId, scope });
+			if (current.revision !== expectedRevision || !current.hosted)
+				throw new Error("Hosted worker profile is absent or stale");
+			const patch = store.agentRevision<ProfilePatch>("profile", key)?.body;
+			const revision = expectedRevision + 1;
+			store.saveAgentRevision("profile", key, revision, {
+				...patch,
+				hosted: undefined,
+				hostedRevokedThrough: expectedRevision,
+				lastHostedBudgetRevision: current.hosted.budgetRevision,
+			});
+			const jobIds: string[] = [];
+			const now = Date.now();
+			for (const job of store.jobs()) {
+				const pinned = job.options?.agentProfiles?.profiles[agentId];
+				if (
+					job.closed ||
+					job.key.projectId !== scope ||
+					!pinned?.hosted ||
+					pinned.revision > expectedRevision
+				)
+					continue;
+				if (job.state === "running") {
+					jobIds.push(job.key.jobId);
+					for (const phase of store.unsettledHostedPhases(job.key.jobId))
+						store.fenceHostedPhase(phase.id);
+				}
+				store.cancelJob(job.key, now);
+			}
+			store.saveCommand(actorKey, submissionId, fingerprint, {
+				revision,
+				jobIds,
+			});
+			store.recordCommandEvent(
+				now,
+				scope,
+				"hosted-worker.revoke",
+				jobIds.length ? "fencing" : "applied",
+			);
+			return { revision, jobIds };
 		});
 	}
 	permission(
@@ -574,7 +700,10 @@ export class FactoryAgentCatalog {
 		if (input.revision !== undefined && input.revision !== 1 && !row)
 			throw new Error("Unknown profile revision");
 		const patch = row?.body;
-		const hosted = patch?.hosted;
+		const hosted =
+			input.workflow === undefined || input.workflow === "b"
+				? patch?.hosted
+				: undefined;
 		const model = hosted?.model ?? patch?.model ?? defaultModel;
 		const systemPrompt = worker
 			? (patch?.systemPrompt ?? asset(`agents/${id}.md`))
@@ -765,8 +894,15 @@ export class FactoryAgentCatalog {
 			return false;
 		return Object.values(pinned.profiles).every(
 			(profile) =>
-				// Hosted pins remain fenced until the isolated phase launcher is wired.
-				!profile.hosted &&
+				(!profile.hosted ||
+					(this.opt.hostedExecution &&
+						pinned.workflow === "b" &&
+						profile.agentId === "builder" &&
+						profile.revision >
+							(this.opt.store.agentRevision<ProfilePatch>(
+								"profile",
+								profileKey(profile.agentId, scope),
+							)?.body.hostedRevokedThrough ?? 0))) &&
 				isWorker(profile.agentId) &&
 				roles.has(profile.agentId) &&
 				profile.tools.every(

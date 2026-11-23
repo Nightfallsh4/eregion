@@ -1,4 +1,5 @@
 import { Database, constants as sqlite } from "bun:sqlite";
+import { piBlockers, type PiBlocker } from "./pi-broker-protocol.js";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -21,6 +22,8 @@ import {
 	type DecisionScope,
 	type FactoryEvent,
 	type FactoryJob,
+	type HostedPhaseIdentity,
+	type HostedPhaseLease,
 	type IntakeOutcome,
 	type JobLease,
 	type Liveness,
@@ -82,7 +85,11 @@ import type {
 
 import type { Schedule, OccurrenceResult } from "./schedules.js";
 
-export const FACTORY_SCHEMA = 26;
+export const FACTORY_SCHEMA = 27;
+const hostedPhaseMigration = `
+ CREATE TABLE hosted_phases (id TEXT PRIMARY KEY, job TEXT NOT NULL, attempt INTEGER NOT NULL, phase TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(job,attempt,phase));
+ CREATE UNIQUE INDEX hosted_phase_active_role ON hosted_phases(job,role) WHERE state != 'finished';
+`;
 const scheduleMigration = `
  CREATE TABLE schedules (id TEXT PRIMARY KEY, body TEXT NOT NULL);
  CREATE TABLE schedule_occurrences (schedule TEXT NOT NULL, minute TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(schedule,minute));
@@ -205,7 +212,11 @@ const managementMigration = `
  CREATE TABLE manager_questions (actor TEXT NOT NULL, submission TEXT NOT NULL, request TEXT NOT NULL, PRIMARY KEY(actor, submission));
 `;
 
-type ReconcilePolicy = { routeClarification?: boolean; retryCeiling?: number };
+type ReconcilePolicy = {
+	routeClarification?: boolean;
+	retryCeiling?: number;
+	hostedBlocker?: PiBlocker;
+};
 const migration = `
  CREATE TABLE jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, body TEXT NOT NULL);
  CREATE UNIQUE INDEX one_running_job ON jobs(state) WHERE state = 'running';
@@ -517,6 +528,8 @@ export class FactoryStore {
 					db.exec(`${updateApprovalMigration} PRAGMA user_version=25;`);
 				if (user_version < 26)
 					db.exec(`${updateFallbackMigration} PRAGMA user_version=26;`);
+				if (user_version < 27)
+					db.exec(`${hostedPhaseMigration} PRAGMA user_version=27;`);
 			}).immediate();
 			return new FactoryStore(dir, db);
 		} catch (error) {
@@ -691,6 +704,268 @@ export class FactoryStore {
 				.get(turn),
 		);
 	}
+	hostedPhase(id: string): HostedPhaseLease | undefined {
+		return decode(
+			this.db
+				.query<Body, [string]>("SELECT body FROM hosted_phases WHERE id=?")
+				.get(id),
+		);
+	}
+	reserveHostedPhase(
+		input: HostedPhaseIdentity,
+		options?: { requireNew?: boolean },
+	): HostedPhaseLease {
+		return this.db
+			.transaction(() => {
+				const job = this.getJob(input.key);
+				const validId = (value: unknown) =>
+					typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+				const positive = (value: unknown) =>
+					typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+				if (
+					!job ||
+					job.state !== "running" ||
+					job.runId !== input.runId ||
+					job.version !== input.attempt ||
+					!sameScope(job.key, input.key) ||
+					Object.keys(input.key).some(
+						(key) => !["projectId", "taskId", "repoId", "jobId"].includes(key),
+					) ||
+					!validId(input.runId) ||
+					!validId(input.phaseId) ||
+					![
+						"builder",
+						"planner-simple",
+						"planner-interactive",
+						"tester",
+						"reviewer",
+						"designer",
+						"get-docs",
+						"quality",
+					].includes(input.role) ||
+					![
+						input.attempt,
+						input.profileRevision,
+						input.budgetRevision,
+						input.policyRevision,
+					].every(positive) ||
+					Object.keys(input).some(
+						(key) =>
+							![
+								"key",
+								"runId",
+								"attempt",
+								"phaseId",
+								"role",
+								"profileRevision",
+								"budgetRevision",
+								"policyRevision",
+							].includes(key),
+					)
+				)
+					throw new Error("Invalid hosted phase identity");
+				const role = input.role === "quality" ? "builder" : input.role;
+				const profile = job.options?.agentProfiles?.profiles[role];
+				if (
+					!profile?.hosted ||
+					profile.agentId !== role ||
+					profile.revision !== input.profileRevision ||
+					profile.policyVersion !== input.policyRevision ||
+					profile.hosted.budgetRevision !== input.budgetRevision
+				)
+					throw new Error("Hosted phase does not match the pinned profile");
+				const prior = decode<HostedPhaseLease>(
+					this.db
+						.query<Body, [string, number, string]>(
+							"SELECT body FROM hosted_phases WHERE job=? AND attempt=? AND phase=?",
+						)
+						.get(input.key.jobId, input.attempt, input.phaseId),
+				);
+				if (prior) {
+					if (options?.requireNew)
+						throw new Error("Hosted phase was already reserved");
+					const {
+						id: _id,
+						state: _state,
+						process: _process,
+						containerId: _container,
+						...identity
+					} = prior;
+					if (JSON.stringify(identity) !== JSON.stringify(input))
+						throw new Error("Hosted phase identity mismatch");
+					return prior;
+				}
+				const active = this.db
+					.query<{ id: string }, [string, string]>(
+						"SELECT id FROM hosted_phases WHERE job=? AND role=? AND state != 'finished'",
+					)
+					.get(input.key.jobId, input.role);
+				if (active) throw new Error("Hosted phase role is fenced");
+				const lease: HostedPhaseLease = {
+					...input,
+					id: randomUUID(),
+					state: "reserved",
+				};
+				this.db.run("INSERT INTO hosted_phases VALUES (?,?,?,?,?,?,?)", [
+					lease.id,
+					input.key.jobId,
+					input.attempt,
+					input.phaseId,
+					input.role,
+					lease.state,
+					JSON.stringify(lease),
+				]);
+				this.event(
+					Date.now(),
+					input.key,
+					"hosted-phase.reserved",
+					"Hosted phase reserved",
+				);
+				return lease;
+			})
+			.immediate();
+	}
+	hostedPhases(jobId: string): HostedPhaseLease[] {
+		return this.db
+			.query<Body, [string]>(
+				"SELECT body FROM hosted_phases WHERE job=? ORDER BY rowid",
+			)
+			.all(jobId)
+			.map(({ body }) => JSON.parse(body) as HostedPhaseLease);
+	}
+	unsettledHostedPhases(jobId: string): HostedPhaseLease[] {
+		return this.db
+			.query<Body, [string]>(
+				"SELECT body FROM hosted_phases WHERE job=? AND state != 'finished'",
+			)
+			.all(jobId)
+			.map(({ body }) => JSON.parse(body) as HostedPhaseLease);
+	}
+	/** Pin the inspected container before Podman is told to start it. */
+	bindHostedPhaseContainer(id: string, containerId: string): void {
+		this.db
+			.transaction(() => {
+				const lease = this.hostedPhase(id);
+				const job = lease && this.getJob(lease.key);
+				if (
+					!lease ||
+					lease.state !== "reserved" ||
+					lease.containerId ||
+					!/^[a-f0-9]{64}$/.test(containerId) ||
+					!job ||
+					job.state !== "running" ||
+					job.version !== lease.attempt ||
+					job.cancelRequested
+				)
+					throw new Error("Hosted phase launch authority changed before start");
+				this.db.run("UPDATE hosted_phases SET body=? WHERE id=?", [
+					JSON.stringify({ ...lease, containerId }),
+					id,
+				]);
+			})
+			.immediate();
+	}
+	startHostedPhase(
+		id: string,
+		process?: ProcessIdentity,
+		containerId?: string,
+	): HostedPhaseLease {
+		return this.db
+			.transaction(() => {
+				const lease = this.hostedPhase(id);
+				if (
+					!lease ||
+					lease.state !== "reserved" ||
+					(containerId !== undefined && !/^[a-f0-9]{64}$/.test(containerId)) ||
+					(lease.containerId !== undefined &&
+						containerId !== lease.containerId) ||
+					(process !== undefined &&
+						(!Number.isSafeInteger(process.pid) ||
+							process.pid < 1 ||
+							!/^[a-zA-Z0-9_-]{1,128}$/.test(process.bootId) ||
+							!/^\d{1,32}$/.test(process.startTime) ||
+							Object.keys(process).some(
+								(key) => !["pid", "bootId", "startTime"].includes(key),
+							)))
+				)
+					throw new Error("Invalid hosted phase start");
+				const next: HostedPhaseLease = {
+					...lease,
+					state: "running",
+					...(containerId ? { containerId } : {}),
+					...(process
+						? {
+								process: {
+									pid: process.pid,
+									bootId: process.bootId,
+									startTime: process.startTime,
+								},
+							}
+						: {}),
+				};
+				this.db.run("UPDATE hosted_phases SET state=?,body=? WHERE id=?", [
+					next.state,
+					JSON.stringify(next),
+					id,
+				]);
+				this.event(
+					Date.now(),
+					lease.key,
+					"hosted-phase.started",
+					"Hosted phase started",
+				);
+				return next;
+			})
+			.immediate();
+	}
+	fenceHostedPhase(id: string): HostedPhaseLease {
+		return this.db
+			.transaction(() => {
+				const lease = this.hostedPhase(id);
+				if (!lease || lease.state === "finished")
+					throw new Error("Cannot fence hosted phase");
+				if (lease.state === "fenced") return lease;
+				const next: HostedPhaseLease = { ...lease, state: "fenced" };
+				this.db.run("UPDATE hosted_phases SET state=?,body=? WHERE id=?", [
+					next.state,
+					JSON.stringify(next),
+					id,
+				]);
+				this.event(
+					Date.now(),
+					lease.key,
+					"hosted-phase.fenced",
+					"Hosted phase fenced",
+				);
+				return next;
+			})
+			.immediate();
+	}
+	finishHostedPhase(id: string, verifiedExit: boolean): HostedPhaseLease {
+		return this.db
+			.transaction(() => {
+				const lease = this.hostedPhase(id);
+				if (!lease || verifiedExit !== true)
+					throw new Error("Hosted phase exit is not verified");
+				if (lease.state === "finished") return lease;
+				if (lease.state !== "running" && lease.state !== "fenced")
+					throw new Error("Hosted phase has not started");
+				const next: HostedPhaseLease = { ...lease, state: "finished" };
+				this.db.run("UPDATE hosted_phases SET state=?,body=? WHERE id=?", [
+					next.state,
+					JSON.stringify(next),
+					id,
+				]);
+				this.event(
+					Date.now(),
+					lease.key,
+					"hosted-phase.finished",
+					"Hosted phase exit verified",
+				);
+				return next;
+			})
+			.immediate();
+	}
 	settingsTransaction<T>(operation: () => T): T {
 		return this.db.transaction(operation).immediate();
 	}
@@ -791,6 +1066,12 @@ export class FactoryStore {
 				.map(({ id }) => `${prefix}:${id}`);
 		return [
 			...ids("SELECT id FROM jobs WHERE state='running'", "worker"),
+			...(this.schemaVersion() >= 27
+				? ids(
+						"SELECT id FROM hosted_phases WHERE state != 'finished'",
+						"hosted-phase",
+					)
+				: []),
 			...ids(
 				"SELECT id FROM local_verifications WHERE status IN ('running','fenced')",
 				"verification",
@@ -3622,7 +3903,7 @@ export class FactoryStore {
 				const job = this.getJob(key);
 				if (!job || job.state !== "running" || job.version !== version)
 					return false;
-				if (outcome || job.cancelRequested)
+				if (job.cancelRequested || (outcome && !policy.hostedBlocker))
 					this.finish(
 						job,
 						outcome ?? { status: "cancelled" },
@@ -3637,7 +3918,9 @@ export class FactoryStore {
 						now,
 						key,
 						"job.blocked",
-						"Interrupted work needs operator inspection",
+						policy.hostedBlocker
+							? `${policy.hostedBlocker}: ${piBlockers[policy.hostedBlocker]}`
+							: "Interrupted work needs operator inspection",
 					);
 				}
 				return true;

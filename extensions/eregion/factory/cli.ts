@@ -102,10 +102,16 @@ import {
 import {
 	factoryDoctor,
 	factoryImagePresent,
+	factoryImageHostedProtocol,
 	factoryImageProfileProtocol,
 	inspectSettingsForDoctor,
 } from "./doctor.js";
 import { FactoryAgentCatalog } from "./agent-catalog.js";
+import {
+	prepareHostedWorkerController,
+	type HostedWorkerController,
+} from "./hosted-worker-coordinator.js";
+import type { PiBrokerClient } from "./pi-broker-transport.js";
 import {
 	createResourceOverlays,
 	readOverlayContent,
@@ -923,6 +929,7 @@ interface CoordinatorOptions {
 	canStart?: (job: FactoryJob) => boolean;
 	authorised?: (job: FactoryJob) => boolean;
 	displaySecrets?: readonly string[];
+	hostedBroker?: PiBrokerClient;
 }
 
 interface FactoryRuntimeOptions {
@@ -946,6 +953,15 @@ interface FactoryRuntimeOptions {
 export class FactoryCoordinator {
 	private readonly owner = coordinatorIdentity();
 	private readonly launched = new Set<string>();
+	private readonly hosted = new Map<string, HostedWorkerController>();
+	async stopHosted(): Promise<void> {
+		await Promise.all(
+			[...this.hosted.entries()].map(async ([identity, controller]) => {
+				await controller.stop();
+				await this.sandbox.cancel(identity);
+			}),
+		);
+	}
 	private ticking = false;
 	constructor(
 		private readonly store: FactoryStore,
@@ -1001,6 +1017,29 @@ export class FactoryCoordinator {
 			} else {
 				if (worker !== this.sandbox.identity(running)) return;
 				const live = await this.sandbox.liveness(worker);
+				const hostedJob = Object.values(
+					running.options?.agentProfiles?.profiles ?? {},
+				).some((profile) => profile.hosted);
+				const controller = this.hosted.get(worker);
+				if (
+					hostedJob &&
+					(running.cancelRequested || !controller || live !== "live")
+				) {
+					await controller?.stop();
+					if (!(this.sandbox instanceof WorkerSandbox)) return;
+					let uncertain = false;
+					for (const phase of this.store.unsettledHostedPhases(
+						running.key.jobId,
+					)) {
+						this.store.fenceHostedPhase(phase.id);
+						if (await this.sandbox.hostedPhaseExit(phase)) {
+							this.store.finishHostedPhase(phase.id, true);
+							this.sandbox.discardHostedPhasePayloads(phase);
+						} else uncertain = true;
+					}
+					if (live === "live") await this.sandbox.cancel(worker);
+					if (uncertain || live !== "dead") return;
+				}
 				const secrets =
 					this.options.displaySecrets ??
 					(this.config.dashboard ? [this.config.dashboard.secret] : undefined);
@@ -1047,6 +1086,12 @@ export class FactoryCoordinator {
 							)
 						: null;
 				if (
+					hostedJob &&
+					(outcome?.status === "paused" ||
+						(outcome?.status === "completed" && !controller?.verified()))
+				)
+					outcome = null;
+				if (
 					outcome?.status === "paused" &&
 					((outcome.request.kind === "clarification" &&
 						!validQuestions(outcome.request.payload.questions)) ||
@@ -1085,6 +1130,7 @@ export class FactoryCoordinator {
 						now,
 						this.config.operatorId,
 						{
+							hostedBlocker: controller?.blocker(),
 							routeClarification: Boolean(
 								this.config.management || this.config.piBroker,
 							),
@@ -1110,6 +1156,7 @@ export class FactoryCoordinator {
 					);
 				}
 				this.launched.delete(worker);
+				this.hosted.delete(worker);
 				indexJobArtifacts(
 					this.store,
 					running.key,
@@ -1164,14 +1211,43 @@ export class FactoryCoordinator {
 					input.options.resourceOverlay,
 				);
 			const identity = this.sandbox.identity(lease);
-			this.store.setWorker(lease, identity);
+			let hosted: HostedWorkerController | undefined;
+			if (
+				Object.values(input.options.agentProfiles?.profiles ?? {}).some(
+					(profile) => profile.hosted,
+				)
+			) {
+				if (
+					!this.options.hostedBroker ||
+					!this.config.piBroker ||
+					!(this.sandbox instanceof WorkerSandbox)
+				)
+					throw new Error("Hosted worker controller unavailable");
+				hosted = await prepareHostedWorkerController({
+					store: this.store,
+					job: lease,
+					input,
+					sandbox: this.sandbox,
+					broker: this.options.hostedBroker,
+					installationId: this.config.piBroker.installationId,
+					authorised: () =>
+						this.options.authorised?.(current) !== false &&
+						this.options.canStart?.(current) !== false,
+				});
+				this.hosted.set(identity, hosted);
+			}
+			try {
+				this.store.setWorker(lease, identity);
+			} catch (error) {
+				await hosted?.stop();
+				this.hosted.delete(identity);
+				throw error;
+			}
 			worker = identity;
 			this.launched.add(identity);
-			const process = await this.sandbox.launch(
-				workspace,
-				input,
-				lease.version,
-			);
+			const process = hosted
+				? await hosted.start()
+				: await this.sandbox.launch(workspace, input, lease.version);
 			if (process.identity !== identity)
 				throw new Error("Worker identity mismatch");
 			this.store.recordWorkerStarted(lease, Date.now());
@@ -1181,8 +1257,16 @@ export class FactoryCoordinator {
 			)
 				await this.sandbox.cancel(identity);
 		} catch (error) {
+			if (worker)
+				await this.hosted
+					.get(worker)
+					?.stop()
+					.catch(() => {});
 			if (!worker || error instanceof BoundaryRejectedError) {
-				if (worker) this.launched.delete(worker);
+				if (worker) {
+					this.launched.delete(worker);
+					this.hosted.delete(worker);
+				}
 				this.store.reconcileJob(
 					lease.key,
 					lease.version,
@@ -2025,6 +2109,11 @@ async function serve(
 				workerModel: () => settingsService.effective().model,
 				managementModels: config.management?.models,
 				piInventory: piBroker?.inventory,
+				hostedExecution: Boolean(
+					piBroker &&
+						!runtime.createSandbox &&
+						(await factoryImageHostedProtocol(config)),
+				),
 				firstMateProjects: config.firstMateProjects,
 				redact: () => settingsService.secretsForRedaction(runtime.trial),
 			})
@@ -2130,6 +2219,7 @@ async function serve(
 			sandbox,
 			service: new FactoryCoordinator(store, workerConfig, worktrees, sandbox, {
 				capacity,
+				hostedBroker: piBroker,
 				authorised: (job) =>
 					catalog?.isCurrentAuthority(
 						job.key.projectId,
@@ -2744,6 +2834,10 @@ async function serve(
 						normalTick = false;
 					}
 				}
+				if (maintenance.mode !== "normal")
+					await Promise.allSettled(
+						workers().map(({ service }) => service.stopHosted()),
+					);
 				if (maintenance.mode !== "frozen") {
 					const results = await Promise.allSettled(
 						workers().map(({ service }) => service.tick()),
@@ -3148,6 +3242,9 @@ async function serve(
 			previewServer?.stop(false),
 		];
 		previews?.close();
+		await Promise.allSettled(
+			workers().map(({ service }) => service.stopHosted()),
+		);
 		for (const publish of publications.splice(0)) publish();
 		await Promise.allSettled([
 			provisionTurn,

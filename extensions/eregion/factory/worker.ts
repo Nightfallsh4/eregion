@@ -40,6 +40,9 @@ import {
 import { createReviewerCandidate } from "./reviewer-candidate.js";
 import { invocationGuidance } from "./resource-guidance.js";
 import { appendWorkerActivity } from "./worker-activity.js";
+import { connectFactoryPhaseLauncher } from "./phase-launcher.js";
+
+const CONTROLLER_SOCKET = "/factory-launch/launcher.sock";
 
 const stateLimit = 16 * 1024 * 1024;
 const token = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -56,6 +59,7 @@ interface WorkerRuntime {
 	version: number;
 	phaseEntrypoint?: string;
 	attemptDir?: string;
+	launcherSocket?: string;
 }
 
 export function parsePinnedQuality(value: unknown): QualityConfig {
@@ -294,6 +298,23 @@ async function dispatch(
 	const interactive = workflow.endsWith("-interactive");
 	const design = isDesignWorkflow(workflow);
 	preparePaths(input);
+	const hosted = Object.values(
+		input.options.agentProfiles?.profiles ?? {},
+	).some((profile) => profile.hosted);
+	if (
+		hosted &&
+		(workflow !== "b" ||
+			runtime.launcherSocket !== CONTROLLER_SOCKET ||
+			!input.options.agentProfiles?.profiles.builder?.hosted)
+	)
+		throw new Error(
+			"Hosted workflow requires its isolated controller and launcher",
+		);
+	if (!hosted && runtime.launcherSocket !== undefined)
+		throw new Error("Unexpected factory launcher");
+	const launcher = hosted
+		? connectFactoryPhaseLauncher(CONTROLLER_SOCKET)
+		: undefined;
 	const configured = input.options.model;
 	const slash = configured?.indexOf("/") ?? -1;
 	const model =
@@ -303,8 +324,15 @@ async function dispatch(
 					configured.slice(slash + 1),
 				)
 			: runtime.ctx.modelRegistry.getAvailable()[0];
-	if (!model || !runtime.ctx.modelRegistry.hasConfiguredAuth(model))
+	if (
+		!launcher &&
+		(!model || !runtime.ctx.modelRegistry.hasConfiguredAuth(model))
+	)
 		throw new Error("Pinned factory model is not configured");
+	const modelId = launcher
+		? input.options.agentProfiles?.profiles.builder?.hosted?.model
+		: model && `${model.provider}/${model.id}`;
+	if (!modelId) throw new Error("Missing pinned factory model");
 	const attempt = runtime.attemptDir;
 	const factory: FactoryWorkflowInvocation = {
 		activity: attempt
@@ -314,7 +342,44 @@ async function dispatch(
 		runId: input.runId,
 		version: runtime.version,
 		qualityProfile: parsePinnedQuality(input.options.qualityProfile),
-		model: `${model.provider}/${model.id}`,
+		model: modelId,
+		phaseExecutor: launcher && {
+			run({
+				phase,
+				profile,
+				agentPath,
+				sessionPath,
+				task,
+				signal,
+				onProgress,
+			}) {
+				if (profile.agentId !== "builder" || !sessionPath)
+					throw new Error("Unsupported hosted phase role");
+				onProgress?.({
+					agent: "builder",
+					phase,
+					kind: "started",
+					message: "Hosted phase started",
+					timestamp: Date.now(),
+				});
+				return launcher.request(
+					{
+						runId: input.runId,
+						phaseId: phase,
+						role: "builder",
+						profile,
+						agentPath,
+						sessionPath,
+						task,
+					},
+					signal,
+				);
+			},
+		},
+		qualityExecutor:
+			launcher &&
+			((_cwd, name, _command, _timeout, signal) =>
+				launcher.quality(name, signal)),
 		response: input.response?.phase === "design" ? undefined : input.response,
 		phaseEntrypoint: runtime.phaseEntrypoint ?? phaseEntry,
 		plannerGuidance: invocationGuidance(input),

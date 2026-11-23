@@ -302,6 +302,7 @@ export async function runBuildWorkflow(
 			permissionContext: factory ? undefined : ctx,
 			factoryEntrypoint: factory?.phaseEntrypoint,
 			factoryProfiles: factory?.agentProfiles,
+			factoryPhaseExecutor: factory?.phaseExecutor,
 			permissionWorkflow: "B",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
@@ -398,7 +399,7 @@ export async function runBuildWorkflow(
 
 			const results: QualityRun[] = [];
 			for (const name of qualityConfig.required) {
-				const result = await runQualityCommand(
+				const result = await (factory?.qualityExecutor ?? runQualityCommand)(
 					cwd,
 					name,
 					qualityConfig.commands[name],

@@ -14,7 +14,10 @@ import { runRepoJob } from "./worker.js";
 const tools = new Set(["read", "write", "edit", "grep", "find", "ls", "bash"]);
 
 export default function factoryWorker(pi: ExtensionAPI): void {
-	if (process.argv[2] === "--factory-phase") {
+	if (
+		process.argv[2] === "--factory-phase" ||
+		process.argv[2] === "--factory-hosted-phase"
+	) {
 		const allow: unknown = JSON.parse(
 			process.env.EREGION_FACTORY_PHASE_TOOLS ?? "[]",
 		);
@@ -153,6 +156,10 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 			ctx,
 			version,
 			attemptDir: "/factory-job",
+			launcherSocket:
+				typeof envelope.launcherSocket === "string"
+					? envelope.launcherSocket
+					: undefined,
 		});
 		const temporary = "/factory-job/result.tmp";
 		writeFileSync(

@@ -358,6 +358,8 @@ export interface FactoryWorkflowInvocation {
 	reviewerCandidate?: () => ReviewerCandidate;
 	/** Trusted runtime entry point, never read from an invocation file. */
 	phaseEntrypoint: string;
+	phaseExecutor?: import("../one-for-all/subagent.js").FactoryPhaseExecutor;
+	qualityExecutor?: typeof import("../one-for-all/quality.js").runQualityCommand;
 	plannerGuidance?: string;
 	agentProfiles?: import("./agent-catalog.js").PinnedWorkflowProfiles;
 }
@@ -396,6 +398,23 @@ export type WorkerOutcome =
 			};
 			preview: DesignPreview;
 	  };
+export interface HostedPhaseIdentity {
+	key: RepoRunKey;
+	runId: string;
+	attempt: number;
+	phaseId: string;
+	role: import("./agent-catalog.js").WorkerAgentId | "quality";
+	profileRevision: number;
+	budgetRevision: number;
+	policyRevision: number;
+}
+export interface HostedPhaseLease extends HostedPhaseIdentity {
+	id: string;
+	state: "reserved" | "running" | "fenced" | "finished";
+	process?: ProcessIdentity;
+	containerId?: string;
+}
+
 export interface JobLease {
 	key: RepoRunKey;
 	runId: RunId;
