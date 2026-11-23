@@ -9,13 +9,14 @@ import {
 import { isReviewerCommitCommand } from "../global/plan-only.js";
 import type { WorkerInvocation } from "./contracts.js";
 import { readBoundedJson, record } from "./files.js";
-import { runRepoJob } from "./worker.js";
+import { runRepoJob, workerCheckpointDigest } from "./worker.js";
 
 const tools = new Set(["read", "write", "edit", "grep", "find", "ls", "bash"]);
 
 export default function factoryWorker(pi: ExtensionAPI): void {
 	if (
 		process.argv[2] === "--factory-phase" ||
+		process.argv[2] === "--factory-image-phase" ||
 		process.argv[2] === "--factory-hosted-phase"
 	) {
 		const allow: unknown = JSON.parse(
@@ -53,12 +54,14 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 						"Get-Docs may write only relative paths in its assigned library directory",
 					);
 				const designPath = process.env.EREGION_FACTORY_DESIGN_PATH;
-				if (
+				const designWrite =
 					designPath &&
-					(event.toolName === "bash" ||
-						((event.toolName === "write" || event.toolName === "edit") &&
-							(typeof path !== "string" ||
-								resolve(ctx.cwd, path) !== designPath)))
+					(event.toolName === "write" || event.toolName === "edit");
+				if (
+					(designPath && event.toolName === "bash") ||
+					(designWrite &&
+						(typeof path !== "string" ||
+							(path !== designPath && `${ctx.cwd}/${path}` !== designPath)))
 				)
 					throw new Error("Designer may write only the isolated preview");
 				const branch = process.env.EREGION_FACTORY_REVIEW_BRANCH;
@@ -143,7 +146,7 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 							const stat = lstatSync(candidate);
 							if (
 								stat.isSymbolicLink() ||
-								(docsWrite &&
+								((docsWrite || designWrite) &&
 									candidate === target &&
 									(!stat.isFile() || stat.nlink !== 1))
 							)
@@ -193,9 +196,19 @@ export default function factoryWorker(pi: ExtensionAPI): void {
 					: undefined,
 		});
 		const temporary = "/factory-job/result.tmp";
+		const checkpointDigest =
+			envelope.launcherSocket && outcome.status === "paused"
+				? workerCheckpointDigest(input, outcome)
+				: undefined;
 		writeFileSync(
 			temporary,
-			JSON.stringify({ key: input.key, runId: input.runId, version, outcome }),
+			JSON.stringify({
+				key: input.key,
+				runId: input.runId,
+				version,
+				outcome,
+				checkpointDigest,
+			}),
 			{ flag: "wx", mode: 0o600, flush: true },
 		);
 		renameSync(temporary, "/factory-job/result.json");

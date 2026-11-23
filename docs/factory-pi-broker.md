@@ -1,12 +1,11 @@
 # Factory Pi broker
 
-**Current scope:** Pi-backed management turns and opt-in hosted Builder and
-Get-Docs roles for chartered `b` (just-build) jobs. Without a hosted selection,
-Factory workers still use their owner-installed offline image model. Hosted
-planning, design, review, testing and clarification resume are not supported.
-Other workflows retain their independently pinned offline profiles. An existing
-hosted pin never falls back to an image model.
-The public-web tool, general worker network, and network grants are not enabled.
+**Current scope:** Pi-backed management and opt-in hosted models for chartered
+Factory coding roles: Builder, Planner, Tester, Reviewer, Designer, and Get-Docs.
+A job without a hosted selection still uses the original offline image workflow.
+Mixed jobs run each unselected role in a separate offline image-model container.
+An existing hosted pin never falls back to another model. The public-web tool,
+general worker network, and network grants are not enabled.
 
 ## Trust boundary
 
@@ -31,11 +30,12 @@ and cancels provider I/O on disconnect or revocation. It returns only enumerated
 errors; raw provider diagnostics, headers and credentials do not cross the socket.
 Inventory does not refresh OAuth or invoke a model.
 
-The coordinator gives the offline controller only its launcher socket. The
-Builder and Get-Docs each receive only their own phase model socket; neither
-socket is mounted in
-the separate container that runs the enrolled quality commands. The bridge
-holds its broker capability only in memory. Before start, the coordinator
+The coordinator gives the verified offline controller only its launcher socket.
+Each hosted role receives only its own phase model socket. Other roles,
+pinned quality commands, and integration recipes cannot see either socket.
+A role's transcript is mounted separately from the worktree, not shared with
+other roles, and removed after terminal settlement. The bridge holds its broker
+capability only in memory. Before start, the coordinator
 inspects the pinned Podman image, effective command, environment, mounts,
 resources, and isolation. Containers retain a read-only root filesystem, no
 capabilities, and `--network=none`.
@@ -135,15 +135,18 @@ Hosted phase leases use schema 27. Back up before migration and follow the
 local pilot rollback procedure; do not overwrite newer task state with a stale
 database just to switch models.
 
-## Hosted Builder (disposable first)
+## Hosted workers (disposable first)
 
 1. Enroll a disposable repository with a charter that permits `b` and a pinned
    quality profile. Use a trusted, locally installed worker image containing
    the Factory worker entrypoint, packaged agents, skills and dependencies at
    `/opt/eregion`. Pin its full image ID. Only mark a compatible image with
    `org.eregion.factory-profile-protocol=1` and
-   `org.eregion.factory-hosted-phase-protocol=1`. The acceptance fixture image
-   is not a production coding image.
+   `org.eregion.factory-hosted-phase-protocol=2`. Protocol 2 adds multi-role
+   launches, private role sessions, and verified pause/resume. Drain any hosted
+   protocol-1 work on its matching release before upgrading; protocol-1 images
+   are not admitted for hosted work on this release. The acceptance fixture
+   image is not a production coding image.
 2. After configuring the separate broker login and allowlist, choose the
    project in the authenticated **Agents** page. Select a model for Project
    Manager to handle queue triage, if not already set. In **Builder → Select
@@ -151,12 +154,12 @@ database just to switch models.
    for turns, phase duration, input tokens, output tokens and concurrency.
    Add a reported-cost ceiling for a priced model. Hosted coding uses a
    dedicated Pi-stored credential; `pi-config` is not accepted for hosted turns.
-   Optionally enroll **Retrieve documentation** with its own model and budget.
-   This needs a worker image built with Get-Docs support. The coordinator allows
-   up to three documentation handoffs per Builder step, only after an exact
-   Builder request. Get-Docs has no shell or public-web tool and may write only
-   under the requested `docs/<library>/` directory. An unenrolled Get-Docs
-   request from a hosted Builder fails closed.
+   Other chartered roles can be selected independently. The controller keeps
+   Builder and Tester authoring serial in mixed or hosted jobs so phases do not
+   share a live worktree with each other. The coordinator allows up to three
+   Get-Docs handoffs per Planner or Builder step, only after an exact request.
+   Get-Docs reads checked-in sources, has no shell or web tool, and may write
+   only under the requested `docs/<library>/` directory.
 3. `doctor` or the Agents page checks readiness without inference. Selection
    changes affect new attempts; they do not replace an existing model pin.
    Turns are serialized even if a higher concurrency ceiling is entered.
@@ -167,9 +170,12 @@ database just to switch models.
    terms, billing tiers and token accounting must be checked independently.
 4. Provider calls send the phase prompt, permitted tool definitions, and tool
    results to the selected provider. Inspect what repository data may be
-   disclosed before enrollment. The worktree holds the ordinary private Pi
-   session/checkpoint needed for repair, not the broker's auth or session data.
-   Do not publish those workflow files or include them in production artifacts.
+   disclosed before enrollment. Planner and Designer pauses persist the exact
+   checkpoint with a digest in the controller-owned result. A matching answer
+   or design decision resumes with a new attempt and fresh authority; a
+   modified checkout checkpoint or preview does not resume. The worktree
+   retains workflow state, not the broker's auth or session data. Do not
+   publish workflow files or include them in production artifacts.
 5. After the fake-provider acceptance passes, get separate explicit operator
    approval before any real-provider call, including management triage. Submit
    one bounded disposable request with `factory submit --project PROJECT
@@ -177,8 +183,8 @@ database just to switch models.
    quality outcome before enrolling real projects or enabling unattended use.
 
 Use **Revoke hosted model and stop affected jobs** to invalidate old hosted
-pins. If both just-build roles are enrolled, revoke Get-Docs as well as Builder
-before returning new jobs to the offline image. An active revocation reports fencing
+pins. Remove all hosted selections for a workflow to return new jobs to the
+original image-only path. An active revocation reports fencing
 until exit is verified. Cancellation, service stop and broker loss close phase
 authority; a restart does not reopen old capabilities or replay a phase. Keep the
 worktree and checkpoint when a job is blocked. An unknown or removed container
@@ -189,7 +195,7 @@ coordinator account and do not delete its records to free capacity.
 
 ```sh
 bun test tests/factory-pi-{provider,broker,settings,network-acceptance}.test.ts tests/factory-empty-setup.test.ts tests/factory-network-fetch.test.ts
-EREGION_HOSTED_PHASE_PODMAN=1 bun test tests/factory-hosted-worker-acceptance.test.ts
+EREGION_TEST_DISTINCT_BROKER_UID=1 EREGION_HOSTED_PHASE_PODMAN=1 bun test tests/factory-hosted-worker-acceptance.test.ts
 EREGION_TEST_DISTINCT_BROKER_UID=1 bun test tests/factory-pi-broker.test.ts -t 'standalone broker'
 EREGION_FACTORY_DOCS_NETNS_TEST=1 bun test tests/factory-network-disposable.test.ts
 ```
@@ -197,14 +203,15 @@ EREGION_FACTORY_DOCS_NETNS_TEST=1 bun test tests/factory-network-disposable.test
 The hosted acceptance test requires rootless Podman, Worktrunk and a locally
 available `docker.io/library/node:22-bookworm` base image (or
 `EREGION_TEST_NODE_IMAGE`). It resolves the local image ID, builds without
-pulling or using network, and runs a queued edit with a separate Get-Docs phase,
-pinned offline quality check, trusted integration recipe, review packet, active
-revocation, and crash recovery without replay against a fake broker. The queued
-fixture uses the same test UID for broker and coordinator. The distinct-UID
-broker check uses rootless Podman subordinate IDs and `setpriv` to exercise
-hosted streaming and fake credential rotation across the service socket without
-letting its client read the broker's private login file. This is not a service
-installation or an end-to-end test under two production account identities.
+pulling or using network, and exercises a queued edit with Get-Docs, independent
+planning and testing after clarification, design sign-off, a mixed offline
+Planner and hosted Reviewer, offline quality, review packets, active revocation,
+and coordinator crash recovery without replay. With the distinct-UID flag,
+rootless Podman subordinate IDs and `setpriv` put the disposable fake broker
+under a different Linux UID from the coordinator. The standalone broker check
+also exercises native authenticated streaming and credential rotation with the
+actual broker entrypoint. Neither test installs a production service or contacts
+a real provider.
 
 The network namespace test requires Linux user namespaces, `ip`, `nsenter`, `unshare`,
 `nft` and `openssl`. It creates two disposable namespaces linked only to one

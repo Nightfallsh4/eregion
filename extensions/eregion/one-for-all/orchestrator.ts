@@ -619,6 +619,7 @@ export async function runWorkflow(
 			permissionContext: factory ? undefined : ctx,
 			factoryEntrypoint: factory?.phaseEntrypoint,
 			factoryProfiles: factory?.agentProfiles,
+			factoryPhaseExecutor: factory?.phaseExecutor,
 			permissionWorkflow: useDesignReview ? "DPBT" : "PBT",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
@@ -666,7 +667,7 @@ export async function runWorkflow(
 
 				const results: QualityRun[] = [];
 				for (const name of qualityConfig.required) {
-					const result = await runQualityCommand(
+					const result = await (factory?.qualityExecutor ?? runQualityCommand)(
 						cwd,
 						name,
 						qualityConfig.commands[name],
@@ -790,6 +791,7 @@ export async function runWorkflow(
 				validateVerificationHandoff(handoff);
 				return handoff;
 			} catch (verificationError) {
+				if (factory?.phaseExecutor) throw verificationError;
 				const recovered = await readLatestAssistantText(
 					path.join(runDir, "test.jsonl"),
 				);
@@ -840,7 +842,11 @@ export async function runWorkflow(
 						cwd,
 						agentPath: projectAgentPath(
 							cwd,
-							planInteractive ? "planner-interactive.md" : "planner-simple.md",
+							planInteractive ||
+								(factory?.phaseExecutor &&
+									factory.agentProfiles?.profiles["planner-interactive"])
+								? "planner-interactive.md"
+								: "planner-simple.md",
 						),
 						model: modelFor("planner"),
 						task: withFactoryPlannerGuidance(
@@ -857,6 +863,7 @@ export async function runWorkflow(
 				runGetDocs,
 				runDir,
 				workflowPrefix,
+				offline: Boolean(factory?.phaseExecutor),
 				persist: () => saveState(cwd, state, pi),
 				update: (output) => updateUI(ctx, state, output),
 			});
@@ -882,6 +889,7 @@ export async function runWorkflow(
 				runGetDocs,
 				runDir,
 				workflowPrefix,
+				offline: Boolean(factory?.phaseExecutor),
 				persist: () => saveState(cwd, state, pi),
 				update: (output) => updateUI(ctx, state, output),
 			});
@@ -1233,10 +1241,16 @@ export async function runWorkflow(
 						(state.design?.approvedAt
 							? `\n\nApproved design reference: ${state.design.decisionPath}\nTest the approved user-facing behavior; the preview itself is not application code.`
 							: "");
-					const parallelResults = await Promise.allSettled([
-						runBuilderWithGetDocs(buildTask, `build-${state.iteration}`),
-						authorTests(authorTask, `test-authoring-${state.iteration}`),
-					]);
+					const build = () =>
+						runBuilderWithGetDocs(buildTask, `build-${state.iteration}`);
+					const author = () =>
+						authorTests(authorTask, `test-authoring-${state.iteration}`);
+					const parallelResults = factory?.phaseExecutor
+						? await Promise.allSettled([
+								Promise.resolve(await build()),
+								author(),
+							])
+						: await Promise.allSettled([build(), author()]);
 					const buildOutcome = parallelResults[0];
 					const authorOutcome = parallelResults[1];
 					if (buildOutcome.status === "rejected")

@@ -66,14 +66,16 @@ const extension = fileURLToPath(
 );
 const hosted = process.argv[2] === "--factory-hosted-phase";
 const controller = process.argv[2] === "--factory-controller";
-const phase = hosted || process.argv[2] === "--factory-phase";
+const imagePhase = process.argv[2] === "--factory-image-phase";
+const isolatedPhase = hosted || imagePhase;
+const phase = isolatedPhase || process.argv[2] === "--factory-phase";
 const settingsManager = SettingsManager.inMemory({
 	packages: [],
 	...(hosted
 		? { retry: { enabled: false }, compaction: { enabled: false } }
 		: {}),
 });
-const readHosted = async () => {
+const readIsolated = async () => {
 	const { createJiti } = await import("jiti");
 	const importer = createJiti(import.meta.url, { fsCache: false });
 	const { createFactoryPhaseProvider, validateHostedPhaseEnvelope } =
@@ -84,7 +86,9 @@ const readHosted = async () => {
 	const { readBoundedJson } = await importer.import("./files.ts");
 	const args = validateHostedPhaseEnvelope(
 		readBoundedJson("/factory-phase/input.json", 256 * 1024),
+		hosted,
 	);
+	if (!hosted) return { args };
 	const authStorage = AuthStorage.inMemory();
 	const modelRegistry = ModelRegistry.inMemory(authStorage);
 	modelRegistry.registerProvider(
@@ -98,8 +102,8 @@ const readHosted = async () => {
 	if (!model) throw new Error("Pinned phase model is unavailable");
 	return { args, modelRegistry, authStorage, model };
 };
-const hostedSession = hosted
-	? await readHosted()
+const hostedSession = isolatedPhase
+	? await readIsolated()
 	: controller
 		? (() => {
 				const authStorage = AuthStorage.inMemory();
@@ -133,8 +137,31 @@ function phaseGuidance() {
 	)
 		throw new Error("Unrecognised worker tool");
 	process.env.EREGION_FACTORY_PHASE_TOOLS = JSON.stringify(args.tools);
-	if (hosted && args.docsDirectory)
+	if (isolatedPhase && args.docsDirectory)
 		process.env.EREGION_FACTORY_DOCS_DIRECTORY = join(cwd, args.docsDirectory);
+	if (isolatedPhase && args.role === "designer")
+		process.env.EREGION_FACTORY_DESIGN_PATH = join(
+			dirname(args.sessionPath),
+			"design-preview",
+			"index.html",
+		);
+	if (isolatedPhase && args.review)
+		Object.assign(process.env, {
+			GIT_DIR: "/factory-job/review-git",
+			GIT_WORK_TREE: cwd,
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_TERMINAL_PROMPT: "0",
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: "core.hooksPath",
+			GIT_CONFIG_VALUE_0: "/dev/null",
+			GIT_AUTHOR_NAME: "Eregion Reviewer",
+			GIT_COMMITTER_NAME: "Eregion Reviewer",
+			GIT_AUTHOR_EMAIL: "reviewer@eregion.invalid",
+			GIT_COMMITTER_EMAIL: "reviewer@eregion.invalid",
+			EREGION_FACTORY_REVIEW_BRANCH: args.review.branch,
+			EREGION_FACTORY_REVIEW_BASE: args.review.base,
+			EREGION_REVIEWER_COMMIT_EXCEPTION: "1",
+		});
 	const resources = args.resources;
 	if (!resources) return [readFileSync(args.agentPath, "utf8")];
 	if (
@@ -174,18 +201,17 @@ if (phase) {
 		realpathSync(dirname(args.sessionPath)) !== dirname(args.sessionPath)
 	)
 		throw new Error("Unsafe factory session paths");
+	const sessionPath = isolatedPhase
+		? "/factory-session/session.jsonl"
+		: args.sessionPath;
 	try {
-		const stat = lstatSync(args.sessionPath);
+		const stat = lstatSync(sessionPath);
 		if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16 * 1024 * 1024)
 			throw new Error("Unsafe session file");
 	} catch (error) {
 		if (error.code !== "ENOENT") throw error;
 	}
-	sessionManager = SessionManager.open(
-		args.sessionPath,
-		dirname(args.sessionPath),
-		cwd,
-	);
+	sessionManager = SessionManager.open(sessionPath, dirname(sessionPath), cwd);
 }
 const loader = new DefaultResourceLoader({
 	cwd,
@@ -207,7 +233,7 @@ async function runPi() {
 		settingsManager,
 		resourceLoader: loader,
 		sessionManager,
-		...(hostedSession
+		...(hostedSession?.modelRegistry
 			? {
 					authStorage: hostedSession.authStorage,
 					modelRegistry: hostedSession.modelRegistry,
@@ -232,11 +258,16 @@ async function runPi() {
 		});
 		if (extensionFailed) throw new Error("Factory extension failed");
 		if (phase) {
-			const slash = args.model.indexOf("/");
-			const model = session.modelRegistry.find(
-				args.model.slice(0, slash),
-				args.model.slice(slash + 1),
-			);
+			const slash = args.model?.indexOf("/") ?? -1;
+			const model =
+				slash > 0
+					? session.modelRegistry.find(
+							args.model.slice(0, slash),
+							args.model.slice(slash + 1),
+						)
+					: imagePhase
+						? session.modelRegistry.getAvailable()[0]
+						: undefined;
 			if (!model || !session.modelRegistry.hasConfiguredAuth(model))
 				throw new Error("Pinned phase model is unavailable");
 			await session.setModel(model);
@@ -255,7 +286,7 @@ async function runPi() {
 				},
 			};
 			const unsubscribe = session.subscribe((event) => {
-				if (hosted) {
+				if (isolatedPhase) {
 					const message =
 						event.type === "message_end" ? event.message : undefined;
 					if (message?.role !== "assistant") return;
@@ -291,7 +322,7 @@ async function runPi() {
 					["aborted", "error"].includes(last.stopReason)
 				)
 					process.exitCode = 1;
-				if (hosted) {
+				if (isolatedPhase) {
 					result.exitCode = process.exitCode || 0;
 					writeFileSync("/factory-phase/result.json", JSON.stringify(result), {
 						flag: "wx",
@@ -311,7 +342,7 @@ async function runPi() {
 // Start it only in the outer worker; nested sessions use its loopback API.
 const modelServicePath = join(agentDir, "local-model.mjs");
 const modelService =
-	!phase && !controller && existsSync(modelServicePath)
+	(!phase || imagePhase) && !controller && existsSync(modelServicePath)
 		? await import(modelServicePath)
 		: undefined;
 if (

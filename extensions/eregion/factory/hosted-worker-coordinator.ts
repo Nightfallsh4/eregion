@@ -24,6 +24,7 @@ import type { PiBlocker } from "./pi-broker-protocol.js";
 import type { JobLease, WorkerInvocation } from "./contracts.js";
 import { readBoundedJson, record } from "./files.js";
 import { launchBrokeredPhase } from "./hosted-phase-runtime.js";
+import { createHostedWorkflowGraph } from "./hosted-workflow-graph.js";
 import {
 	createFactoryPhaseLauncher,
 	startFactoryPhaseLauncherSocket,
@@ -57,23 +58,27 @@ export async function prepareHostedWorkerController(options: {
 	const { store, job, input, sandbox, broker, installationId } = options;
 	const pinned = input.options.agentProfiles;
 	const builder = pinned?.profiles.builder;
+	const profile = builder?.hosted
+		? builder
+		: Object.values(pinned?.profiles ?? {}).find((profile) => profile.hosted);
+	const budget = profile?.hosted;
 	if (
-		input.options.workflow !== "b" ||
-		pinned?.workflow !== "b" ||
-		!builder?.hosted ||
-		Object.values(pinned.profiles).some(
-			(profile) =>
-				profile.agentId !== "builder" &&
-				profile.agentId !== "get-docs" &&
-				profile.hosted,
-		)
+		!pinned ||
+		pinned.workflow !== input.options.workflow ||
+		!profile ||
+		!budget
 	)
 		throw new Error(
 			"Hosted workflow is not supported by the isolated controller",
 		);
-	const profile = builder;
+	const graph =
+		pinned.workflow === "b" ? undefined : createHostedWorkflowGraph(input);
 	const docsProfile = pinned.profiles["get-docs"];
-	const budget = builder.hosted;
+	const qualityRevisions = {
+		profileRevision: profile.revision,
+		budgetRevision: budget.budgetRevision,
+		policyRevision: profile.policyVersion,
+	};
 	const quality = input.options.qualityProfile;
 	const authority = () => {
 		const row = store.getJob(job.key);
@@ -99,8 +104,8 @@ export async function prepareHostedWorkerController(options: {
 		if (stage !== "phase" || stopped || !authority()) return;
 		const phase = cycle === 0 ? "build-1" : `build-quality-repair-${cycle}`;
 		const role = pendingDocs ? "get-docs" : "builder";
-		const pinnedProfile = pendingDocs ? docsProfile : profile;
-		if (!pinnedProfile?.hosted) return;
+		const pinnedProfile = pendingDocs ? docsProfile : builder;
+		if (!pinnedProfile) return;
 		return {
 			runId: job.runId,
 			phaseId: pendingDocs
@@ -122,9 +127,24 @@ export async function prepareHostedWorkerController(options: {
 	const launcher = createFactoryPhaseLauncher({
 		store,
 		job,
-		expected,
-		expectedTask: () => nextTask,
-		finished: (result) => {
+		isolatedImagePhases: true,
+		leasePhaseId: graph?.phaseId,
+		expected: (request) =>
+			graph
+				? !stopped &&
+					!blocked &&
+					!qualityBusy &&
+					qualityIndex === 0 &&
+					authority()
+					? graph.expected(request)
+					: undefined
+				: expected(),
+		expectedTask: graph?.expectedTask ?? (() => nextTask),
+		finished: (result, request) => {
+			if (graph) {
+				graph.finished(result, request);
+				return;
+			}
 			if (blocked || !authority() || result.exitCode !== 0) {
 				stage = "done";
 				return;
@@ -140,7 +160,7 @@ export async function prepareHostedWorkerController(options: {
 			const docs = parseGetDocsRequest(result.output, "build");
 			if (docs) {
 				if (
-					!docsProfile?.hosted ||
+					!docsProfile ||
 					docsRound >= MAX_FACTORY_DOCS_ROUNDS ||
 					normaliseLibraryName(docs.library).length > 120
 				) {
@@ -151,20 +171,24 @@ export async function prepareHostedWorkerController(options: {
 				}
 				pendingDocs = docs;
 				docsRound++;
-				nextTask = buildGetDocsTask(docs);
+				nextTask = buildGetDocsTask(docs, true);
 				return;
 			}
 			stage = parseHandoff(result.output, "build", 1) ? "quality" : "done";
 		},
-		async launch(lease, task, signal) {
-			const phase = expected();
+		async launch(lease, task, signal, request) {
+			const phase = graph ? graph.expected(request) : expected();
 			if (!phase) throw new Error("Hosted phase authority changed");
 			return launchBrokeredPhase({
 				lease,
-				request: { ...phase, task },
-				docsDirectory: pendingDocs
-					? `docs/${normaliseLibraryName(pendingDocs.library)}`
-					: undefined,
+				request: { ...phase, phaseId: lease.phaseId, task },
+				docsDirectory:
+					phase.role === "get-docs"
+						? (graph?.docsDirectory() ??
+							(pendingDocs &&
+								`docs/${normaliseLibraryName(pendingDocs.library)}`))
+						: undefined,
+				reviewAttempt: phase.role === "reviewer" ? job.version : undefined,
 				signal,
 				workspace: input.workspace,
 				broker,
@@ -190,7 +214,7 @@ export async function prepareHostedWorkerController(options: {
 			!authority() ||
 			signal.aborted ||
 			qualityBusy ||
-			stage !== "quality" ||
+			(graph ? !graph.canRunQuality() || cycle >= 256 : stage !== "quality") ||
 			quality.required[qualityIndex] !== name ||
 			!Object.hasOwn(quality.commands, name)
 		)
@@ -202,9 +226,7 @@ export async function prepareHostedWorkerController(options: {
 				attempt: job.version,
 				phaseId: `quality-${cycle}-${qualityIndex}`,
 				role: "quality",
-				profileRevision: profile.revision,
-				budgetRevision: budget.budgetRevision,
-				policyRevision: profile.policyVersion,
+				...qualityRevisions,
 			},
 			{ requireNew: true },
 		);
@@ -268,7 +290,13 @@ export async function prepareHostedWorkerController(options: {
 			if (++qualityIndex === quality.required.length) {
 				const failed = results.filter((result) => result.exitCode !== 0);
 				verified = failed.length === 0;
-				if (verified || cycle >= MAX_LINT_REPAIR_ATTEMPTS) stage = "done";
+				if (graph) {
+					graph.qualityFinished(verified);
+					cycle++;
+					qualityIndex = 0;
+					results = [];
+				} else if (verified || cycle >= MAX_LINT_REPAIR_ATTEMPTS)
+					stage = "done";
 				else {
 					stage = "phase";
 					docsRound = 0;
@@ -304,7 +332,7 @@ export async function prepareHostedWorkerController(options: {
 		return {
 			start: () =>
 				sandbox.launchController(input.workspace, input, job, directory),
-			verified: () => verified,
+			verified: () => (graph ? graph.verified() : verified),
 			blocker: () => blocked,
 			async stop() {
 				if (stopped) return;

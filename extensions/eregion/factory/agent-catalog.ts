@@ -235,15 +235,8 @@ export class FactoryAgentCatalog {
 		return Boolean(
 			this.opt.hostedExecution &&
 				this.opt.profileProtocol === AGENT_PROFILE_PROTOCOL &&
-				this.#hostedJustBuildRole(agentId, scope),
-		);
-	}
-	#hostedJustBuildRole(agentId: string, scope: string): boolean {
-		return Boolean(
-			this.opt.registry.project(scope)?.workflows.includes("b") &&
-				(agentId === "builder" ||
-					(agentId === "get-docs" &&
-						this.resolveAgentProfile({ agentId: "builder", scope }).hosted)),
+				isWorker(agentId) &&
+				this.#workerRoles(scope).has(agentId),
 		);
 	}
 	nextHostedBudgetRevision(agentId: string, scope: string): number {
@@ -406,10 +399,6 @@ export class FactoryAgentCatalog {
 			throw new Error(
 				"Only the operator may select a hosted worker model in scope",
 			);
-		if (!this.#hostedJustBuildRole(agentId, scope))
-			throw new Error(
-				"Hosted selection requires just-build; Get-Docs also requires a hosted Builder",
-			);
 		if (!/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId))
 			throw new Error("Invalid model selection submission ID");
 		const key = profileKey(agentId, scope);
@@ -452,8 +441,6 @@ export class FactoryAgentCatalog {
 		return this.opt.store.settingsTransaction(() => {
 			const duplicate = prior();
 			if (duplicate) return duplicate;
-			if (!this.#hostedJustBuildRole(agentId, scope))
-				throw new Error("Hosted Builder selection changed");
 			const current = this.resolveAgentProfile({ agentId, scope });
 			if (current.revision !== expectedRevision)
 				throw new Error("Stale agent profile revision");
@@ -706,10 +693,7 @@ export class FactoryAgentCatalog {
 		if (input.revision !== undefined && input.revision !== 1 && !row)
 			throw new Error("Unknown profile revision");
 		const patch = row?.body;
-		const hosted =
-			input.workflow === undefined || input.workflow === "b"
-				? patch?.hosted
-				: undefined;
+		const hosted = patch?.hosted;
 		const model = hosted?.model ?? patch?.model ?? defaultModel;
 		const systemPrompt = worker
 			? (patch?.systemPrompt ?? asset(`agents/${id}.md`))
@@ -875,6 +859,7 @@ export class FactoryAgentCatalog {
 	isCurrentAuthority(
 		scope: string,
 		pinned: PinnedWorkflowProfiles | undefined,
+		options?: { ignoreHostedAvailability?: boolean },
 	): boolean {
 		const roles = this.#workerRoles(scope);
 		if (!pinned) {
@@ -901,11 +886,9 @@ export class FactoryAgentCatalog {
 		return Object.values(pinned.profiles).every(
 			(profile) =>
 				(!profile.hosted ||
-					(this.opt.hostedExecution &&
-						pinned.workflow === "b" &&
-						(profile.agentId === "builder" ||
-							(profile.agentId === "get-docs" &&
-								pinned.profiles.builder?.hosted)) &&
+					((options?.ignoreHostedAvailability || this.opt.hostedExecution) &&
+						isWorker(profile.agentId) &&
+						factoryRoles(pinned.workflow).includes(profile.agentId) &&
 						profile.revision >
 							(this.opt.store.agentRevision<ProfilePatch>(
 								"profile",

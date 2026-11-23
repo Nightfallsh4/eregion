@@ -18,15 +18,19 @@ const phaseRoles = [
 	"get-docs",
 ];
 const phaseTools = ["read", "write", "edit", "bash", "grep", "find", "ls"];
-export function validateHostedPhaseEnvelope(value: unknown) {
+export function validateHostedPhaseEnvelope(value: unknown, hosted = true) {
 	const row = piRecord(value);
-	const binding = validatePiBinding(row.binding);
+	const binding = hosted ? validatePiBinding(row.binding) : undefined;
+	const role = row.role ?? binding?.agentId;
 	const resources = piRecord(row.resources);
+	const review = row.review === undefined ? undefined : piRecord(row.review);
 	if (
 		Object.keys(row).some(
 			(key) =>
 				![
 					"hosted",
+					"role",
+					"review",
 					"bridgeSocket",
 					"docsDirectory",
 					"binding",
@@ -38,17 +42,34 @@ export function validateHostedPhaseEnvelope(value: unknown) {
 					"model",
 				].includes(key),
 		) ||
-		row.hosted !== true ||
-		row.bridgeSocket !== PHASE_BRIDGE_SOCKET ||
-		!binding.budgetRevision ||
-		!binding.profileRevision ||
-		!phaseRoles.includes(binding.agentId) ||
-		(binding.agentId === "get-docs"
+		row.hosted !== hosted ||
+		(hosted
+			? row.bridgeSocket !== PHASE_BRIDGE_SOCKET
+			: row.bridgeSocket !== undefined || row.binding !== undefined) ||
+		(binding &&
+			(!binding.budgetRevision ||
+				!binding.profileRevision ||
+				role !== binding.agentId)) ||
+		typeof role !== "string" ||
+		!phaseRoles.includes(role) ||
+		(role === "reviewer"
+			? !review ||
+				Object.keys(review).length !== 2 ||
+				typeof review.branch !== "string" ||
+				!/^factory\/[a-zA-Z0-9_-]+$/.test(review.branch) ||
+				typeof review.base !== "string" ||
+				!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(review.base)
+			: review !== undefined) ||
+		(role === "get-docs"
 			? typeof row.docsDirectory !== "string" ||
 				!/^docs\/[a-z0-9-]{1,120}$/.test(row.docsDirectory)
 			: row.docsDirectory !== undefined) ||
-		row.agentPath !== `/opt/eregion/agents/${binding.agentId}.md` ||
-		row.model !== `${binding.provider}/${binding.model}` ||
+		row.agentPath !== `/opt/eregion/agents/${role}.md` ||
+		(binding
+			? row.model !== `${binding.provider}/${binding.model}`
+			: row.model !== undefined &&
+				(typeof row.model !== "string" ||
+					!/^[^\s/]+\/[^\s]+$/.test(row.model))) ||
 		typeof row.sessionPath !== "string" ||
 		typeof row.task !== "string" ||
 		!row.task.trim() ||
@@ -77,7 +98,13 @@ export function validateHostedPhaseEnvelope(value: unknown) {
 		})
 	)
 		throw new PiBrokerError("invalid-request");
-	return { ...row, binding, bridgeSocket: PHASE_BRIDGE_SOCKET };
+	return {
+		...row,
+		role,
+		binding,
+		review,
+		bridgeSocket: hosted ? PHASE_BRIDGE_SOCKET : undefined,
+	};
 }
 
 /** Installs one model in the isolated phase's in-memory registry. */

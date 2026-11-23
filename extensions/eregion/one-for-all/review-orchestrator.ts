@@ -96,6 +96,7 @@ async function runRequiredQuality(
 	stage: "review" | "final-review",
 	iteration: number,
 	activity?: FactoryWorkflowInvocation["activity"],
+	qualityExecutor = runQualityCommand,
 ): Promise<void> {
 	const failures: string[] = [];
 	activity?.({
@@ -106,7 +107,7 @@ async function runRequiredQuality(
 		message: "",
 	});
 	for (const name of config.required) {
-		const result = await runQualityCommand(
+		const result = await qualityExecutor(
 			cwd,
 			name,
 			config.commands[name],
@@ -314,6 +315,7 @@ export async function runReviewWorkflow(
 		permissionContext: factory ? undefined : ctx,
 		factoryEntrypoint: factory?.phaseEntrypoint,
 		factoryProfiles: factory?.agentProfiles,
+		factoryPhaseExecutor: factory?.phaseExecutor,
 		permissionWorkflow: useDesignReview ? "DPBR" : "PBR",
 		activityLogPath: state.activityLogPath!,
 		onProgress: (event: ProgressEvent) => {
@@ -359,6 +361,7 @@ export async function runReviewWorkflow(
 			runGetDocs,
 			runDir,
 			workflowPrefix: useDesignReview ? "dpbr" : "pbr",
+			offline: Boolean(factory?.phaseExecutor),
 			persist: () => saveState(cwd, state, pi),
 			update: (output) => updateUI(ctx, state, output),
 		});
@@ -382,6 +385,7 @@ export async function runReviewWorkflow(
 			runGetDocs,
 			runDir,
 			workflowPrefix,
+			offline: Boolean(factory?.phaseExecutor),
 			persist: () => saveState(cwd, state, pi),
 			update: (output) => updateUI(ctx, state, output),
 		});
@@ -483,7 +487,9 @@ export async function runReviewWorkflow(
 				factoryReviewerEnv: candidate && {
 					...candidate.env,
 					EREGION_FACTORY_REVIEW_QUALITY: JSON.stringify(
-						config.required.map((name) => config.commands[name]),
+						factory?.phaseExecutor
+							? []
+							: config.required.map((name) => config.commands[name]),
 					),
 				},
 				model: agentModels.reviewer,
@@ -497,11 +503,16 @@ export async function runReviewWorkflow(
 							config.required.map((name) => [name, config.commands[name]]),
 						),
 						priorIssues,
-						{ claudeReadOnly: claudeReviewer },
+						{
+							claudeReadOnly: claudeReviewer,
+							isolatedQuality: Boolean(factory?.phaseExecutor),
+						},
 					) +
-					(factory
-						? '\n\nFactory Reviewer shell is limited to the exact required quality commands, basic read-only Git inspection, and one final `git add -- <explicit relative files> && git commit -m "review: approve change"` on the assigned local branch. Use read/grep/find/ls tools for file inspection.'
-						: ""),
+					(factory?.phaseExecutor
+						? '\n\nUse read tools and basic read-only Git inspection. The only Git write is `git add -- <explicit relative files> && git commit -m "review: approve change"`.'
+						: factory
+							? '\n\nFactory Reviewer shell is limited to the exact required quality commands, basic read-only Git inspection, and one final `git add -- <explicit relative files> && git commit -m "review: approve change"` on the assigned local branch. Use read/grep/find/ls tools for file inspection.'
+							: ""),
 				tools: ["read", "bash", "grep", "find", "ls"],
 				sessionPath: path.join(runDir, "review.jsonl"),
 				signal: controller.signal,
@@ -518,7 +529,11 @@ export async function runReviewWorkflow(
 					: {}),
 			});
 			const review = requireHandoff(reviewResult, "review", iteration);
-			validateReviewHandoff(review, { requireCommit: !claudeReviewer });
+			if (factory?.phaseExecutor) review.testRuns = undefined;
+			validateReviewHandoff(review, {
+				requireCommit: !claudeReviewer,
+				requireQuality: !factory?.phaseExecutor,
+			});
 			state.handoffs.push(review);
 			saveState(cwd, state, pi);
 			if (review.status === "pass" && claudeReviewer) {
@@ -588,7 +603,25 @@ export async function runReviewWorkflow(
 					"final-review",
 					iteration,
 					factory?.activity,
+					factory?.qualityExecutor,
 				);
+				if (factory?.phaseExecutor) {
+					review.testRuns = (state.qualityRuns ?? [])
+						.filter(
+							(run) =>
+								run.stage === "final-review" && run.iteration === iteration,
+						)
+						.map(({ name, command, exitCode, stdout, stderr }) => ({
+							name,
+							command,
+							exitCode,
+							status: "pass" as const,
+							stdout,
+							stderr,
+							output: `${stdout}\n${stderr}`.trim(),
+						}));
+					validateReviewHandoff(review);
+				}
 				if (candidate && review.commitSha) candidate.export(review.commitSha);
 				state.status = "completed";
 				state.completedAt = Date.now();

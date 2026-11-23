@@ -450,11 +450,9 @@ export async function runSubagent(
 				options.tools,
 			)
 		: undefined;
-	if (options.factoryPhaseExecutor && !pinned?.hosted)
-		throw new Error(
-			"Isolated factory controller cannot launch an image-model phase",
-		);
-	if (pinned?.hosted) {
+	if (pinned?.hosted || options.factoryPhaseExecutor) {
+		if (!pinned)
+			throw new Error("Isolated factory phase requires a pinned profile");
 		if (!options.factoryEntrypoint || !options.factoryPhaseExecutor)
 			throw new Error("Hosted factory phase requires its isolated executor");
 		if (options.execution?.executor && options.execution.executor !== "pi")

@@ -1,10 +1,11 @@
 # Disposable fixture; use only with the fake Pi broker in the acceptance suite.
 ARG NODE_IMAGE
 FROM ${NODE_IMAGE}
-LABEL org.eregion.factory-fixture=true org.eregion.factory-profile-protocol=1 org.eregion.factory-hosted-phase-protocol=1
+LABEL org.eregion.factory-fixture=true org.eregion.factory-profile-protocol=1 org.eregion.factory-hosted-phase-protocol=2
 RUN test -x /usr/bin/node || ln -s "$(command -v node)" /usr/bin/node
 COPY package.json /opt/eregion/package.json
 COPY extensions /opt/eregion/extensions
 COPY agents /opt/eregion/agents
 COPY node_modules /opt/eregion/node_modules
+COPY models.json local-model.mjs /opt/eregion/factory-agent/
 COPY --chmod=755 check-hosted-fixture /opt/eregion/factory-agent/bin/check-hosted-fixture

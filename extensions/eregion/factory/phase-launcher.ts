@@ -54,13 +54,18 @@ const LAUNCH_RESPONSE_LIMIT = 2 * 1024 * 1024;
 export function createFactoryPhaseLauncher(options: {
 	store: FactoryStore;
 	job: JobLease;
-	expected(): Omit<HostedPhaseRequest, "task"> | undefined;
-	expectedTask(): string;
-	finished?: (result: FactoryPhaseResult) => void;
+	expected(
+		request: HostedPhaseRequest,
+	): Omit<HostedPhaseRequest, "task"> | undefined;
+	expectedTask(request: HostedPhaseRequest): string;
+	isolatedImagePhases?: boolean;
+	leasePhaseId?(request: HostedPhaseRequest): string;
+	finished?: (result: FactoryPhaseResult, request: HostedPhaseRequest) => void;
 	launch(
 		lease: HostedPhaseLease,
 		task: string,
 		signal: AbortSignal,
+		request: HostedPhaseRequest,
 	): Promise<PhaseProcess>;
 }): FactoryPhaseLauncher {
 	const { store, job } = options;
@@ -109,7 +114,7 @@ export function createFactoryPhaseLauncher(options: {
 					)
 				)
 					throw new Error("Invalid hosted phase request");
-				const expected = options.expected();
+				const expected = options.expected(request);
 				const current = store.getJob(job.key);
 				const pinned = current?.options?.agentProfiles;
 				const profile = pinned?.profiles[request.role];
@@ -122,7 +127,8 @@ export function createFactoryPhaseLauncher(options: {
 					request.runId !== job.runId ||
 					!pinned ||
 					!factoryRoles(pinned.workflow).includes(request.role) ||
-					!profile?.hosted ||
+					!profile ||
+					(!profile.hosted && !options.isolatedImagePhases) ||
 					!isDeepStrictEqual(request.profile, profile) ||
 					!isDeepStrictEqual(
 						{
@@ -139,7 +145,7 @@ export function createFactoryPhaseLauncher(options: {
 					!request.task.trim() ||
 					request.task.includes("\0") ||
 					Buffer.byteLength(request.task) > 128 * 1024 ||
-					request.task !== options.expectedTask() ||
+					request.task !== options.expectedTask(request) ||
 					current.cancelRequested ||
 					signal.aborted
 				)
@@ -151,13 +157,13 @@ export function createFactoryPhaseLauncher(options: {
 						key: job.key,
 						runId: job.runId,
 						attempt: job.version,
-						phaseId: request.phaseId,
+						phaseId: options.leasePhaseId?.(request) ?? request.phaseId,
 						role: request.role,
 						profileRevision: profile.revision,
-						budgetRevision: profile.hosted.budgetRevision,
+						budgetRevision: profile.hosted?.budgetRevision ?? 0,
 						policyRevision: profile.policyVersion,
 					},
-					{ requireNew: true },
+					{ requireNew: true, isolatedImagePhase: options.isolatedImagePhases },
 				);
 				if (lease.state !== "reserved")
 					throw new Error("Hosted phase cannot be replayed");
@@ -171,7 +177,12 @@ export function createFactoryPhaseLauncher(options: {
 					await revoke(lease);
 					throw new Error("Hosted phase cancelled");
 				}
-				child = await options.launch(lease, request.task, abort.signal);
+				child = await options.launch(
+					lease,
+					request.task,
+					abort.signal,
+					request,
+				);
 				if (active) active.process = child;
 				if (abort.signal.aborted) {
 					await child.terminate();
@@ -184,7 +195,7 @@ export function createFactoryPhaseLauncher(options: {
 					throw new Error("Hosted phase exit is not verified");
 				}
 				store.finishHostedPhase(lease.id, true);
-				options.finished?.(outcome.result);
+				options.finished?.(outcome.result, request);
 				return outcome.result;
 			} catch (error) {
 				if (lease) {

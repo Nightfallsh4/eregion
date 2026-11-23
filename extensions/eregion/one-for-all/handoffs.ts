@@ -721,7 +721,7 @@ export function validateVerificationHandoff(handoff: PhaseHandoff): void {
 
 export function validateReviewHandoff(
 	handoff: PhaseHandoff,
-	options: { requireCommit?: boolean } = {},
+	options: { requireCommit?: boolean; requireQuality?: boolean } = {},
 ): void {
 	const requireCommit = options.requireCommit ?? true;
 	if (handoff.phase !== "review")
@@ -734,7 +734,7 @@ export function validateReviewHandoff(
 		);
 	if (!handoff.gitDiffSummary?.trim())
 		throw new Error("Reviewer handoff must include Git diff evidence");
-	if (!handoff.testRuns?.length)
+	if (options.requireQuality !== false && !handoff.testRuns?.length)
 		throw new Error(
 			"Reviewer handoff must include required quality command evidence",
 		);
@@ -742,7 +742,10 @@ export function validateReviewHandoff(
 	if (new Set(ids).size !== ids.length)
 		throw new Error("Reviewer issues must have unique stable ids");
 	if (handoff.status === "pass") {
-		if (handoff.testRuns.some((run) => run.exitCode !== 0))
+		if (
+			options.requireQuality !== false &&
+			handoff.testRuns?.some((run) => run.exitCode !== 0)
+		)
 			throw new Error(
 				"Passing Reviewer handoff must contain only successful quality runs",
 			);

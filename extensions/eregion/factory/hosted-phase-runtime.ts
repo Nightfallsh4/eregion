@@ -62,6 +62,7 @@ export async function launchBrokeredPhase(options: {
 	lease: HostedPhaseLease;
 	request: HostedPhaseRequest;
 	docsDirectory?: string;
+	reviewAttempt?: number;
 	workspace: WorktreeLease;
 	broker: PiBrokerClient;
 	installationId: string;
@@ -73,8 +74,68 @@ export async function launchBrokeredPhase(options: {
 	const { lease, request, workspace, broker, installationId, sandbox, signal } =
 		options;
 	const hosted = request.profile.hosted;
-	if (!hosted) throw new Error("Hosted phase has no pinned budget");
 	signal.throwIfAborted();
+	if (!hosted) {
+		let child: WorkerProcess;
+		try {
+			child = await sandbox.launchHostedPhase(
+				lease,
+				request,
+				undefined,
+				workspace,
+				(id) => {
+					signal.throwIfAborted();
+					options.bindContainer(id);
+				},
+				options.docsDirectory,
+				options.reviewAttempt,
+			);
+		} catch (error) {
+			if (error instanceof BoundaryRejectedError) {
+				sandbox.discardHostedPhasePayloads(lease);
+				throw new HostedPhaseNotStarted("Image phase did not start");
+			}
+			throw error;
+		}
+		const terminate = () => child.cancel();
+		try {
+			const identity = await child.processIdentity?.();
+			const result = (async () => {
+				const deadline = setTimeout(
+					() => void terminate().catch(() => {}),
+					15 * 60_000,
+				);
+				deadline.unref();
+				try {
+					const code = await child.wait();
+					signal.throwIfAborted();
+					return {
+						result: phaseResult(
+							readBoundedJson(
+								join(sandbox.phaseAttemptDir(lease), "result.json"),
+								1024 * 1024,
+							),
+							code,
+						),
+						exitVerified: true,
+					};
+				} finally {
+					clearTimeout(deadline);
+					sandbox.discardHostedPhasePayloads(lease);
+				}
+			})();
+			void result.catch(() => {});
+			return {
+				process: identity ?? undefined,
+				containerId: child.containerId,
+				result,
+				terminate,
+			};
+		} catch (error) {
+			await terminate().catch(() => {});
+			throw error;
+		}
+	}
 	const { provider, model } = parsePiModel(hosted.model);
 	try {
 		const inventory = await broker.inventory(signal);
@@ -158,6 +219,7 @@ export async function launchBrokeredPhase(options: {
 				options.bindContainer(id);
 			},
 			options.docsDirectory,
+			options.reviewAttempt,
 		);
 		signal.throwIfAborted();
 		const process = await child.processIdentity?.();

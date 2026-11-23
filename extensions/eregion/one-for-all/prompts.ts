@@ -33,16 +33,25 @@ export function withFactoryPlannerGuidance(
 		: task;
 }
 
-export function buildGetDocsTask(request: GetDocsRequest): string {
+export function buildGetDocsTask(
+	request: GetDocsRequest,
+	offline = false,
+): string {
 	return [
-		"Retrieve current external dependency documentation through Context7 only.",
+		offline
+			? "Look up dependency documentation in the assigned worktree. This Factory phase has no web, MCP or shell access."
+			: "Retrieve current external dependency documentation through Context7 only.",
 		`Request ID: ${request.requestId}`,
 		`Requester phase: ${request.requesterPhase}`,
 		`Library: ${request.library}${request.knownVersion ? ` (${request.knownVersion})` : ""}`,
 		`Topic: ${request.topic}`,
 		`Problem: ${request.problem}`,
 		`Why this documentation is required: ${request.why}`,
-		"Write only the focused documentation under the normalised docs/<library>/ directory and return the Get-Docs handoff. If Context7 cannot answer, return status=fail; do not guess or use another source.",
+		`Write only the focused documentation under the normalised docs/<library>/ directory and return the Get-Docs handoff. ${
+			offline
+				? "If checked-in sources cannot answer, return status=fail; do not guess."
+				: "If Context7 cannot answer, return status=fail; do not guess or use another source."
+		}`,
 	].join("\n\n");
 }
 
@@ -372,13 +381,15 @@ export function buildReviewTask(
 	iteration: number,
 	qualityCommands: Record<string, string>,
 	previousIssues: TestIssue[] = [],
-	options: { claudeReadOnly?: boolean } = {},
+	options: { claudeReadOnly?: boolean; isolatedQuality?: boolean } = {},
 ): string {
 	return [
 		`Review build iteration ${iteration} for this request: ${request}`,
 		`Read the Builder plan at ${builderPlanPath}; it is the authority for acceptance criteria.`,
 		`Builder handoff: ${renderBuilderBarrier(buildHandoff)}`,
-		`Run every required quality command and capture its command, exit code, stdout, and stderr: ${JSON.stringify(qualityCommands)}`,
+		options.isolatedQuality
+			? "Do not run project commands. The coordinator independently runs the pinned quality commands in an offline container before promoting a candidate."
+			: `Run every required quality command and capture its command, exit code, stdout, and stderr: ${JSON.stringify(qualityCommands)}`,
 		"Inspect git diff --check, git diff, and git status. Verify every acceptance criterion, test changes, code quality, and repository structure.",
 		previousIssues.length
 			? `Prior review issues; preserve IDs for unresolved failures: ${renderIssues(previousIssues)}`
@@ -388,10 +399,15 @@ export function buildReviewTask(
 					"This turn is READ-ONLY: never modify a working-tree file, and do not stage or commit anything. Return every defect to the Builder. Pi will run its own final quality gate; only if it passes will you be asked to commit in a separate finalization turn.",
 					"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, and actionable issues. Omit commitSha.",
 				]
-			: [
-					"Remain PLAN-ONLY: never modify a working-tree file. Return every defect to the Builder. Only after all checks pass may you stage reviewed paths and create the final commit under the reviewer commit exception.",
-					"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, actionable issues, and commitSha on pass.",
-				]),
+			: options.isolatedQuality
+				? [
+						"Never modify a working-tree file. Return every defect to the Builder. On pass, stage the explicit reviewed files and create only the private candidate commit under the reviewer commit exception.",
+						"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, actionable issues, and commitSha on pass. Omit testRuns: the coordinator supplies actual evidence.",
+					]
+				: [
+						"Remain PLAN-ONLY: never modify a working-tree file. Return every defect to the Builder. Only after all checks pass may you stage reviewed paths and create the final commit under the reviewer commit exception.",
+						"Return phase=review with status, reviewedAcceptanceCriteria, gitDiffSummary, testRuns, actionable issues, and commitSha on pass.",
+					]),
 		handoffRule,
 	].join("\n\n");
 }

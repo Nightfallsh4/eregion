@@ -196,7 +196,7 @@ export async function factoryImageHostedProtocol(
 			const [id, version] = value.trim().split(/\s+/);
 			return (
 				id.replace(/^sha256:/, "") === config.sandbox?.image.slice(7) &&
-				version === "1"
+				version === "2"
 			);
 		},
 		() => false,
@@ -232,15 +232,22 @@ async function hostedWorkerReadiness(
 				),
 		});
 		const actor = { id: config.operatorId, role: "operator" } as const;
-		const scopes = [...projectRegistry.projects.keys()].filter(
-			(scope) =>
-				catalog.hostedWorkerAvailable("builder", scope) &&
-				catalog.resolveAgentProfile({ scope, agentId: "builder" }).hosted,
-		);
+		const scopes = [...projectRegistry.projects.keys()]
+			.map((scope) => ({
+				scope,
+				roles: catalog
+					.getAgentCatalog(actor, scope)
+					.filter((profile) => profile.hosted)
+					.map((profile) => profile.agentId),
+			}))
+			.filter(({ roles }) => roles.length);
 		const readiness = await Promise.all(
-			scopes.map((scope) => catalog.piReadiness(actor, scope)),
+			scopes.map(async ({ scope, roles }) => {
+				const state = await catalog.piReadiness(actor, scope);
+				return roles.map((role) => state.agents[role]);
+			}),
 		);
-		const states = readiness.map((state) => state.agents.builder);
+		const states = readiness.flat();
 		for (const status of [
 			"broker-unavailable",
 			"not-authenticated",

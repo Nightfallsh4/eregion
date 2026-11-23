@@ -364,6 +364,7 @@ export async function runBuildWorkflow(
 				runGetDocs: (docsTask, options) => runGetDocs(docsTask, options, phase),
 				runDir,
 				workflowPrefix: "b",
+				offline: Boolean(factory?.phaseExecutor),
 				persist: () => saveState(cwd, state, pi),
 				update: (output) => updateUI(ctx, state, output),
 			});

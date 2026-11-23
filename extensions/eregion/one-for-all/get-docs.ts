@@ -114,6 +114,7 @@ export interface RequesterWithGetDocsOptions {
 	runGetDocs(task: string, options: GetDocsRunOptions): Promise<AgentResult>;
 	runDir: string;
 	workflowPrefix: string;
+	offline?: boolean;
 	persist(): void;
 	update(output?: string): void;
 }
@@ -158,15 +159,18 @@ export async function runRequesterWithGetDocs(
 		options.persist();
 		options.update();
 		try {
-			const docsResult = await options.runGetDocs(buildGetDocsTask(request), {
-				round: ++round,
-				sessionPath: path.join(options.runDir, "get-docs.jsonl"),
-				tui: {
-					agentKey: "get-docs",
-					tabLabel: `${options.workflowPrefix} get-docs`,
-					workflowPrefix: options.workflowPrefix,
+			const docsResult = await options.runGetDocs(
+				buildGetDocsTask(request, options.offline),
+				{
+					round: ++round,
+					sessionPath: path.join(options.runDir, "get-docs.jsonl"),
+					tui: {
+						agentKey: "get-docs",
+						tabLabel: `${options.workflowPrefix} get-docs`,
+						workflowPrefix: options.workflowPrefix,
+					},
 				},
-			});
+			);
 			const docsHandoff = requireHandoff(
 				docsResult,
 				"get-docs",

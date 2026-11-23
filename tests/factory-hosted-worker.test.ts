@@ -296,7 +296,7 @@ test("explicit revocation fences queued hosted pins but leaves offline pins elig
 	});
 });
 
-test("a hosted just-build selection does not change offline planning workflows", async () => {
+test("a hosted Tester is pinned only in test workflows, without changing the offline Builder", async () => {
 	const { catalog } = hostedCatalog(true);
 	const initial = catalog.pinWorkflow("atlas", "pbt-simple");
 	const select = {
@@ -311,19 +311,19 @@ test("a hosted just-build selection does not change offline planning workflows",
 			budgetRevision: 1,
 		},
 	};
-	await expect(
-		catalog.setHostedWorkerProfile(operator, { ...select, agentId: "tester" }),
-	).rejects.toThrow(/just-build/);
-	await catalog.setHostedWorkerProfile(operator, select);
+	await catalog.setHostedWorkerProfile(operator, {
+		...select,
+		agentId: "tester",
+	});
 	const planning = catalog.pinWorkflow("atlas", "pbt-simple");
 	expect(planning?.profiles.builder?.hosted).toBeUndefined();
 	expect(planning?.profiles.builder?.model).toBe(
 		initial?.profiles.builder?.model,
 	);
 	expect(catalog.isCurrentAuthority("atlas", planning)).toBe(true);
-	expect(
-		catalog.pinWorkflow("atlas", "b")?.profiles.builder?.hosted?.model,
-	).toBe("fixture/coding-model");
+	expect(planning?.profiles.tester?.hosted?.model).toBe("fixture/coding-model");
+	expect(catalog.pinWorkflow("atlas", "b")?.profiles.tester).toBeUndefined();
+	expect(catalog.pinWorkflow("atlas", "dpbr")?.profiles.tester).toBeUndefined();
 });
 
 test("priced Pi inventory requires a reported-cost ceiling at selection", async () => {

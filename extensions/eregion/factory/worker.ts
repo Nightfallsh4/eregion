@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,13 +27,14 @@ import {
 	type WorkerOutcome,
 	validQuestions,
 } from "./contracts.js";
-import { readBoundedJson, record } from "./files.js";
+import { readBoundedBytes, readBoundedJson, record } from "./files.js";
 import {
 	readDesignCheckpoint,
 	runFactoryDesign,
 	savedDesignVersion,
 } from "./design.js";
 import {
+	factoryRoles,
 	isDesignWorkflow,
 	isFactoryWorkflow,
 	isReviewWorkflow,
@@ -143,6 +145,20 @@ export function readWorkerCheckpoint(
 	} catch {
 		return null;
 	}
+}
+
+export function workerCheckpointDigest(
+	input: RunIdentity,
+	outcome: Extract<WorkerOutcome, { status: "paused" }>,
+): string {
+	const design =
+		("phase" in outcome && outcome.phase === "design") ||
+		outcome.request.kind === "permission";
+	const state = statePath(input);
+	const file = design ? join(dirname(state), "design-state.json") : state;
+	return createHash("sha256")
+		.update(readBoundedBytes(file, design ? 256 * 1024 : stateLimit))
+		.digest("hex");
 }
 
 function pauseOutcome(state: WorkflowState): WorkerOutcome {
@@ -303,9 +319,8 @@ async function dispatch(
 	).some((profile) => profile.hosted);
 	if (
 		hosted &&
-		(workflow !== "b" ||
-			runtime.launcherSocket !== CONTROLLER_SOCKET ||
-			!input.options.agentProfiles?.profiles.builder?.hosted)
+		(runtime.launcherSocket !== CONTROLLER_SOCKET ||
+			input.options.agentProfiles?.workflow !== workflow)
 	)
 		throw new Error(
 			"Hosted workflow requires its isolated controller and launcher",
@@ -330,7 +345,9 @@ async function dispatch(
 	)
 		throw new Error("Pinned factory model is not configured");
 	const modelId = launcher
-		? input.options.agentProfiles?.profiles.builder?.hosted?.model
+		? Object.values(input.options.agentProfiles?.profiles ?? {}).find(
+				(profile) => profile.hosted,
+			)?.hosted?.model
 		: model && `${model.provider}/${model.id}`;
 	if (!modelId) throw new Error("Missing pinned factory model");
 	const attempt = runtime.attemptDir;
@@ -353,13 +370,17 @@ async function dispatch(
 				signal,
 				onProgress,
 			}) {
-				if (
-					(profile.agentId !== "builder" && profile.agentId !== "get-docs") ||
-					!sessionPath
-				)
+				const role = factoryRoles(workflow).find(
+					(role) => role === profile.agentId,
+				);
+				if (!role || !sessionPath)
 					throw new Error("Unsupported hosted phase role");
 				onProgress?.({
-					agent: profile.agentId === "get-docs" ? "getDocs" : "builder",
+					agent: role.startsWith("planner-")
+						? "planner"
+						: role === "get-docs"
+							? "getDocs"
+							: role,
 					phase,
 					kind: "started",
 					message: "Hosted phase started",
@@ -369,7 +390,7 @@ async function dispatch(
 					{
 						runId: input.runId,
 						phaseId: phase,
-						role: profile.agentId,
+						role,
 						profile,
 						agentPath,
 						sessionPath,

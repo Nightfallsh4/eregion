@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	readdirSync,
 	readFileSync,
+	rmSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -419,6 +420,7 @@ export class WorkerSandbox {
 			{ Type: "bind", Source: attempt, Destination: "/factory-job", RW: true },
 		];
 		if (launcherDirectory) {
+			mounts.push(this.readOnlyGitPointer(cwd));
 			mounts.push({
 				Type: "bind",
 				Source: launcherDirectory,
@@ -543,40 +545,80 @@ export class WorkerSandbox {
 	phaseIdentity(lease: HostedPhaseLease): string {
 		return `eregion-${createHash("sha256").update(this.phaseAttemptDir(lease)).digest("hex").slice(0, 48)}`;
 	}
+	private sessionRoot(jobId: string): string {
+		if (!safeComponent(jobId)) throw new Error("Invalid session ownership");
+		return join(this.stateDir, "jobs", jobId, "phase-sessions");
+	}
+	discardHostedSessions(jobId: string): void {
+		const root = this.sessionRoot(jobId);
+		try {
+			assertPrivate(root, "directory");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+			throw error;
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
+	private readOnlyGitPointer(cwd: string): BindMount {
+		const file = join(cwd, ".git");
+		return { Type: "bind", Source: file, Destination: file, RW: false };
+	}
 	async launchHostedPhase(
 		lease: HostedPhaseLease,
 		request: HostedPhaseRequest,
-		bridge: PhaseBridgeMount,
+		bridge: PhaseBridgeMount | undefined,
 		workspace: WorktreeLease,
 		beforeStart: (id: string) => void,
 		docsDirectory?: string,
+		reviewAttempt?: number,
 	): Promise<WorkerProcess> {
 		await this.verify();
-		const { binding } = bridge;
+		const binding = bridge?.binding;
 		if (
 			lease.state !== "reserved" ||
 			lease.runId !== request.runId ||
 			lease.phaseId !== request.phaseId ||
 			lease.role !== request.role ||
-			binding.taskId !== lease.key.taskId ||
-			binding.jobId !== lease.key.jobId ||
-			binding.attempt !== lease.attempt ||
-			binding.phaseId !== lease.phaseId ||
-			binding.agentId !== lease.role ||
+			Boolean(bridge) !== Boolean(request.profile.hosted) ||
+			(lease.role === "reviewer"
+				? reviewAttempt !== lease.attempt
+				: reviewAttempt !== undefined) ||
+			(binding &&
+				(binding.taskId !== lease.key.taskId ||
+					binding.jobId !== lease.key.jobId ||
+					binding.attempt !== lease.attempt ||
+					binding.phaseId !== lease.phaseId ||
+					binding.agentId !== lease.role ||
+					binding.budgetRevision !== lease.budgetRevision ||
+					binding.profileRevision !== lease.profileRevision ||
+					binding.policyRevision !== lease.policyRevision ||
+					`${binding.provider}/${binding.model}` !==
+						request.profile.hosted?.model)) ||
 			(lease.role === "get-docs"
 				? !docsDirectory || !/^docs\/[a-z0-9-]{1,120}$/.test(docsDirectory)
-				: docsDirectory !== undefined) ||
-			binding.budgetRevision !== lease.budgetRevision ||
-			binding.profileRevision !== lease.profileRevision ||
-			binding.policyRevision !== lease.policyRevision ||
-			`${binding.provider}/${binding.model}` !== request.profile.hosted?.model
+				: docsDirectory !== undefined)
 		)
 			throw new Error("Hosted phase identity mismatch");
 		const cwd = safeMountPath(workspace.path);
 		const common = safeMountPath(
 			await this.worktrees.validate(lease.key, this.repo, workspace),
 		);
-		const bridgeSource = privateSocketMount(bridge.directory, "model.sock");
+		const bridgeSource =
+			bridge && privateSocketMount(bridge.directory, "model.sock");
+		const reviewSource =
+			reviewAttempt === undefined
+				? undefined
+				: safeMountPath(
+						join(this.attemptDir(lease.key.jobId, reviewAttempt), "review-git"),
+					);
+		if (reviewSource) assertPrivate(reviewSource, "directory");
+		if (!safeComponent(lease.role)) throw new Error("Invalid session scope");
+		const sessionRoot = this.sessionRoot(lease.key.jobId);
+		const sessionDir = safeMountPath(join(sessionRoot, lease.role));
+		for (const dir of [sessionRoot, sessionDir]) {
+			mkdirSync(dir, { mode: 0o700, recursive: true });
+			assertPrivate(dir, "directory");
+		}
 		const attempt = safeMountPath(this.phaseAttemptDir(lease));
 		const phaseRoot = join(this.stateDir, "hosted-phases");
 		mkdirSync(phaseRoot, { mode: 0o700, recursive: true });
@@ -589,11 +631,15 @@ export class WorkerSandbox {
 		writeFileSync(
 			join(attempt, "input.json"),
 			JSON.stringify({
-				hosted: true,
-				bridgeSocket: "/factory-bridge/model.sock",
+				hosted: Boolean(bridge),
+				role: lease.role,
+				bridgeSocket: bridge ? "/factory-bridge/model.sock" : undefined,
 				docsDirectory,
 				binding,
-				model: request.profile.hosted.model,
+				review: reviewSource
+					? { branch: workspace.branch, base: workspace.baseSha }
+					: undefined,
+				model: request.profile.model,
 				agentPath: request.agentPath,
 				sessionPath: request.sessionPath,
 				task: request.task,
@@ -618,14 +664,35 @@ export class WorkerSandbox {
 					Destination: "/factory-phase",
 					RW: true,
 				},
+				this.readOnlyGitPointer(cwd),
 				{
 					Type: "bind",
-					Source: bridgeSource,
-					Destination: "/factory-bridge",
-					RW: false,
+					Source: sessionDir,
+					Destination: "/factory-session",
+					RW: true,
 				},
+				...(reviewSource
+					? [
+							{
+								Type: "bind",
+								Source: reviewSource,
+								Destination: "/factory-job/review-git",
+								RW: true,
+							},
+						]
+					: []),
+				...(bridgeSource
+					? [
+							{
+								Type: "bind",
+								Source: bridgeSource,
+								Destination: "/factory-bridge",
+								RW: false,
+							},
+						]
+					: []),
 			],
-			[ENTRYPOINT, "--factory-hosted-phase"],
+			[ENTRYPOINT, bridge ? "--factory-hosted-phase" : "--factory-image-phase"],
 			`${uid}:${gid}`,
 			beforeStart,
 		);
@@ -668,6 +735,7 @@ export class WorkerSandbox {
 					Destination: "/factory-phase",
 					RW: true,
 				},
+				this.readOnlyGitPointer(cwd),
 			],
 			[ENTRYPOINT, "--factory-quality"],
 			`${uid}:${gid}`,

@@ -1,6 +1,6 @@
 # Hosted Pi coding workers for the Eregion Factory — design
 
-**Status:** Approved design — implementation not yet started
+**Status:** Implemented and verified with disposable fake providers; live-provider acceptance requires separate operator approval.
 
 **Date:** 2026-11-23
 

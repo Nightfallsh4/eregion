@@ -141,7 +141,11 @@ import {
 	requestImprovement,
 	type ImprovementServiceOptions,
 } from "./improvement.js";
-import { parsePinnedQuality, readWorkerCheckpoint } from "./worker.js";
+import {
+	parsePinnedQuality,
+	readWorkerCheckpoint,
+	workerCheckpointDigest,
+} from "./worker.js";
 import {
 	FIRST_MATE,
 	SELF_FIX_RESOURCE,
@@ -882,8 +886,11 @@ function recoverOutcome(
 	exitCode: number | undefined,
 	attempt: string,
 ): WorkerOutcome | null {
+	const hosted = Object.values(
+		input.options.agentProfiles?.profiles ?? {},
+	).some((profile) => profile.hosted);
 	const checkpoint = readWorkerCheckpoint(input, version);
-	if (checkpoint) return checkpoint;
+	if (checkpoint && !hosted) return checkpoint;
 	if (exitCode !== 0) return null;
 	try {
 		const result = record(
@@ -896,6 +903,13 @@ function recoverOutcome(
 		)
 			return null;
 		const outcome = record(result.outcome);
+		if (hosted && outcome.status === "paused") {
+			return checkpoint?.status === "paused" &&
+				JSON.stringify(checkpoint) === JSON.stringify(outcome) &&
+				result.checkpointDigest === workerCheckpointDigest(input, checkpoint)
+				? checkpoint
+				: null;
+		}
 		if (outcome.status === "completed") {
 			const review =
 				input.options.workflow && isReviewWorkflow(input.options.workflow);
@@ -1087,8 +1101,8 @@ export class FactoryCoordinator {
 						: null;
 				if (
 					hostedJob &&
-					(outcome?.status === "paused" ||
-						(outcome?.status === "completed" && !controller?.verified()))
+					outcome?.status === "completed" &&
+					!controller?.verified()
 				)
 					outcome = null;
 				if (
@@ -1157,6 +1171,12 @@ export class FactoryCoordinator {
 				}
 				this.launched.delete(worker);
 				this.hosted.delete(worker);
+				if (
+					hostedJob &&
+					this.sandbox instanceof WorkerSandbox &&
+					this.store.getJob(running.key)?.closed
+				)
+					this.sandbox.discardHostedSessions(running.key.jobId);
 				indexJobArtifacts(
 					this.store,
 					running.key,
@@ -1223,6 +1243,28 @@ export class FactoryCoordinator {
 					!(this.sandbox instanceof WorkerSandbox)
 				)
 					throw new Error("Hosted worker controller unavailable");
+				if (input.response || input.designResponse) {
+					const prior = recoverOutcome(
+						input,
+						lease.version - 1,
+						0,
+						this.sandbox.attemptDir(lease.key.jobId, lease.version - 1),
+					);
+					if (
+						prior?.status !== "paused" ||
+						(input.response
+							? prior.request.kind !== "clarification" ||
+								prior.checkpointId !== input.response.checkpointId
+							: prior.request.kind !== "permission" ||
+								prior.request.payload.scope.previewDigest !==
+									input.designResponse?.previewDigest ||
+								prior.request.payload.scope.previewRevision !==
+									input.designResponse.previewRevision)
+					)
+						throw new Error(
+							"Hosted resume does not match a verified controller checkpoint",
+						);
+				}
 				hosted = await prepareHostedWorkerController({
 					store: this.store,
 					job: lease,
@@ -2097,6 +2139,12 @@ async function serve(
 		piEnrollment &&
 		connectPiBroker(piEnrollment.socketPath, piEnrollment.installationId);
 	const capacity = registry ? 2 : 1;
+	const hostedExecution = Boolean(
+		registry &&
+			piBroker &&
+			!runtime.createSandbox &&
+			(await factoryImageHostedProtocol(config)),
+	);
 	const controller = new AbortController();
 	const catalog = registry
 		? new FactoryAgentCatalog({
@@ -2109,11 +2157,7 @@ async function serve(
 				workerModel: () => settingsService.effective().model,
 				managementModels: config.management?.models,
 				piInventory: piBroker?.inventory,
-				hostedExecution: Boolean(
-					piBroker &&
-						!runtime.createSandbox &&
-						(await factoryImageHostedProtocol(config)),
-				),
+				hostedExecution,
 				firstMateProjects: config.firstMateProjects,
 				redact: () => settingsService.secretsForRedaction(runtime.trial),
 			})
@@ -2224,10 +2268,18 @@ async function serve(
 					catalog?.isCurrentAuthority(
 						job.key.projectId,
 						job.options?.agentProfiles,
+						{ ignoreHostedAvailability: true },
 					) !== false,
 				displaySecrets,
 				canStart: (job) => {
 					if (maintenance.status().mode !== "normal") return false;
+					if (
+						!hostedExecution &&
+						Object.values(job.options?.agentProfiles?.profiles ?? {}).some(
+							(profile) => profile.hosted,
+						)
+					)
+						return false;
 					if (!management) return true;
 					const task = store.getTask(job.key.taskId);
 					return (

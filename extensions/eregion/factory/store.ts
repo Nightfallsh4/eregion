@@ -713,7 +713,7 @@ export class FactoryStore {
 	}
 	reserveHostedPhase(
 		input: HostedPhaseIdentity,
-		options?: { requireNew?: boolean },
+		options?: { requireNew?: boolean; isolatedImagePhase?: boolean },
 	): HostedPhaseLease {
 		return this.db
 			.transaction(() => {
@@ -743,12 +743,9 @@ export class FactoryStore {
 						"get-docs",
 						"quality",
 					].includes(input.role) ||
-					![
-						input.attempt,
-						input.profileRevision,
-						input.budgetRevision,
-						input.policyRevision,
-					].every(positive) ||
+					![input.attempt, input.profileRevision, input.policyRevision].every(
+						positive,
+					) ||
 					Object.keys(input).some(
 						(key) =>
 							![
@@ -764,14 +761,23 @@ export class FactoryStore {
 					)
 				)
 					throw new Error("Invalid hosted phase identity");
-				const role = input.role === "quality" ? "builder" : input.role;
-				const profile = job.options?.agentProfiles?.profiles[role];
+				const profiles = job.options?.agentProfiles?.profiles;
+				const hosted = Object.values(profiles ?? {}).filter(
+					(profile) => profile.hosted,
+				);
+				const profile =
+					input.role === "quality"
+						? (hosted.find((profile) => profile.agentId === "builder") ??
+							hosted[0])
+						: profiles?.[input.role];
 				if (
-					!profile?.hosted ||
-					profile.agentId !== role ||
+					!profile ||
+					!hosted.length ||
+					(!profile.hosted && !options?.isolatedImagePhase) ||
+					(input.role !== "quality" && profile.agentId !== input.role) ||
 					profile.revision !== input.profileRevision ||
 					profile.policyVersion !== input.policyRevision ||
-					profile.hosted.budgetRevision !== input.budgetRevision
+					(profile.hosted?.budgetRevision ?? 0) !== input.budgetRevision
 				)
 					throw new Error("Hosted phase does not match the pinned profile");
 				const prior = decode<HostedPhaseLease>(

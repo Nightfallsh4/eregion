@@ -163,6 +163,7 @@ export async function runFactoryDesign(
 		version: number;
 		model: string;
 		phaseEntrypoint: string;
+		phaseExecutor?: import("../one-for-all/subagent.js").FactoryPhaseExecutor;
 		signal?: AbortSignal;
 		interactive: boolean;
 	},
@@ -229,6 +230,7 @@ export async function runFactoryDesign(
 		effort: "high",
 		agentPath: packagePath("agents", "designer.md"),
 		factoryEntrypoint: options.phaseEntrypoint,
+		factoryPhaseExecutor: options.phaseExecutor,
 		factoryProfiles: input.options.agentProfiles,
 		factoryDesignPath: join(previewDir, "index.html"),
 		signal,
