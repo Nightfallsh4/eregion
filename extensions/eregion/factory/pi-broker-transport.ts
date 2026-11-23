@@ -8,6 +8,7 @@ import {
 } from "node:http";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { once } from "node:events";
+import { parseHostedWorkerProfile } from "./hosted-worker.js";
 import {
 	PI_BROKER_PROTOCOL,
 	parsePiModel,
@@ -15,6 +16,7 @@ import {
 	piBlockers,
 	type FactoryPiModel,
 	type PiBlocker,
+	type PhaseTurnLimits,
 	type PiProviderBackend,
 	type PiStreamEvent,
 	type PiTurnBinding,
@@ -99,6 +101,27 @@ interface Capability {
 	token: string;
 	used: boolean;
 	controller?: AbortController;
+	hosted?: {
+		limits: PhaseTurnLimits;
+		turns: number;
+		input: number;
+		output: number;
+		cost: number;
+		controllers: Set<AbortController>;
+	};
+}
+
+const capabilityTokens = new WeakMap<BrokerCapability, string>();
+export class BrokerCapability {
+	private constructor() {}
+	static create(token: string): BrokerCapability {
+		const capability = new BrokerCapability();
+		capabilityTokens.set(capability, token);
+		return capability;
+	}
+	toJSON(): never {
+		throw new Error("Broker capability is not serializable");
+	}
 }
 export async function servePiBroker(options: {
 	socketPath: string;
@@ -114,7 +137,11 @@ export async function servePiBroker(options: {
 	function prune() {
 		const now = Date.now();
 		for (const [id, cap] of capabilities)
-			if (cap.binding.expiresAt <= now && !cap.controller)
+			if (
+				cap.binding.expiresAt <= now &&
+				!cap.controller &&
+				!cap.hosted?.controllers.size
+			)
 				capabilities.delete(id);
 	}
 	const server = createServer(
@@ -138,7 +165,9 @@ export async function servePiBroker(options: {
 	async function handle(req: IncomingMessage, res: ServerResponse) {
 		if (
 			req.method !== "POST" ||
-			!["/inventory", "/issue", "/revoke", "/open"].includes(req.url ?? "")
+			!["/inventory", "/issue", "/issue-hosted", "/revoke", "/open"].includes(
+				req.url ?? "",
+			)
 		)
 			throw new PiBrokerError("invalid-request");
 		const bodyTimeout = setTimeout(() => req.destroy(), CONNECT_MS);
@@ -158,25 +187,71 @@ export async function servePiBroker(options: {
 			input,
 			req.url === "/open"
 				? ["binding", "token", "context", "reasoning"]
-				: ["binding"],
+				: req.url === "/issue-hosted"
+					? ["binding", "limits"]
+					: ["binding"],
 		);
 		const binding = validatePiBinding(input.binding);
 		const now = Date.now();
 		if (
 			binding.installationId !== installationId ||
 			binding.expiresAt <= now ||
-			binding.expiresAt > now + MAX_PI_TURN_MS ||
+			binding.expiresAt >
+				now + (binding.budgetRevision ? 24 * 60 * 60_000 : MAX_PI_TURN_MS) ||
 			!allowed.has(`${binding.provider}/${binding.model}`)
 		)
 			throw new PiBrokerError("capability-denied");
 		prune();
 		const cap = capabilities.get(binding.nonce);
-		if (req.url === "/issue") {
+		if (req.url === "/issue" || req.url === "/issue-hosted") {
+			if (req.url === "/issue" && binding.budgetRevision !== undefined)
+				throw new PiBrokerError("invalid-request");
 			if (cap) throw new PiBrokerError("capability-denied");
 			if (capabilities.size >= MAX_CAPABILITIES)
 				throw new PiBrokerError("broker-busy");
 			const token = randomBytes(32).toString("hex");
-			capabilities.set(binding.nonce, { binding, token, used: false });
+			let hosted: Capability["hosted"];
+			if (req.url === "/issue-hosted") {
+				if (!binding.budgetRevision || !binding.profileRevision)
+					throw new PiBrokerError("invalid-request");
+				let limits: PhaseTurnLimits;
+				try {
+					limits = parseHostedWorkerProfile({
+						transport: "pi-broker",
+						model: `${binding.provider}/${binding.model}`,
+						budget: input.limits,
+						budgetRevision: binding.budgetRevision,
+					}).budget;
+				} catch {
+					throw new PiBrokerError("invalid-request");
+				}
+				if (binding.expiresAt > now + limits.maxPhaseMs)
+					throw new PiBrokerError("invalid-request");
+				const model = (await backend.listFactoryPiModels()).find(
+					(model) =>
+						model.provider === binding.provider && model.id === binding.model,
+				);
+				if (!model?.available)
+					throw new PiBrokerError(model?.reason ?? "model-unavailable");
+				if (model.hostedEligible === false)
+					throw new PiBrokerError("unsupported");
+				if (model.reportsCost && limits.maxReportedCost === undefined)
+					throw new PiBrokerError("budget-required");
+				// Inventory may yield to a concurrent issuer. Recheck before inserting.
+				if (capabilities.has(binding.nonce) || binding.expiresAt <= Date.now())
+					throw new PiBrokerError("capability-denied");
+				if (capabilities.size >= MAX_CAPABILITIES)
+					throw new PiBrokerError("broker-busy");
+				hosted = {
+					limits,
+					turns: 0,
+					input: 0,
+					output: 0,
+					cost: 0,
+					controllers: new Set(),
+				};
+			}
+			capabilities.set(binding.nonce, { binding, token, used: false, hosted });
 			send(res, { token });
 			return;
 		}
@@ -185,6 +260,8 @@ export async function servePiBroker(options: {
 		if (req.url === "/revoke") {
 			cap.used = true;
 			cap.controller?.abort(new PiBrokerError("capability-denied"));
+			for (const controller of cap.hosted?.controllers ?? [])
+				controller.abort(new PiBrokerError("capability-denied"));
 			send(res, { revoked: true });
 			return;
 		}
@@ -202,17 +279,45 @@ export async function servePiBroker(options: {
 		)
 			throw new PiBrokerError("unsupported");
 		if (active >= MAX_ACTIVE) throw new PiBrokerError("broker-busy");
-		cap.used = true;
+		const hosted = cap.hosted;
+		if (hosted) {
+			// Image token accounting is provider-specific and cannot be safely
+			// bounded from the encoded image size alone.
+			if (
+				context.messages.some(
+					(message) =>
+						Array.isArray(message.content) &&
+						message.content.some((block) => block.type === "image"),
+				)
+			)
+				throw new PiBrokerError("invalid-request");
+			const estimate = Buffer.byteLength(JSON.stringify(context));
+			if (
+				hosted.turns >= hosted.limits.maxTurns ||
+				hosted.controllers.size >= hosted.limits.maxConcurrentTurns ||
+				// Serial turns reserve the entire remaining output and cost budget.
+				hosted.controllers.size > 0 ||
+				hosted.input + estimate > hosted.limits.maxInputTokens ||
+				hosted.output >= hosted.limits.maxOutputTokens ||
+				(hosted.limits.maxReportedCost !== undefined &&
+					hosted.cost >= hosted.limits.maxReportedCost)
+			)
+				throw new PiBrokerError("capability-denied");
+			hosted.turns++;
+			hosted.input += estimate;
+		} else cap.used = true;
 		active++;
 		const abort = new AbortController();
-		cap.controller = abort;
+		if (hosted) hosted.controllers.add(abort);
+		else cap.controller = abort;
 		const timeout = setTimeout(
 			() => abort.abort(new PiBrokerError("capability-denied")),
-			Math.max(1, binding.expiresAt - Date.now()),
+			Math.max(1, Math.min(MAX_PI_TURN_MS, binding.expiresAt - Date.now())),
 		);
 		const disconnect = () =>
 			abort.abort(new PiBrokerError("capability-denied"));
 		res.once("close", disconnect);
+		let completed = false;
 		try {
 			res.writeHead(200, {
 				"content-type": "application/x-ndjson",
@@ -224,6 +329,15 @@ export async function servePiBroker(options: {
 			for await (const event of backend.stream(binding, context, {
 				signal: abort.signal,
 				reasoning: input.reasoning as PiTurnOptions["reasoning"],
+				maxOutputTokens: hosted
+					? hosted.limits.maxOutputTokens - hosted.output
+					: undefined,
+				...(hosted?.limits.maxReportedCost !== undefined
+					? {
+							remainingReportedCost:
+								hosted.limits.maxReportedCost - hosted.cost,
+						}
+					: {}),
 			})) {
 				abort.signal.throwIfAborted();
 				if (event.type === "error")
@@ -235,6 +349,31 @@ export async function servePiBroker(options: {
 				)
 					throw new PiBrokerError("provider-rejected");
 				validateUsage(message.usage);
+				if (hosted && event.type === "done") {
+					if (message.usage.totalTokens === 0)
+						throw new PiBrokerError("provider-rejected");
+					hosted.input += Math.max(
+						0,
+						message.usage.input +
+							message.usage.cacheRead +
+							message.usage.cacheWrite -
+							Buffer.byteLength(JSON.stringify(context)),
+					);
+					hosted.output += message.usage.output;
+					hosted.cost += message.usage.cost.total;
+					if (
+						hosted.input > hosted.limits.maxInputTokens ||
+						hosted.output > hosted.limits.maxOutputTokens ||
+						(hosted.limits.maxReportedCost !== undefined &&
+							hosted.cost > hosted.limits.maxReportedCost)
+					) {
+						cap.used = true;
+						for (const controller of hosted.controllers)
+							if (controller !== abort)
+								controller.abort(new PiBrokerError("capability-denied"));
+						throw new PiBrokerError("capability-denied");
+					}
+				}
 				const line = frame({ event });
 				const size = Buffer.byteLength(line);
 				bytes += size;
@@ -247,6 +386,7 @@ export async function servePiBroker(options: {
 				if (!res.write(line))
 					await once(res, "drain", { signal: abort.signal });
 				if (event.type === "done") {
+					completed = true;
 					res.end();
 					return;
 				}
@@ -259,7 +399,9 @@ export async function servePiBroker(options: {
 			clearTimeout(timeout);
 			res.off("close", disconnect);
 			abort.abort();
+			if (hosted && !completed) cap.used = true;
 			cap.controller = undefined;
+			hosted?.controllers.delete(abort);
 			active--;
 		}
 	}
@@ -271,8 +413,11 @@ export async function servePiBroker(options: {
 			const closed = new Promise<void>((resolve) => {
 				server.close(() => resolve());
 			});
-			for (const cap of capabilities.values())
+			for (const cap of capabilities.values()) {
 				cap.controller?.abort(new PiBrokerError("broker-unavailable"));
+				for (const controller of cap.hosted?.controllers ?? [])
+					controller.abort(new PiBrokerError("broker-unavailable"));
+			}
 			server.closeAllConnections();
 			await closed;
 		},
@@ -291,6 +436,16 @@ function send(res: ServerResponse, value: unknown, status = 200) {
 }
 
 export interface PiBrokerClient extends PiTurnClient {
+	issueHostedPhase(
+		binding: PiTurnBinding,
+		limits: PhaseTurnLimits,
+	): Promise<BrokerCapability>;
+	openHostedPhase(
+		capability: BrokerCapability,
+		binding: PiTurnBinding,
+		context: Parameters<PiTurnClient["open"]>[1],
+		options?: PiTurnOptions,
+	): ReturnType<PiTurnClient["open"]>;
 	issue(binding: PiTurnBinding, signal?: AbortSignal): Promise<string>;
 	openWith(
 		token: string,
@@ -366,11 +521,20 @@ export function connectPiBroker(
 					return entry;
 				});
 				const models = data.models.map((entry: unknown): FactoryPiModel => {
-					const { provider, id, available, reason } = piRecord(entry);
+					const {
+						provider,
+						id,
+						available,
+						reason,
+						reportsCost,
+						hostedEligible,
+					} = piRecord(entry);
 					if (
 						typeof provider !== "string" ||
 						typeof id !== "string" ||
 						typeof available !== "boolean" ||
+						(reportsCost !== undefined && reportsCost !== true) ||
+						(hostedEligible !== undefined && hostedEligible !== false) ||
 						(reason !== undefined &&
 							reason !== "unsupported" &&
 							reason !== "not-authenticated")
@@ -379,12 +543,30 @@ export function connectPiBroker(
 					const parsed = parsePiModel(`${provider}/${id}`);
 					if (parsed.provider !== provider || parsed.model !== id)
 						throw new Error();
-					return { provider, id, available, ...(reason ? { reason } : {}) };
+					return {
+						provider,
+						id,
+						available,
+						...(reason ? { reason } : {}),
+						...(reportsCost ? { reportsCost } : {}),
+						...(hostedEligible === false ? { hostedEligible } : {}),
+					};
 				});
 				return { models, allowed };
 			} catch {
 				throw new PiBrokerError("broker-unavailable");
 			}
+		},
+		async issueHostedPhase(binding, limits) {
+			const { token } = await call("/issue-hosted", { binding, limits });
+			if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token))
+				throw new PiBrokerError("broker-unavailable");
+			return BrokerCapability.create(token);
+		},
+		async *openHostedPhase(capability, binding, context, options) {
+			const token = capabilityTokens.get(capability);
+			if (!token) throw new PiBrokerError("capability-denied");
+			yield* client.openWith(token, binding, context, options);
 		},
 		async issue(binding, signal) {
 			const { token } = await call("/issue", { binding }, signal);

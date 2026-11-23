@@ -1,3 +1,4 @@
+import type { HostedWorkerBudget } from "./hosted-worker.js";
 import type {
 	AssistantMessageEvent,
 	Context,
@@ -16,12 +17,19 @@ export interface PiTurnBinding {
 	provider: string;
 	model: string;
 	policyRevision: number;
+	profileRevision?: number;
+	budgetRevision?: number;
 	expiresAt: number;
 	nonce: string;
 }
+export type PhaseTurnLimits = HostedWorkerBudget;
+
 export interface PiTurnOptions {
 	signal?: AbortSignal;
 	reasoning?: ThinkingLevel;
+	maxOutputTokens?: number;
+	/** Broker-to-provider backend only; never accepted from a worker. */
+	remainingReportedCost?: number;
 }
 export interface PiTurnClient {
 	open(
@@ -35,6 +43,8 @@ export interface FactoryPiModel {
 	provider: string;
 	id: string;
 	available: boolean;
+	reportsCost?: true;
+	hostedEligible?: false;
 	reason?: "not-authenticated" | "unsupported";
 }
 export interface PiProviderBackend {
@@ -63,6 +73,9 @@ export function parsePiModel(value: string | undefined): {
 }
 
 export const piBlockers = {
+	"budget-required": "Set a bounded hosted worker budget for this model",
+	"budget-exhausted":
+		"The pinned hosted phase budget does not cover another turn",
 	"model-unavailable": "Select an available Pi model for a new attempt",
 	"not-authenticated":
 		"Sign in again using Pi under the factory broker identity",

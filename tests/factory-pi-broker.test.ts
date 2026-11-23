@@ -28,6 +28,7 @@ const binding = (phaseId = "phase-a"): PiTurnBinding => ({
 	model: "model",
 	attempt: 2,
 	policyRevision: 1,
+	profileRevision: 1,
 	jobId: "job-fixture",
 	taskId: "task-fixture",
 	agentId: "reviewer",
@@ -40,7 +41,7 @@ const collect = async <T>(iterable: AsyncIterable<T>) => {
 	for await (const row of iterable) rows.push(row);
 	return rows;
 };
-async function fixture() {
+async function fixture(reportsCost?: true) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-broker-"));
 	const path = join(dir, "broker.sock");
 	const observed: string[] = [];
@@ -51,7 +52,9 @@ async function fixture() {
 	});
 	const backend: PiProviderBackend = {
 		async listFactoryPiModels() {
-			return [{ provider: "fixture", id: "model", available: true }];
+			return [
+				{ provider: "fixture", id: "model", available: true, reportsCost },
+			];
 		},
 		async *stream(turn, _context, options) {
 			observed.push(turn.phaseId);
@@ -68,12 +71,18 @@ async function fixture() {
 				model: turn.model,
 				timestamp: 1,
 				usage: {
-					input: 3,
+					input: turn.phaseId === "input-overrun" ? 50_000 : 3,
 					output: 5,
 					cacheRead: 0,
 					cacheWrite: 0,
-					totalTokens: 8,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					totalTokens: turn.phaseId === "missing-usage" ? 0 : 8,
+					cost: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						total: turn.phaseId === "costly" ? 2 : 0,
+					},
 				},
 				content: [toolCall],
 				stopReason: "toolUse",
@@ -124,6 +133,227 @@ async function fixture() {
 		},
 	};
 }
+
+test("the broker independently rejects hosted issuance without a required cost ceiling", async () => {
+	const f = await fixture(true);
+	try {
+		await expect(
+			f.client.issueHostedPhase(
+				{ ...binding(), budgetRevision: 1 },
+				{
+					maxTurns: 1,
+					maxPhaseMs: 30_000,
+					maxInputTokens: 1000,
+					maxOutputTokens: 100,
+					maxConcurrentTurns: 1,
+				},
+			),
+		).rejects.toThrow("budget-required");
+		expect(f.observed).toEqual([]);
+	} finally {
+		await f.close();
+	}
+});
+
+test("hosted phase duration can exceed the individual turn deadline", async () => {
+	const f = await fixture();
+	try {
+		const turn = {
+			...binding(),
+			expiresAt: Date.now() + 180_000,
+			budgetRevision: 1,
+		};
+		const cap = await f.client.issueHostedPhase(turn, {
+			maxTurns: 1,
+			maxPhaseMs: 200_000,
+			maxInputTokens: 1000,
+			maxOutputTokens: 100,
+			maxConcurrentTurns: 1,
+		});
+		expect(
+			(await collect(f.client.openHostedPhase(cap, turn, context))).at(-1)
+				?.type,
+		).toBe("done");
+	} finally {
+		await f.close();
+	}
+});
+
+test("hosted phase authority caps total turns and remains bound to its identity", async () => {
+	const f = await fixture();
+	try {
+		const turn = { ...binding(), budgetRevision: 1, profileRevision: 2 };
+		const limits = {
+			maxTurns: 1,
+			maxPhaseMs: 30_000,
+			maxInputTokens: 100,
+			maxOutputTokens: 100,
+			maxConcurrentTurns: 1,
+		};
+		const cap = await f.client.issueHostedPhase(turn, limits);
+		await expect(
+			collect(
+				f.client.openHostedPhase(cap, { ...turn, agentId: "builder" }, context),
+			),
+		).rejects.toThrow("capability-denied");
+		await expect(
+			collect(
+				f.client.openHostedPhase(cap, { ...turn, profileRevision: 3 }, context),
+			),
+		).rejects.toThrow("capability-denied");
+		await collect(f.client.openHostedPhase(cap, turn, context));
+		await expect(
+			collect(f.client.openHostedPhase(cap, turn, context)),
+		).rejects.toThrow();
+		expect(f.observed).toEqual(["phase-a"]);
+	} finally {
+		await f.close();
+	}
+});
+
+test("hosted phase serializes turns so concurrent streams cannot overspend a shared output budget", async () => {
+	const f = await fixture();
+	try {
+		const turn = { ...binding("slow"), budgetRevision: 1 };
+		const cap = await f.client.issueHostedPhase(turn, {
+			maxTurns: 3,
+			maxPhaseMs: 30_000,
+			maxInputTokens: 10_000,
+			maxOutputTokens: 10,
+			maxConcurrentTurns: 2,
+		});
+		const stream = f.client
+			.openHostedPhase(cap, turn, context)
+			[Symbol.asyncIterator]();
+		await stream.next();
+		await expect(
+			collect(f.client.openHostedPhase(cap, turn, context)),
+		).rejects.toThrow("capability-denied");
+		await stream.return?.();
+		await f.cancelled;
+		await expect(
+			collect(f.client.openHostedPhase(cap, turn, context)),
+		).rejects.toThrow("capability-denied");
+		expect(f.observed).toEqual(["slow"]);
+	} finally {
+		await f.close();
+	}
+});
+
+test("hosted phase revocation aborts its active turn and broker restart invalidates a fresh capability", async () => {
+	const f = await fixture();
+	try {
+		const limits = {
+			maxTurns: 3,
+			maxPhaseMs: 30_000,
+			maxInputTokens: 10_000,
+			maxOutputTokens: 100,
+			maxConcurrentTurns: 1,
+		};
+		const turn = { ...binding("slow"), budgetRevision: 1 };
+		const cap = await f.client.issueHostedPhase(turn, limits);
+		const stream = f.client
+			.openHostedPhase(cap, turn, context)
+			[Symbol.asyncIterator]();
+		await stream.next();
+		await f.client.revoke(turn);
+		await f.cancelled;
+		await expect(stream.next()).rejects.toThrow("capability-denied");
+		await expect(
+			collect(f.client.openHostedPhase(cap, turn, context)),
+		).rejects.toThrow("capability-denied");
+		const fresh = { ...binding("fresh"), budgetRevision: 1 };
+		const old = await f.client.issueHostedPhase(fresh, limits);
+		await f.restart();
+		await expect(
+			collect(f.client.openHostedPhase(old, fresh, context)),
+		).rejects.toThrow("capability-denied");
+	} finally {
+		await f.close();
+	}
+});
+
+test("hosted phase denies oversized contexts and fences exhausted output and reported cost", async () => {
+	const f = await fixture();
+	try {
+		const base = {
+			maxTurns: 2,
+			maxPhaseMs: 30_000,
+			maxInputTokens: 10_000,
+			maxOutputTokens: 100,
+			maxConcurrentTurns: 1,
+		};
+		const large = { ...binding("large"), budgetRevision: 1 };
+		const restricted = await f.client.issueHostedPhase(large, {
+			...base,
+			maxInputTokens: 1,
+		});
+		await expect(
+			collect(f.client.openHostedPhase(restricted, large, context)),
+		).rejects.toThrow("capability-denied");
+		const image = { ...binding("image"), budgetRevision: 1 };
+		const imageCap = await f.client.issueHostedPhase(image, base);
+		await expect(
+			collect(
+				f.client.openHostedPhase(imageCap, image, {
+					messages: [
+						{
+							role: "user",
+							timestamp: 1,
+							content: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+						},
+					],
+				}),
+			),
+		).rejects.toThrow("invalid-request");
+		const costly = { ...binding("costly"), budgetRevision: 1 };
+		const costlyCap = await f.client.issueHostedPhase(costly, {
+			...base,
+			maxReportedCost: 1,
+		});
+		await expect(
+			collect(f.client.openHostedPhase(costlyCap, costly, context)),
+		).rejects.toThrow("capability-denied");
+		await expect(
+			collect(f.client.openHostedPhase(costlyCap, costly, context)),
+		).rejects.toThrow("capability-denied");
+		const inputOverrun = { ...binding("input-overrun"), budgetRevision: 1 };
+		const inputCap = await f.client.issueHostedPhase(inputOverrun, base);
+		await expect(
+			collect(f.client.openHostedPhase(inputCap, inputOverrun, context)),
+		).rejects.toThrow("capability-denied");
+		await expect(
+			collect(f.client.openHostedPhase(inputCap, inputOverrun, context)),
+		).rejects.toThrow("capability-denied");
+		const output = { ...binding("output"), budgetRevision: 1 };
+		const outputCap = await f.client.issueHostedPhase(output, {
+			...base,
+			maxOutputTokens: 4,
+		});
+		await expect(
+			collect(f.client.openHostedPhase(outputCap, output, context)),
+		).rejects.toThrow("capability-denied");
+		await expect(
+			collect(f.client.openHostedPhase(outputCap, output, context)),
+		).rejects.toThrow("capability-denied");
+		const noUsage = { ...binding("missing-usage"), budgetRevision: 1 };
+		const noUsageCap = await f.client.issueHostedPhase(noUsage, base);
+		await expect(
+			collect(f.client.openHostedPhase(noUsageCap, noUsage, context)),
+		).rejects.toThrow("provider-rejected");
+		await expect(
+			collect(f.client.openHostedPhase(noUsageCap, noUsage, context)),
+		).rejects.toThrow("capability-denied");
+		expect(f.observed).toEqual([
+			"costly",
+			"input-overrun",
+			"output",
+			"missing-usage",
+		]);
+	} finally {
+		await f.close();
+	}
+});
 
 test("protected local transport preserves native tool calls, exact phase and usage", async () => {
 	const f = await fixture();

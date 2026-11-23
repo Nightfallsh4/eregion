@@ -105,6 +105,34 @@ export function createPiProviderBackend(
 		if (!model || registry.getError())
 			throw new PiBrokerError("model-unavailable");
 		if (!supported(model)) throw new PiBrokerError("unsupported");
+		const maxTokens = Math.min(
+			MAX_OUTPUT_TOKENS,
+			model.maxTokens,
+			options?.maxOutputTokens ?? MAX_OUTPUT_TOKENS,
+		);
+		if (binding.budgetRevision) {
+			if (mode(model.provider) === "pi-config")
+				throw new PiBrokerError("not-authenticated");
+			const rates = Object.values(model.cost);
+			if (rates.some((rate) => !Number.isFinite(rate) || rate < 0))
+				throw new PiBrokerError("unsupported");
+			if (rates.some((rate) => rate > 0)) {
+				if (options?.remainingReportedCost === undefined)
+					throw new PiBrokerError("budget-required");
+				// Reserve against the entire advertised context window. Estimate against
+				// Pi's prices only: this is not a provider invoice or a billing guarantee.
+				const maximum =
+					(model.contextWindow *
+						(model.cost.input + model.cost.cacheRead + model.cost.cacheWrite) +
+						maxTokens * model.cost.output) /
+					1_000_000;
+				if (
+					!Number.isFinite(maximum) ||
+					maximum > options.remainingReportedCost
+				)
+					throw new PiBrokerError("budget-exhausted");
+			}
+		}
 		options?.signal?.throwIfAborted();
 		const auth = await authenticate(model);
 		options?.signal?.throwIfAborted();
@@ -113,7 +141,7 @@ export function createPiProviderBackend(
 				...options,
 				apiKey: auth.apiKey,
 				headers: auth.headers,
-				maxTokens: Math.min(MAX_OUTPUT_TOKENS, model.maxTokens),
+				maxTokens,
 				maxRetries: 0,
 				cacheRetention: "none",
 			});
@@ -161,6 +189,12 @@ export function createPiProviderBackend(
 						provider: model.provider,
 						id: model.id,
 						available: !reason,
+						...(mode(model.provider) === "pi-config"
+							? { hostedEligible: false as const }
+							: {}),
+						...(Object.values(model.cost).some((cost) => cost > 0)
+							? { reportsCost: true as const }
+							: {}),
 						...(reason ? { reason } : {}),
 					};
 				});

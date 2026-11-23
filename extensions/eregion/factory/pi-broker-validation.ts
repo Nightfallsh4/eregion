@@ -41,6 +41,8 @@ export function validatePiBinding(value: unknown): PiTurnBinding {
 		nonce,
 		attempt,
 		policyRevision,
+		profileRevision,
+		budgetRevision,
 		expiresAt,
 		provider,
 		model,
@@ -54,6 +56,8 @@ export function validatePiBinding(value: unknown): PiTurnBinding {
 		"nonce",
 		"attempt",
 		"policyRevision",
+		"profileRevision",
+		"budgetRevision",
 		"expiresAt",
 		"provider",
 		"model",
@@ -68,6 +72,8 @@ export function validatePiBinding(value: unknown): PiTurnBinding {
 		nonce.length < 22 ||
 		!positive(attempt) ||
 		!positive(policyRevision) ||
+		(profileRevision !== undefined && !positive(profileRevision)) ||
+		(budgetRevision !== undefined && !positive(budgetRevision)) ||
 		!positive(expiresAt) ||
 		typeof provider !== "string" ||
 		typeof model !== "string"
@@ -90,6 +96,8 @@ export function validatePiBinding(value: unknown): PiTurnBinding {
 		nonce,
 		attempt,
 		policyRevision,
+		...(profileRevision === undefined ? {} : { profileRevision }),
+		...(budgetRevision === undefined ? {} : { budgetRevision }),
 		expiresAt,
 		provider,
 		model,
