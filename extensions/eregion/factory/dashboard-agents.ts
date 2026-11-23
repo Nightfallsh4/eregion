@@ -9,6 +9,15 @@ import { escapeHtml, renderDashboardPage } from "./dashboard-layout.js";
 import { hidden } from "./dashboard-settings.js";
 import type { DashboardFeature } from "./dashboard.js";
 
+const budgetFields = [
+	["maxTurns", "Maximum turns"],
+	["maxPhaseMs", "Maximum phase duration (ms)"],
+	["maxInputTokens", "Maximum input tokens"],
+	["maxOutputTokens", "Maximum output tokens"],
+	["maxConcurrentTurns", "Maximum concurrent turns"],
+	["maxReportedCost", "Maximum reported cost (required for priced models)"],
+] as const;
+
 const agentPath = (scope: string) =>
 	scope === "portfolio"
 		? "/agents"
@@ -68,6 +77,7 @@ export function createDashboardAgents({
 					policyVersion,
 					provenance,
 					availableSkills,
+					hosted,
 				} = profile;
 				const capability = capabilities.find(
 					(item) => item.agentId === agentId,
@@ -100,7 +110,34 @@ export function createDashboardAgents({
 									: ""
 							}`
 						: "";
-				return `<article class="decision-card" data-live-key="agent-${escapeHtml(agentId)}" data-config-version="${revision}:${policyVersion}"><h2>${escapeHtml(agentId)}</h2><p class="meta">${escapeHtml(stage)} · ${escapeHtml(scope)} · profile v${revision} · policy v${policyVersion} · <code>${escapeHtml(profile.digest.slice(0, 16))}</code></p><dl><dt>Model</dt><dd>${escapeHtml(model ?? "Installed worker model, resolved in the image")} · ${escapeHtml(provenance.model)}</dd><dt>Tools</dt><dd>${tools.map((tool) => `<code>${escapeHtml(tool)}</code>`).join(", ") || "No direct tools"} · ${escapeHtml(provenance.tools)}</dd><dt>Ordered skills</dt><dd>${skills.map(({ id, digest }) => `<code>${escapeHtml(id)}</code> <small>${escapeHtml(digest.slice(0, 16))}</small>`).join(", ") || "None"} · ${escapeHtml(provenance.skills)}</dd></dl>${selection}<details><summary>Effective system prompt · ${escapeHtml(provenance.prompt)}</summary><pre>${escapeHtml(systemPrompt)}</pre></details>${profile.unavailable ? `<p>${escapeHtml(profile.unavailable)}</p>` : ""}${profile.editable ? `<details><summary>Edit for new runs</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "profile.change") + hidden("nonce", randomUUID())}<label>System prompt <textarea maxlength="24576" name="systemPrompt">${escapeHtml(prompt)}</textarea></label>${brokered ? "" : `<label>Model <input name="model" maxlength="512" value="${escapeHtml(model ?? "")}"></label>`}${availableSkills.length ? `<label>Ordered packaged skill IDs (comma separated: ${escapeHtml(availableSkills.join(", "))}) <input name="skills" value="${escapeHtml(skills.map((s) => s.id).join(", "))}"></label>` : ""}<button>Save for new runs</button></form></details>` : ""}${capability?.requestGrant.map((tool) => toolControl(tool, "permission.request")).join("") ?? ""}${capability?.revokeGrant.map((tool) => toolControl(tool, "permission.revoke")).join("") ?? ""}</article>`;
+				const hostedControl =
+					!brokered && catalog.usesHostedWorkerBroker(agentId)
+						? `<p>Worker: ${escapeHtml(readiness.agents[agentId] ?? (hosted ? "hosted Pi" : "offline-image-model"))}${hosted ? ` · budget v${hosted.budgetRevision}` : ""}. Selections apply only to new attempts.</p>${hosted ? `<dl>${budgetFields.map(([key, label]) => `<dt>${label}</dt><dd>${hosted.budget[key] ?? "Not reported"}</dd>`).join("")}</dl>` : ""}${
+								catalog.operator(actor) && profile.editable
+									? `${
+											catalog.hostedWorkerAvailable(agentId, scope) &&
+											readiness.models.some(
+												({ available, hostedEligible }) =>
+													available && hostedEligible !== false,
+											)
+												? `<details><summary>Select hosted builder model</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "hosted-worker.select") + hidden("nonce", randomUUID()) + hidden("budgetRevision", catalog.nextHostedBudgetRevision(agentId, scope))}<label>Allowlisted model <select name="model" required><option value="">Select a model</option>${readiness.models
+														.filter(
+															({ available, hostedEligible }) =>
+																available && hostedEligible !== false,
+														)
+														.map((row) => {
+															const id = `${row.provider}/${row.id}`;
+															return `<option value="${escapeHtml(id)}"${id === model ? " selected" : ""}>${escapeHtml(id)}${row.reportsCost ? " (cost ceiling required)" : ""}</option>`;
+														})
+														.join(
+															"",
+														)}</select></label>${budgetFields.map(([key, label]) => `<label>${label} <input type="number" name="${key}" step="${key === "maxReportedCost" ? "any" : "1"}" value="${hosted?.budget[key] ?? ""}"${key === "maxReportedCost" ? "" : ' min="1" required'}></label>`).join("")}<button>Apply to new attempts</button></form></details>`
+												: ""
+										}${hosted ? `<form method="post" action="/api/agents/changes">${base + hidden("action", "hosted-worker.revoke") + hidden("nonce", randomUUID())}<button>Revoke hosted model and stop affected jobs</button></form>` : ""}`
+									: ""
+							}`
+						: "";
+				return `<article class="decision-card" data-live-key="agent-${escapeHtml(agentId)}" data-config-version="${revision}:${policyVersion}"><h2>${escapeHtml(agentId)}</h2><p class="meta">${escapeHtml(stage)} · ${escapeHtml(scope)} · profile v${revision} · policy v${policyVersion} · <code>${escapeHtml(profile.digest.slice(0, 16))}</code></p><dl><dt>Model</dt><dd>${escapeHtml(model ?? "Installed worker model, resolved in the image")} · ${escapeHtml(provenance.model)}</dd><dt>Tools</dt><dd>${tools.map((tool) => `<code>${escapeHtml(tool)}</code>`).join(", ") || "No direct tools"} · ${escapeHtml(provenance.tools)}</dd><dt>Ordered skills</dt><dd>${skills.map(({ id, digest }) => `<code>${escapeHtml(id)}</code> <small>${escapeHtml(digest.slice(0, 16))}</small>`).join(", ") || "None"} · ${escapeHtml(provenance.skills)}</dd></dl>${selection}${hostedControl}<details><summary>Effective system prompt · ${escapeHtml(provenance.prompt)}</summary><pre>${escapeHtml(systemPrompt)}</pre></details>${profile.unavailable ? `<p>${escapeHtml(profile.unavailable)}</p>` : ""}${profile.editable ? `<details><summary>Edit for new runs</summary><form method="post" action="/api/agents/changes">${base + hidden("action", "profile.change") + hidden("nonce", randomUUID())}<label>System prompt <textarea maxlength="24576" name="systemPrompt">${escapeHtml(prompt)}</textarea></label>${brokered ? "" : `<label>Model <input name="model" maxlength="512" value="${escapeHtml(model ?? "")}"></label>`}${availableSkills.length ? `<label>Ordered packaged skill IDs (comma separated: ${escapeHtml(availableSkills.join(", "))}) <input name="skills" value="${escapeHtml(skills.map((s) => s.id).join(", "))}"></label>` : ""}<button>Save for new runs</button></form></details>` : ""}${capability?.requestGrant.map((tool) => toolControl(tool, "permission.request")).join("") ?? ""}${capability?.revokeGrant.map((tool) => toolControl(tool, "permission.revoke")).join("") ?? ""}</article>`;
 			})
 			.join("");
 		return renderDashboardPage(
@@ -180,19 +217,38 @@ export function createDashboardAgents({
 									: {}),
 							},
 						}
-					: action === "model.select" && slash > 0
-						? {
-								...common,
-								provider: modelSelection.slice(0, slash),
-								model: modelSelection.slice(slash + 1),
-							}
-						: {
-								...common,
-								tool: fields.get("tool"),
-								expectedPolicyVersion: Number(
-									fields.get("expectedPolicyVersion"),
-								),
-							},
+					: action === "hosted-worker.revoke"
+						? common
+						: action === "hosted-worker.select"
+							? {
+									...common,
+									profile: {
+										transport: "pi-broker",
+										model: modelSelection,
+										budgetRevision: Number(fields.get("budgetRevision")),
+										budget: Object.fromEntries(
+											budgetFields
+												.filter(
+													([key]) =>
+														key !== "maxReportedCost" || fields.get(key),
+												)
+												.map(([key]) => [key, Number(fields.get(key))]),
+										),
+									},
+								}
+							: action === "model.select" && slash > 0
+								? {
+										...common,
+										provider: modelSelection.slice(0, slash),
+										model: modelSelection.slice(slash + 1),
+									}
+								: {
+										...common,
+										tool: fields.get("tool"),
+										expectedPolicyVersion: Number(
+											fields.get("expectedPolicyVersion"),
+										),
+									},
 			);
 			if (result.status === "pending")
 				return redirect(
