@@ -51,13 +51,14 @@ function harness(cwd: string) {
 		},
 		allow: (args: string) => allow(args, ctx),
 		call: (toolName: string, input: Record<string, unknown>) =>
-			toolCall({ toolName, input }, ctx),
+			toolCall({ toolName, input, toolCallId: "test-call" }, ctx),
 		result: (command: string, output: string, isError = false) => {
 			if (!toolResult)
 				throw new Error("Guardrails did not register a tool_result handler");
 			return toolResult(
 				{
 					toolName: "bash",
+					toolCallId: "test-call",
 					input: { command },
 					content: [{ type: "text", text: output }],
 					isError,
@@ -113,6 +114,40 @@ test("project whitelist persists for the current project and covers descendants,
 	} finally {
 		if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = old;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("plain Worktrunk create grants only the newly created matching branch", async () => {
+	const root = mkdtempSync(join(tmpdir(), "guardrails-plain-worktree-"));
+	try {
+		const source = join(root, "source");
+		mkdirSync(source);
+		const git = (...args: string[]) => execFileSync("git", ["-C", source, ...args], { stdio: "pipe" });
+		git("init", "-q");
+		git("config", "user.email", "test@example.test");
+		git("config", "user.name", "Test");
+		git("commit", "--allow-empty", "-qm", "initial");
+		const session = harness(source);
+		const command = "wt switch --create esf-tasks-1-3";
+		await session.call("bash", { command });
+		const target = join(root, "target");
+		git("worktree", "add", "-qb", "esf-tasks-1-3", target);
+		await session.result(command, "human-readable output");
+		assert.deepEqual(JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")), { whitelist: [realpathSync(target)] });
+		const unchanged = readFileSync(join(source, ".pi/guardrails.json"), "utf8");
+		const existing = join(root, "existing");
+		git("worktree", "add", "-qb", "existing", existing);
+		await session.call("bash", { command: "wt switch --create existing" });
+		await session.result("wt switch --create existing", "success");
+		await session.call("bash", { command: "wt switch --create failed" });
+		git("worktree", "add", "-qb", "failed", join(root, "failed"));
+		await session.result("wt switch --create failed", "error", true);
+		await session.call("bash", { command: "wt switch --create requested" });
+		git("worktree", "add", "-qb", "other", join(root, "other"));
+		await session.result("wt switch --create requested", "success");
+		assert.equal(readFileSync(join(source, ".pi/guardrails.json"), "utf8"), unchanged);
+	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
