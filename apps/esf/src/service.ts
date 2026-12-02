@@ -8,10 +8,15 @@ import { assertFixture, type DemoFixture } from './bootstrap/fixture.js';
 import { ActionConflict, parseAction } from './contracts.js';
 import { openEsfStore, type EsfStore } from './durable-store.js';
 import { pairing, validCsrf } from './http/pairing.js';
+import { streamEvents } from './http/events.js';
+import { startDemoTasks } from './tasks/demo-task.js';
 
 export interface InstanceConfig {
   fixture: DemoFixture;
   port?: number;
+  model?: string;
+  /** Used only by Node/Playwright fixtures, never exposed via HTTP or the demo CLI. */
+  testProvider?: boolean;
 }
 export interface EsfService {
   origin: string;
@@ -65,6 +70,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
   await listen(lease, { path: `\0eregion-esf-${id}` });
   let store: EsfStore | undefined;
   let mint: Server | undefined;
+  let tasks: ReturnType<typeof startDemoTasks> | undefined;
   const http = createHttpServer({ requestTimeout: 15_000, headersTimeout: 10_000 });
   let closing: Promise<void> | undefined;
   const close = () => closing ??= (async () => {
@@ -72,7 +78,10 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     http.closeAllConnections();
     await closed;
     if (mint) await closeServer(mint);
-    try { await store?.close(); } finally { await closeServer(lease); }
+    try {
+      await tasks?.close();
+      await store?.close();
+    } finally { await closeServer(lease); }
   })();
 
   try {
@@ -88,6 +97,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     mint = createLocalServer((socket) => { socket.on('error', () => socket.destroy()); socket.end(auth.mint()); });
     await listen(mint, { path: pairingSocket });
     await chmod(pairingSocket, 0o600);
+    const demo = tasks = startDemoTasks(db, config.fixture, { model: config.model, testProvider: config.testProvider });
 
     async function route(req: IncomingMessage, res: ServerResponse) {
       res.setHeader('Cache-Control', 'no-store');
@@ -120,11 +130,16 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
       const csrf = auth.authenticate(req);
       if (!csrf) return send(res, 403, { error: 'Pair this browser with the fixture service' });
       if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot(), csrf });
+      if (path === '/api/v1/events' && req.method === 'GET') return streamEvents(req, res, db);
       if (path === '/api/v1/actions' && req.method === 'POST') {
         if (!validCsrf(csrf, req.headers['x-esf-csrf'])) return send(res, 403, { error: 'Invalid CSRF token' });
         const action = parseAction(await json(req));
         if (!action) return send(res, 400, { error: 'Invalid fixture action' });
-        return send(res, 202, await db.admit(action));
+        const { requestId, kind, input } = action;
+        const receipt = kind === 'chat.submit'
+          ? await demo.submitChat({ requestId, text: input.text })
+          : await demo.decide({ requestId, kind, ...input });
+        return send(res, 202, receipt);
       }
       return send(res, 404, { error: 'Unknown route' });
     }

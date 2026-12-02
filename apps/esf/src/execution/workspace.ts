@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { assertFixture, fixtureGit, trustedEnv, type DemoFixture } from '../bootstrap/fixture.js';
@@ -65,6 +65,19 @@ export async function prepareWorkspace({ fixture }: WorkspaceRequest): Promise<W
   await fixtureGit(workspace.privateRepo, 'init', '--initial-branch=esf-demo', '--template=');
   await fixtureGit(workspace.privateRepo, '-c', 'protocol.file.allow=always', 'fetch', '--no-tags', seed, 'refs/heads/dev');
   await fixtureGit(workspace.privateRepo, 'reset', '--hard', fixture.base);
+  await writeFile(join(fixture.root, 'workspace.ready'), `${fixture.base}\n`, { flag: 'wx', mode: 0o600 });
+  return workspace;
+}
+
+export async function restoreWorkspace(fixture: DemoFixture): Promise<Workspace | null> {
+  const workspace = identify(fixture);
+  const marker = await readFile(join(fixture.root, 'workspace.ready'), 'utf8').catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!marker) return null;
+  if (marker !== `${fixture.base}\n`) throw new Error('Fixture workspace marker does not match its base');
+  await assertWorkspace(fixture, workspace);
   return workspace;
 }
 

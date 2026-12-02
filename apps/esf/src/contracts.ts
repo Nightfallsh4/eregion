@@ -1,7 +1,18 @@
-export type Action = {
-  requestId: string;
-  kind: 'chat.submit';
-  input: { text: string };
+export const fixtureRequest = 'Change the demo status label from Ready to Available';
+export const checkOperation = 'fixture.beforeQualityCheck';
+export type Choice = 'approve' | 'reject';
+export type ChatSubmission = { requestId: string; text: string };
+export type DecisionAction = { requestId: string; kind: 'route.resolve' | 'decision.resolve'; id: string; choice: Choice };
+export type Action =
+  | { requestId: string; kind: 'chat.submit'; input: { text: string } }
+  | { requestId: string; kind: DecisionAction['kind']; input: { id: string; choice: Choice } };
+
+export type DemoTask = {
+  id: string;
+  route: 'pending' | Choice;
+  run: RunObservation | null;
+  decision: { id: string; operation: typeof checkOperation; choice: Choice | null } | null;
+  blocker: string | null;
 };
 
 export type ActionReceipt = {
@@ -12,6 +23,7 @@ export type ActionReceipt = {
 export type Snapshot = {
   cursor: number;
   messages: { id: string; text: string }[];
+  task: DemoTask | null;
 };
 
 export type RunId = string;
@@ -33,9 +45,15 @@ export type RunObservation = RunRef & {
 export class ActionConflict extends Error {}
 
 export function parseAction(raw: unknown): Action | null {
-  const value = raw as Partial<Action> | null;
-  if (value?.kind !== 'chat.submit' || typeof value.requestId !== 'string' ||
-    !/^[\w-]{1,100}$/.test(value.requestId) || typeof value.input?.text !== 'string' ||
-    !value.input.text.trim() || value.input.text.length > 2_000) return null;
-  return { requestId: value.requestId, kind: value.kind, input: { text: value.input.text } };
+  const value = raw as { requestId?: unknown; kind?: unknown; input?: Record<string, unknown> } | null;
+  if (typeof value?.requestId !== 'string' || !/^[\w-]{1,100}$/.test(value.requestId)) return null;
+  const { requestId, kind, input } = value;
+  if (kind === 'chat.submit' && typeof input?.text === 'string' && input.text.trim() && input.text.length <= 2_000) {
+    return { requestId, kind, input: { text: input.text } };
+  }
+  if ((kind === 'route.resolve' || kind === 'decision.resolve') && typeof input?.id === 'string' &&
+    /^[\w.:-]{1,140}$/.test(input.id) && (input.choice === 'approve' || input.choice === 'reject')) {
+    return { requestId, kind, input: { id: input.id, choice: input.choice } };
+  }
+  return null;
 }
