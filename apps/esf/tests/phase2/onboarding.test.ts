@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
+import * as setup from '../../src/bootstrap/onboard-repo.js';
 import { discoverRepos, enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js';
 import { readProjectConfig } from '../../src/project/config.js';
 import { registerInstance } from '../../src/bootstrap/instance.js';
@@ -59,6 +60,35 @@ test('bad_profile_is_repaired_existing_valid_checks_preserved', async (t) => {
   assert.deepEqual(JSON.parse(await git(good.repo, 'show', 'dev:.pi/quality.json')), {
     commands: { unit: 'true', later: 'false' }, required: ['unit'], timeoutMs: 1500, mergeTarget: 'dev',
   });
+});
+
+test('valid_pi_quality_names_and_formatting_are_preserved', async (t) => {
+  const quality = { commands: { 'unit:smoke': ' true ' }, required: [' unit:smoke '], timeoutMs: 500 };
+  const p = await project(t, JSON.stringify(quality));
+  const proposal = await proposeRepoSetup({ ...p, setup: async () => assert.fail('regenerated a valid Pi profile') });
+  await enrolRepo({ ...p, proposalId: proposal.id });
+  assert.deepEqual(JSON.parse(await git(p.repo, 'show', 'dev:.pi/quality.json')), { ...quality, mergeTarget: 'dev' });
+});
+
+test('onboarding_checks_independently_see_the_approved_tree', async (t) => {
+  const commands = { scratch: 'printf temporary > README.md', original: 'test "$(cat README.md)" = "Fixture project"' };
+  const p = await project(t, JSON.stringify({ commands, required: ['scratch', 'original'] }));
+  const proposal = await proposeRepoSetup(p);
+  assert.deepEqual(proposal.checks.map((check) => check.exitCode), [0, 0]);
+  await enrolRepo({ ...p, proposalId: proposal.id });
+  assert.equal(await git(p.repo, 'show', 'dev:README.md'), 'Fixture project');
+});
+
+test('the_latest_setup_proposal_survives_reopen_and_stale_approval_fails', async (t) => {
+  const p = await project(t, '{"commands":{"unit":"true"},"required":["unit"]}');
+  const base = await git(p.repo, 'rev-parse', 'dev');
+  const old = await proposeRepoSetup(p);
+  const latest = await proposeRepoSetup({ ...p, reviewService: undefined });
+  await assert.rejects(enrolRepo({ ...p, proposalId: old.id }), /superseded/i);
+  assert.equal(await git(p.repo, 'rev-parse', 'dev'), base);
+  assert.equal((await setup.pendingRepoSetup(p.state))?.id, latest.id);
+  await enrolRepo({ ...p, proposalId: latest.id });
+  assert.equal(await setup.pendingRepoSetup(p.state), undefined);
 });
 
 test('failed_checks_or_outside_path_never_enrol', async (t) => {

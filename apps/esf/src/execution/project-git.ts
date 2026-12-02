@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
-import { lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { trustedEnv } from '../bootstrap/fixture.js';
@@ -122,10 +122,27 @@ export async function requiredChecks(repo: string, profile: { commands: Record<s
     } catch (error) {
       signal?.throwIfAborted();
       const failure = error as { code?: number; stdout?: string; stderr?: string; signal?: string };
-      checks.push({ name, command, exitCode: typeof failure.code === 'number' ? failure.code : null,
-        output: `${failure.stdout ?? ''}${failure.stderr ?? ''}`.slice(-8000) || 'Check timed out or could not start' });
+      const exitCode = typeof failure.code === 'number' ? failure.code : null;
+      checks.push({ name, command, exitCode,
+        output: `${failure.stdout ?? ''}${failure.stderr ?? ''}`.slice(-8000) ||
+          (exitCode === null ? 'Check timed out or could not start' : `Exited with code ${exitCode} (no output)`) });
       break;
     }
+  }
+  return checks;
+}
+
+export async function checkRevision(repo: string, ref: string, commit: string, parent: string, profile: {
+  commands: Record<string, string>; required: string[]; timeoutMs?: number;
+}) {
+  const checks: Check[] = [];
+  for (const name of profile.required) {
+    const scratch = await mkdtemp(join(parent, 'check-'));
+    try {
+      const copy = join(scratch, 'repo');
+      await seedRepo(repo, ref, commit, copy);
+      checks.push(...await requiredChecks(copy, { ...profile, required: [name] }));
+    } finally { await rm(scratch, { recursive: true, force: true }); }
   }
   return checks;
 }
@@ -147,7 +164,7 @@ export async function withRepoLock<T>(repo: string, run: () => Promise<T>) {
   finally { await new Promise<void>((resolve) => lock.close(() => resolve())); }
 }
 
-export async function updateLocalTarget(repo: string, target: Target, base: string, candidate: string) {
+export async function updateLocalTarget(repo: string, target: Target, base: string, candidate: string, portableAtRoot = false) {
   if (!localTarget(target) || !oid.test(base) || !oid.test(candidate)) throw new Error('Invalid target update');
   const ref = `refs/heads/${target}`;
   // Parse NUL-delimited worktree records. Branch names are never inferred from HEAD.
@@ -158,9 +175,13 @@ export async function updateLocalTarget(repo: string, target: Target, base: stri
   if (checkout) {
     // Another checkout is operator-owned but not part of this enrolment.
     if (checkout !== repo) throw new DirtyTarget(`Target ${target} is checked out in another worktree; operator files were untouched.`);
-    const status = await git(repo, 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none');
+    const status = (await git(repo, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none'))
+      .split('\0').filter(Boolean);
+    // The only exceptions are untracked files ESF installs in a root repo.
+    // Tracked portable edits and every unrelated untracked file still block.
+    const dirty = status.some((entry) => !portableAtRoot || !['?? .esf/project.json', '?? .esf/project-brief.md'].includes(entry));
     const markers = await readdir(join(repo, '.git'));
-    if (status || markers.some((file) => /^(MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-apply|rebase-merge|sequencer|BISECT_LOG)$/.test(file))) {
+    if (dirty || markers.some((file) => /^(MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-apply|rebase-merge|sequencer|BISECT_LOG)$/.test(file))) {
       throw new DirtyTarget(`Target ${target} is dirty or has an operation in progress; operator files were untouched.`);
     }
   }

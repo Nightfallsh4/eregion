@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parseQualityConfig } from '../../../../extensions/eregion/one-for-all/quality.js';
 import { parseQuality, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
 import { ActionConflict } from '../contracts.js';
 import { atomicWrite, canonicalOwnedDirectory, readJson } from '../project/config.js';
-import { canonicalRepo, git, oid, qualityPath, readRepoFile, requiredChecks, seedRepo, targetOid, type Check } from './project-git.js';
+import { canonicalRepo, checkRevision, git, oid, qualityPath, readRepoFile, seedRepo, targetOid, type Check } from './project-git.js';
 import { probeIsolation } from './sandbox.js';
 
 export type RepoAssignment = { root: string; state: string; enrollment: RepoEnrollment; runId: string; featureCommit: string };
@@ -64,20 +65,9 @@ export async function verifyCandidate(candidate: MergeCandidate): Promise<Qualit
   const workspace = await canonicalOwnedDirectory(join(dir, 'candidate'));
   const prior = await readJson(join(dir, 'candidate.json')) as MergeCandidate | undefined;
   if (!prior || prior.commit !== candidate.commit || await git(workspace, 'rev-parse', candidateRef) !== candidate.commit) throw new Error('Candidate identity changed');
-  const text = await readRepoFile(workspace, qualityPath);
-  if (!text) throw new Error('Candidate quality profile is missing');
-  const profile = parseQuality(text);
-  const checks: Check[] = [];
-  for (const name of profile.required) {
-    // Every check starts from a separate clean copy of the exact commit; no
-    // check can mutate the candidate store or the next check's inputs.
-    const scratch = await mkdtemp(join(dir, 'check-'));
-    try {
-      const isolated = join(scratch, 'repo');
-      await seedRepo(workspace, candidateRef, candidate.commit, isolated);
-      checks.push(...await requiredChecks(isolated, { ...profile, required: [name] }));
-    } finally { await rm(scratch, { recursive: true, force: true }); }
-  }
+  const profile = parseQualityConfig(JSON.parse(await git(workspace, 'show', `${candidate.commit}:${qualityPath}`)));
+  // Each check starts from its own clean copy of the exact commit.
+  const checks = await checkRevision(workspace, candidateRef, candidate.commit, dir, profile);
   const evidence = { candidate: candidate.commit, checks, passed: checks.every((check) => check.exitCode === 0) };
   await atomicWrite(join(dir, 'evidence.json'), JSON.stringify(evidence));
   return evidence;

@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseQualityConfig } from '../../../../extensions/eregion/one-for-all/quality.js';
 import { parseQuality, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
 import type { Choice, RunSpec } from '../contracts.js';
 import { atomicWrite, canonicalOwnedDirectory } from '../project/config.js';
@@ -31,6 +33,7 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   if (!text) throw new Error('Missing quality profile on the pinned target');
   const profile = parseQuality(text);
   if (profile.mergeTarget !== enrollment.target) throw new Error('Pinned quality profile targets the wrong branch');
+  const { commands, required } = parseQualityConfig(profile);
   // Keep the linked checkout in a separate mirror; the worker's private
   // object store contains no linked-worktree administration directories.
   const mirror = join(dir, 'checkout-source');
@@ -38,7 +41,7 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   const worktree = await createPinnedWorktree(dir, mirror, base);
   const spec: ProjectRunSpec = { assignmentId, attempt: 1, workflow: 'b',
     workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
-    project: { request, brief, commands: profile.commands, required: profile.required } };
+    project: { request, brief, commands, required } };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
   return spec;
 }
@@ -63,6 +66,19 @@ export async function observeProjectRun(state: string, id: string) {
   if (!saved || saved.id !== id) return null;
   const live = !!saved.owner && await processIdentity(saved.owner.pid) === saved.owner.identity;
   return { ...saved, live };
+}
+
+export async function suspendProjectRun(observation: WorkerStatus & { live: boolean }) {
+  const { owner } = observation;
+  if (!owner || observation.phase !== 'waiting-for-check' || !observation.nativeRunId) throw new Error('Cannot suspend without an established native checkpoint');
+  if (await processIdentity(owner.pid) !== owner.identity) return;
+  try { process.kill(owner.pid, 'SIGTERM'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+  const deadline = Date.now() + 3000;
+  while (await processIdentity(owner.pid) === owner.identity) {
+    if (Date.now() >= deadline) throw new Error('Worker did not settle at its checkpoint');
+    await delay(50);
+  }
 }
 
 export async function relayProjectChoice(state: string, id: string, choice: Choice) {

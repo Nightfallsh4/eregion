@@ -76,6 +76,11 @@ export function readQualityConfig(cwd: string): QualityConfig {
 			`Could not read ${QUALITY_CONFIG_PATH}: ${error instanceof Error ? error.message : String(error)}.`,
 		);
 	}
+	return parseQualityConfig(parsed);
+}
+
+/** Validate a profile pinned by Git as well as one read from a checkout. */
+export function parseQualityConfig(parsed: unknown): QualityConfig {
 	if (!isRecord(parsed) || !isRecord(parsed.commands)) {
 		throw setupRequiredError(
 			`${QUALITY_CONFIG_PATH} must contain a commands object.`,

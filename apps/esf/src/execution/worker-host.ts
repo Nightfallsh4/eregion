@@ -124,11 +124,14 @@ async function main() {
     const child = spawn(bubblewrap, args, { stdio: ['ignore', 'ignore', 'pipe'], env: trustedEnv() });
     const stop = () => child.kill('SIGKILL');
     deadline.addEventListener('abort', stop, { once: true });
+    if (spec.project) process.once('SIGTERM', stop);
     if (testProvider) child.stderr?.on('data', (chunk: Buffer) => { if (log.length < 20) log.push(chunk.toString().slice(0, 4000)); });
     else child.stderr?.resume();
     const code = await new Promise<number | null>((resolve, reject) => child.once('error', reject).once('close', resolve));
     deadline.removeEventListener('abort', stop);
-    if (denied) await status('rejected', 'The required check was denied and was not run.', true);
+    process.removeListener('SIGTERM', stop);
+    if (spec.project && nativeRunId && !permitted && !denied) await status('waiting-for-check', undefined, true);
+    else if (denied) await status('rejected', 'The required check was denied and was not run.', true);
     else if (code === 0 && checkedCommit) await status('verified', undefined, true);
     else throw new Error(failed);
   } finally {

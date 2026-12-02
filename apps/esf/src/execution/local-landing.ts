@@ -36,12 +36,12 @@ export async function landCandidate(candidate: VerifiedCandidate): Promise<Merge
         await git(workspace, 'bundle', 'create', bundle, candidateRef);
         await git(repo, '-c', 'protocol.file.allow=always', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-tags', '--no-write-fetch-head', bundle, candidateRef);
         if (await git(repo, 'rev-parse', '--verify', featureRef(candidate)) !== candidate.featureCommit) throw new ActionConflict('Assigned feature ref moved');
-        await updateLocalTarget(repo, target, candidate.base, candidate.commit);
+        await updateLocalTarget(repo, target, candidate.base, candidate.commit, candidate.enrollment.path === '.');
       } finally { await rm(bundle, { force: true }); }
     } else if (tip === candidate.base) {
       // A candidate may be a no-op if the feature is already contained in the
       // target. Confirm that the target checkout is still safe.
-      await updateLocalTarget(repo, target, candidate.base, candidate.commit);
+      await updateLocalTarget(repo, target, candidate.base, candidate.commit, candidate.enrollment.path === '.');
     }
     const landed = { target, base: candidate.base, commit: candidate.commit, landedAt: Date.now() };
     await atomicWrite(receiptFile, JSON.stringify(landed));

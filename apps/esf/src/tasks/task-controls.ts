@@ -9,7 +9,7 @@ export function changeTaskControl(task: ProjectTask, action: TaskControl) {
       throw new ActionConflict('Only pending work can be stopped');
     }
     task.manualStop = true;
-    if (task.status === 'running' || task.status === 'verifying' || (task.status === 'waiting-for-check' && task.decision)) {
+    if (task.status === 'running' || task.status === 'verifying' || task.status === 'waiting-for-check') {
       task.status = 'stopping';
     } else {
       task.status = 'stopped';

@@ -7,7 +7,7 @@ import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite
 import { readEnrollment, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
 import { ActionConflict, type ActionReceipt, type Choice, type DecisionAction, type RunObservation } from '../contracts.js';
 import { operatorModel } from '../execution/provider-access.js';
-import { launchProjectRun, observeProjectRun, prepareProjectRun, publishProjectFeature, relayProjectChoice, type ProjectRunSpec, type RunnerOptions } from '../execution/project-runner.js';
+import { launchProjectRun, observeProjectRun, prepareProjectRun, publishProjectFeature, relayProjectChoice, suspendProjectRun, type ProjectRunSpec, type RunnerOptions } from '../execution/project-runner.js';
 import { canonicalRepo, DirtyTarget, git, MovedTarget, RepoBusy } from '../execution/project-git.js';
 import { prepareCandidate, verifyCandidate, type MergeCandidate, type QualityEvidence } from '../execution/merge-candidate.js';
 import { landCandidate, type MergeReceipt } from '../execution/local-landing.js';
@@ -219,7 +219,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     const observation = await observeProjectRun(options.state, id);
     const startTime = intent.resumeAt ?? intent.launchAt;
     if (!observation && Date.now() - startTime < 8500) return;
-    if (!observation || observation.owner && !observation.live) {
+    if (!observation || !observation.live && (observation.owner || observation.phase === 'waiting-for-check')) {
       // Only a checkpoint before any approved command may be respawned.
       // In-flight build/check side effects with no receipt stay blocked.
       if (observation?.phase === 'waiting-for-check' && observation.nativeRunId && !intent.relayed) {
@@ -235,6 +235,16 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       return;
     }
     const { owner: _owner, live: _live, ...run } = observation;
+    if (run.phase === 'waiting-for-check' && observation.live && intent.resumeAt) {
+      await mutate((doc) => { delete doc.runs[id].resumeAt; });
+    }
+    if (task.manualStop && run.phase === 'waiting-for-check' && !intent.relayed) {
+      await suspendProjectRun(observation);
+    }
+    if (task.manualStop && run.phase === 'verified') {
+      await updateTask(taskId, (current) => { current.status = 'stopped'; });
+      return;
+    }
     let published: Awaited<ReturnType<typeof publishProjectFeature>> | undefined;
     if (run.phase === 'waiting-for-check' && task.decision && (!task.manualStop || intent.relayed)) {
       const relay = await mutate((doc) => {
@@ -254,7 +264,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       const completedPhases = new Set(current.run.completedPhases);
       if (run.nativeRunId && ['waiting-for-check', 'checking', 'verified'].includes(run.phase)) completedPhases.add(`${run.nativeRunId}:build`);
       if (published && run.nativeRunId) completedPhases.add(`${run.nativeRunId}:quality`);
-      current.run = copy({ ...run, phase: published ? 'feature-ready' as const : run.phase, briefRevision: current.run.briefRevision,
+      current.run = copy({ ...run, nativeRunId: run.nativeRunId ?? current.run.nativeRunId,
+        phase: published ? 'feature-ready' as const : run.phase, briefRevision: current.run.briefRevision,
         completedPhases: [...completedPhases], files: published?.files });
       if (published) {
         current.status = current.manualStop ? 'stopped' : 'feature-ready';

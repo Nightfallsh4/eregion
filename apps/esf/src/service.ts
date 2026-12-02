@@ -11,8 +11,9 @@ import { pairing, validCsrf } from './http/pairing.js';
 import { streamEvents } from './http/events.js';
 import { startDemoTasks } from './tasks/demo-task.js';
 import { controlSocket, type InstanceRegistration } from './bootstrap/instance.js';
-import { discoverRepos, enrolRepo, modelSetup, proposeRepoSetup, readEnrollment, type SetupTurn } from './bootstrap/onboard-repo.js';
+import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetup, readEnrollment, type SetupTurn } from './bootstrap/onboard-repo.js';
 import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
+import { DirtyTarget, MovedTarget, RepoBusy } from './execution/project-git.js';
 import { startProjectManager, type ManagerTurn, type ResourceRef } from './tasks/manager.js';
 
 export type InstanceConfig = { port?: number; model?: string; testProvider?: boolean } & (
@@ -142,8 +143,8 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 403, { error: 'Pair this browser with ESF' });
       }
       if (project && path === '/api/v1/setup' && req.method === 'GET') {
-        const [enrolled, portable, repos] = await Promise.all([readEnrollment(project.root, root), readProjectConfig(project.root), discoverRepos(project.root)]);
-        return send(res, 200, { enrolled, portable, repos });
+        const [enrolled, portable, repos, proposal] = await Promise.all([readEnrollment(project.root, root), readProjectConfig(project.root), discoverRepos(project.root), pendingRepoSetup(root)]);
+        return send(res, 200, { enrolled, portable, repos, proposal: enrolled ? undefined : proposal });
       }
       if (project && req.method === 'POST' && (path === '/api/v1/setup/propose' || path === '/api/v1/setup/enrol')) {
         const input = await json(req) as { path?: unknown; target?: unknown; reviewService?: unknown; proposalId?: unknown } | null;
@@ -199,7 +200,8 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     http.on('request', (req, res) => {
       route(req, res).catch((error: unknown) => {
         if (res.destroyed || res.headersSent) return res.destroy();
-        const status = error instanceof ActionConflict ? 409 : error instanceof SyntaxError || error instanceof TypeError ? 400 : 500;
+        const status = error instanceof ActionConflict || error instanceof DirtyTarget || error instanceof MovedTarget || error instanceof RepoBusy ? 409
+          : error instanceof SyntaxError || error instanceof TypeError ? 400 : 500;
         send(res, status, { error: status === 500 ? 'Service request failed' : (error as Error).message });
       });
     });

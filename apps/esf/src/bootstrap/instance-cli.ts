@@ -7,7 +7,7 @@ async function main() {
   const { values } = parseArgs({ options: { setup: { type: 'string' }, serve: { type: 'string' }, model: { type: 'string' } } });
   if (values.setup && !values.serve) {
     const instance = await ensureInstance(values.setup, values.model);
-    console.log(`Dashboard: ${instance.origin}/\nPair this browser once: ${instance.pairingLink}`);
+    console.log(`Dashboard: ${instance.origin}/\nPair this browser once: ${instance.pairingLink}\nInstance: ${instance.id}`);
     return;
   }
   if (!values.serve || values.setup) throw new Error('Expected --setup <project> or --serve <host registration>');

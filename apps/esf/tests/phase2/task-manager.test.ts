@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
 import { enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js';
+import { processIdentity } from '../../src/execution/pi-adapter.js';
 import { startProjectManager, type ProjectSnapshot, type ManagerTurn } from '../../src/tasks/manager.js';
 
 async function project(t: TestContext) {
@@ -91,8 +92,10 @@ test('manual_stop_is_not_resumed_by_sign_in', async (t) => {
   const task = (await until(app.manager, (s) => s.tasks.length === 1)).tasks[0];
   await app.manager.decide({ requestId: 'approve', id: task.id, choice: 'approve', kind: 'route.resolve' });
   const before = (await until(app.manager, (s) => s.tasks[0].run?.phase === 'waiting-for-check')).tasks[0].run!;
+  const { owner } = JSON.parse(await readFile(join(app.config.state, 'runs', before.id, 'status.json'), 'utf8'));
   await app.manager.applyTaskControl(task.id, 'stop', 'stop');
   await until(app.manager, (s) => s.tasks[0].status === 'stopped');
+  assert.notEqual(await processIdentity(owner.pid), owner.identity, 'Stopped must release the worker at the saved checkpoint');
   const reopened = await app.reopen();
   assert.equal((await reopened.snapshot()).tasks[0].status, 'stopped');
   await assert.rejects(reopened.decide({ requestId: 'racing-decision', id: before.id, choice: 'approve', kind: 'decision.resolve' }));

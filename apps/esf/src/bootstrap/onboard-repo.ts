@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { buildQualitySetupTask } from '../../../../extensions/eregion/one-for-all/quality.js';
+import { buildQualitySetupTask, parseQualityConfig } from '../../../../extensions/eregion/one-for-all/quality.js';
 import { ActionConflict } from '../contracts.js';
-import { canonicalRepo, createPinnedWorktree, git, oid, qualityPath, readRepoFile, requiredChecks, seedRepo, targetOid, updateLocalTarget, writeSetupFile, type Check } from '../execution/project-git.js';
+import { canonicalRepo, checkRevision, createPinnedWorktree, git, oid, qualityPath, readRepoFile, seedRepo, targetOid, updateLocalTarget, withRepoLock, writeSetupFile, type Check } from '../execution/project-git.js';
 import { operatorModel } from '../execution/provider-access.js';
 import { probeIsolation } from '../execution/sandbox.js';
 import { atomicWrite, canonicalOwnedDirectory, localTarget, readJson, readProjectConfig, saveRepoSelection, type RepoSelection, type Target } from '../project/config.js';
@@ -22,7 +22,7 @@ const positiveMs = (value: unknown) => Number.isInteger(value) && Number(value) 
 
 function reviewMetadata(value: unknown, profile: Quality) {
   if (!record(value) || typeof value.startCommand !== 'string' || !Object.hasOwn(profile.commands, value.startCommand) ||
-    profile.required.includes(value.startCommand) || !envName(value.portEnv) || !record(value.ready) ||
+    profile.required.some((name) => name.trim() === value.startCommand) || !envName(value.portEnv) || !record(value.ready) ||
     !['http', 'tcp'].includes(String(value.ready.kind)) || (value.ready.timeoutMs !== undefined && !positiveMs(value.ready.timeoutMs)) ||
     (value.ready.kind === 'http' && (typeof value.ready.path !== 'string' || !/^\/(?!\/)[^\s\\]*$/.test(value.ready.path))) ||
     (value.ready.kind === 'tcp' && value.ready.path !== undefined) ||
@@ -36,11 +36,7 @@ function reviewMetadata(value: unknown, profile: Quality) {
 
 export function parseQuality(text: string): Quality {
   const value: unknown = JSON.parse(text);
-  if (!record(value) || !record(value.commands) || !Object.keys(value.commands).length ||
-    !Object.entries(value.commands).every(([name, command]) => /^[\w.-]{1,80}$/.test(name) && typeof command === 'string' && !!command.trim() && !command.includes('\0')) ||
-    !Array.isArray(value.required) || !value.required.length || new Set(value.required).size !== value.required.length ||
-    !value.required.every((name) => typeof name === 'string' && Object.hasOwn(value.commands as object, name)) ||
-    (value.timeoutMs !== undefined && !positiveMs(value.timeoutMs))) throw new TypeError('Invalid .pi/quality.json checks');
+  parseQualityConfig(value);
   return value as Quality;
 }
 
@@ -144,18 +140,13 @@ export async function proposeRepoSetup(input: RepoSetupRequest): Promise<SetupPr
     const files = (await git(privateRepo, 'diff', '--cached', '--name-only', '-z')).split('\0').filter(Boolean);
     if (files.length) await git(privateRepo, 'commit', '-m', 'Configure required checks and local ESF target');
     const commit = await git(privateRepo, 'rev-parse', 'HEAD');
-    const scratch = await mkdtemp(join(dir, 'verify-'));
-    const verification = join(scratch, 'content');
-    let checks: Check[];
-    try {
-      await seedRepo(privateRepo, 'refs/heads/esf-work', commit, verification);
-      checks = await requiredChecks(verification, profile);
-    } finally { await rm(scratch, { recursive: true, force: true }); }
+    const checks = await checkRevision(privateRepo, 'refs/heads/esf-work', commit, dir, parseQualityConfig(profile));
     const failure = checks.find((check) => check.exitCode !== 0);
     if (failure) throw new TypeError(`Not enrolled — required check ${failure.name}: ${failure.output}`);
     // All code that ran so far used a disposable copy, not this candidate store.
     const result = { id, path: input.path, target: input.target, base, commit, files, conversation, checks };
     await atomicWrite(join(dir, 'proposal.json'), JSON.stringify(result));
+    await atomicWrite(join(input.state, 'pending-setup.json'), JSON.stringify(id));
     return result;
   } catch (error) {
     await rm(dir, { recursive: true, force: true });
@@ -164,6 +155,12 @@ export async function proposeRepoSetup(input: RepoSetupRequest): Promise<SetupPr
 }
 
 function currentSafe(text: string) { try { JSON.parse(text); return text; } catch { return '{}'; } }
+
+export async function pendingRepoSetup(state: string): Promise<SetupProposal | undefined> {
+  const id = await readJson(join(await canonicalOwnedDirectory(state), 'pending-setup.json'));
+  if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) return;
+  return await readJson(join(await canonicalOwnedDirectory(join(state, `setup-${id}`)), 'proposal.json')) as SetupProposal | undefined;
+}
 
 export async function enrolRepo({ root, state, proposalId }: SetupApproval): Promise<RepoEnrollment> {
   if (!/^[a-f0-9-]{36}$/.test(proposalId)) throw new TypeError('Invalid setup proposal');
@@ -176,26 +173,29 @@ export async function enrolRepo({ root, state, proposalId }: SetupApproval): Pro
     if (enrolled.path === proposal.path && enrolled.target === proposal.target && enrolled.commit === proposal.commit) return enrolled;
     throw new ActionConflict('Phase 2 supports one enrolled repo');
   }
-  // Check the portable location before advancing a branch.
-  await readProjectConfig(root);
   const repo = await canonicalRepo(root, proposal.path);
-  const privateRepo = join(dir, 'candidate');
-  await canonicalOwnedDirectory(privateRepo);
-  if (await git(privateRepo, 'rev-parse', 'refs/heads/esf-work') !== proposal.commit) throw new ActionConflict('Approved setup candidate changed');
-  const tip = await targetOid(repo, proposal.target);
-  if (tip !== proposal.commit) {
-    if (tip !== proposal.base) throw new ActionConflict('Local target changed. Run setup again to review a fresh proposal.');
-    const bundle = join(dir, `land-${randomUUID()}.bundle`);
-    try {
-      await git(privateRepo, 'bundle', 'create', bundle, 'refs/heads/esf-work');
-      await git(repo, '-c', 'protocol.file.allow=always', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-tags', '--no-write-fetch-head', bundle, 'refs/heads/esf-work');
-      await updateLocalTarget(repo, proposal.target, proposal.base, proposal.commit);
-    } finally { await rm(bundle, { force: true }); }
-  } else await updateLocalTarget(repo, proposal.target, proposal.commit, proposal.commit);
-  const config = parseQuality(await git(repo, 'show', `${proposal.commit}:${qualityPath}`));
-  if (config.mergeTarget !== proposal.target) throw new Error('Approved quality profile is not on the selected target');
-  const row = { path: proposal.path, target: proposal.target, commit: proposal.commit };
-  await saveRepoSelection(root, { path: row.path, target: row.target });
-  await atomicWrite(join(state, 'enrolled.json'), JSON.stringify(row));
-  return row;
+  return withRepoLock(repo, async () => {
+    if ((await pendingRepoSetup(state))?.id !== proposalId) throw new ActionConflict('This setup proposal was superseded. Review the current proposal.');
+    // Check the portable location before advancing a branch.
+    await readProjectConfig(root);
+    const privateRepo = await canonicalOwnedDirectory(join(dir, 'candidate'));
+    if (await git(privateRepo, 'rev-parse', 'refs/heads/esf-work') !== proposal.commit) throw new ActionConflict('Approved setup candidate changed');
+    const tip = await targetOid(repo, proposal.target);
+    if (tip !== proposal.commit) {
+      if (tip !== proposal.base) throw new ActionConflict('Local target changed. Run setup again to review a fresh proposal.');
+      const bundle = join(dir, `land-${randomUUID()}.bundle`);
+      try {
+        await git(privateRepo, 'bundle', 'create', bundle, 'refs/heads/esf-work');
+        await git(repo, '-c', 'protocol.file.allow=always', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-tags', '--no-write-fetch-head', bundle, 'refs/heads/esf-work');
+        await updateLocalTarget(repo, proposal.target, proposal.base, proposal.commit, proposal.path === '.');
+      } finally { await rm(bundle, { force: true }); }
+    } else await updateLocalTarget(repo, proposal.target, proposal.commit, proposal.commit, proposal.path === '.');
+    const config = parseQuality(await git(repo, 'show', `${proposal.commit}:${qualityPath}`));
+    if (config.mergeTarget !== proposal.target) throw new Error('Approved quality profile is not on the selected target');
+    const row = { path: proposal.path, target: proposal.target, commit: proposal.commit };
+    await saveRepoSelection(root, { path: row.path, target: row.target });
+    await atomicWrite(join(state, 'enrolled.json'), JSON.stringify(row));
+    await rm(join(state, 'pending-setup.json'), { force: true });
+    return row;
+  });
 }

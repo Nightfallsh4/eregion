@@ -3,7 +3,7 @@ import type { RepoCandidate, RepoEnrollment, SetupProposal } from '../../src/boo
 import type { ProjectConfig, Target } from '../../src/project/config.js';
 
 export type Api = <T>(path: string, body?: unknown) => Promise<T>;
-export type SetupState = { repos: RepoCandidate[]; enrolled?: RepoEnrollment; portable: ProjectConfig };
+export type SetupState = { repos: RepoCandidate[]; enrolled?: RepoEnrollment; portable: ProjectConfig; proposal?: SetupProposal };
 
 export function Setup({ api, onEnrolled }: { api: Api; onEnrolled: (row: RepoEnrollment) => void }) {
   const [state, setState] = useState<SetupState>();
@@ -21,7 +21,9 @@ export function Setup({ api, onEnrolled }: { api: Api; onEnrolled: (row: RepoEnr
       setState(next);
       setLoaded(true);
       if (next.enrolled) onEnrolled(next.enrolled);
-      else if (next.portable.repo && next.repos.some((repo) => repo.path === next.portable.repo?.path)) {
+      else if (next.proposal) {
+        setProposal(next.proposal); setPath(next.proposal.path); setTarget(next.proposal.target);
+      } else if (next.portable.repo && next.repos.some((repo) => repo.path === next.portable.repo?.path)) {
         setPath(next.portable.repo.path); setTarget(next.portable.repo.target);
       }
     } catch (err) { setError((err as Error).message); }

@@ -43,6 +43,20 @@ test('feature_success_is_not_done_until_exact_candidate_verified_and_landed', as
   assert.deepEqual(await landCandidate({ ...candidate, evidence }), landed);
 });
 
+test('portable_esf_files_do_not_make_a_root_repository_dirty', async (t) => {
+  const a = await assignment(t);
+  await mkdir(join(a.root, '.esf'));
+  await writeFile(join(a.root, '.esf/project.json'), '{"repo":{"path":".","target":"dev"}}');
+  await writeFile(join(a.root, '.esf/project-brief.md'), 'Keep labels concise.\n');
+  const candidate = await prepareCandidate(a);
+  const evidence = await verifyCandidate(candidate);
+  await writeFile(join(a.root, '.esf/operator-notes.txt'), 'Keep this unrelated file');
+  await assert.rejects(landCandidate({ ...candidate, evidence }), /dirty/i);
+  await rm(join(a.root, '.esf/operator-notes.txt'));
+  assert.equal((await landCandidate({ ...candidate, evidence })).commit, evidence.candidate);
+  assert.equal(await readFile(join(a.root, '.esf/project-brief.md'), 'utf8'), 'Keep labels concise.\n');
+});
+
 test('dirty_target_waits_for_explicit_retry', async (t) => {
   const a = await assignment(t);
   const candidate = await prepareCandidate(a);
