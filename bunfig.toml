@@ -1,0 +1,3 @@
+# The standalone ESF app has its own Node SQLite and Playwright runners.
+[test]
+root = "./tests"

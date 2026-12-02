@@ -14,6 +14,22 @@ export type Snapshot = {
   messages: { id: string; text: string }[];
 };
 
+export type RunId = string;
+export type RunSpec = {
+  assignmentId: string;
+  attempt: number;
+  workflow: 'b';
+  workspace: import('./execution/workspace.js').Workspace;
+};
+export type RunRef = { id: RunId };
+export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };
+export type RunObservation = RunRef & {
+  phase: 'starting' | 'build' | 'waiting-for-check' | 'checking' | 'verified' | 'feature-ready' | 'rejected' | 'blocked';
+  nativeRunId?: string;
+  commit?: string;
+  detail?: string;
+};
+
 export class ActionConflict extends Error {}
 
 export function parseAction(raw: unknown): Action | null {

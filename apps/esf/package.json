@@ -6,7 +6,8 @@
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "test": "node --import tsx --test",
-    "build": "tsc --noEmit && vite build --config ui/vite.config.ts",
+    "build": "tsc --noEmit && vite build --config ui/vite.config.ts && bun run build:worker",
+    "build:worker": "node --import tsx scripts/build-worker.ts",
     "test:browser": "playwright test",
     "verify:phase": "node --import tsx scripts/verify-phase.ts",
     "demo": "node --import tsx src/bootstrap/demo.ts"
@@ -16,6 +17,7 @@
     "@earendil-works/pi-ai": "1.5.0",
     "@earendil-works/pi-coding-agent": "1.5.0",
     "@earendil-works/pi-durable": "1.5.0",
+    "@earendil-works/pi-tui": "1.5.0",
     "react": "19.2.4",
     "react-dom": "19.2.4"
   },
@@ -24,6 +26,7 @@
     "@types/node": "24.10.13",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
+    "esbuild": "0.27.7",
     "tsx": "4.21.0",
     "typescript": "5.9.3",
     "vite": "7.3.1"

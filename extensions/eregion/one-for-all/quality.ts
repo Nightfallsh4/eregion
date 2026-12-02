@@ -7,6 +7,7 @@
  * profiles may use package scripts and composed project commands.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -146,6 +147,14 @@ function appendCaptured(current: string, chunk: Buffer | string): string {
 		: next;
 }
 
+type QualityApproval = (name: string, command: string, signal: AbortSignal) => Promise<boolean>;
+const qualityApproval = new AsyncLocalStorage<QualityApproval>();
+
+/** Opt-in guard for hosted orchestration; normal terminal workflows are unchanged. */
+export function withQualityApproval<T>(approval: QualityApproval, run: () => Promise<T>): Promise<T> {
+	return qualityApproval.run(approval, run);
+}
+
 /** Run one named profile command and capture diagnostics for persistent repair turns. */
 export async function runQualityCommand(
 	cwd: string,
@@ -156,6 +165,11 @@ export async function runQualityCommand(
 ): Promise<
 	Pick<QualityRun, "name" | "command" | "exitCode" | "stdout" | "stderr">
 > {
+	if (signal.aborted) throw new Error("Workflow aborted");
+	const approve = qualityApproval.getStore();
+	if (approve && !(await approve(name, command, signal))) {
+		throw new Error("Quality check denied");
+	}
 	if (signal.aborted) throw new Error("Workflow aborted");
 
 	return new Promise((resolve, reject) => {
