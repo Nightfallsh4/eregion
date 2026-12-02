@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { fixtureRequest, type Action, type Choice, type DecisionAction, type Snapshot } from '../../src/contracts.js';
 import { DemoRun } from './DemoRun.js';
+import { followEvents } from './events.js';
 
+const pairingKey = 'eregion-esf-pairing-verifier';
 async function api<T>(path: string, body?: unknown, csrf?: string): Promise<T> {
-  const response = await fetch(`/api/v1/${path}`, body === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(csrf ? { 'X-ESF-CSRF': csrf } : {}) },
-    body: JSON.stringify(body),
+  const response = await fetch(`/api/v1/${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(csrf ? { 'X-ESF-CSRF': csrf } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error ?? 'Dashboard request failed');
@@ -21,26 +24,26 @@ export function App() {
   const retry = useRef<{ key: string; id: string }>(null);
 
   useEffect(() => {
-    let disposed = false;
-    let events: EventSource | undefined;
+    const stream = new AbortController();
     const ticket = location.hash.slice(1);
     if (ticket) history.replaceState(null, '', location.pathname);
     void (async () => {
-      if (ticket) await api('pair', { ticket });
-      const initial = await api<{ snapshot: Snapshot; csrf: string }>('snapshot');
-      if (disposed) return;
-      setState(initial);
-      events = new EventSource('/api/v1/events');
-      events.onopen = () => setConnected(true);
-      events.onerror = () => setConnected(false);
-      const receive = (event: MessageEvent<string>) => {
-        const snapshot = JSON.parse(event.data) as Snapshot;
-        setState((previous) => previous && snapshot.cursor >= previous.snapshot.cursor ? { ...previous, snapshot } : previous);
-      };
-      events.addEventListener('snapshot', receive as EventListener);
-      events.addEventListener('reset', receive as EventListener);
-    })().catch((err: Error) => { if (!disposed) setError(err.message); });
-    return () => { disposed = true; events?.close(); };
+      let csrf = localStorage.getItem(pairingKey);
+      if (ticket) {
+        ({ csrf } = await api<{ csrf: string }>('pair', { ticket }));
+        localStorage.setItem(pairingKey, csrf);
+      }
+      if (!csrf) throw new Error('Open the pairing link printed by the launcher');
+      const { snapshot } = await api<{ snapshot: Snapshot }>('snapshot', undefined, csrf);
+      if (stream.signal.aborted) return;
+      setState({ csrf, snapshot });
+      await followEvents({ csrf, cursor: snapshot.cursor, signal: stream.signal, reportConnection: setConnected,
+        receive(next, reset) {
+          setState((previous) => previous && (reset || next.cursor >= previous.snapshot.cursor) ? { ...previous, snapshot: next } : previous);
+        },
+      });
+    })().catch((err: Error) => { if (!stream.signal.aborted) setError(err.message); });
+    return () => { stream.abort(); };
   }, []);
 
   async function sendAction(kind: Action['kind'], input: Action['input']) {
@@ -52,8 +55,8 @@ export function App() {
     try {
       await api('actions', { requestId: retry.current.id, kind, input }, state.csrf);
       retry.current = null;
-      const current = await api<{ snapshot: Snapshot; csrf: string }>('snapshot');
-      setState((previous) => previous && previous.snapshot.cursor > current.snapshot.cursor ? previous : current);
+      const current = await api<{ snapshot: Snapshot }>('snapshot', undefined, state.csrf);
+      setState((previous) => previous && previous.snapshot.cursor > current.snapshot.cursor ? previous : { ...current, csrf: state.csrf });
       return true;
     } catch (err) { setError((err as Error).message); return false; }
     finally { setSending(false); }

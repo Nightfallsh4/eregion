@@ -128,11 +128,14 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 200, { csrf: session.csrf });
       }
       const csrf = auth.authenticate(req);
-      if (!csrf) return send(res, 403, { error: 'Pair this browser with the fixture service' });
-      if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot(), csrf });
+      // Cookies on a loopback host are not port-scoped. Require the
+      // origin-held pairing verifier for reads as well as mutations.
+      if (!csrf || !validCsrf(csrf, req.headers['x-esf-csrf'])) {
+        return send(res, 403, { error: 'Pair this browser with the fixture service' });
+      }
+      if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot() });
       if (path === '/api/v1/events' && req.method === 'GET') return streamEvents(req, res, db);
       if (path === '/api/v1/actions' && req.method === 'POST') {
-        if (!validCsrf(csrf, req.headers['x-esf-csrf'])) return send(res, 403, { error: 'Invalid CSRF token' });
         const action = parseAction(await json(req));
         if (!action) return send(res, 400, { error: 'Invalid fixture action' });
         const { requestId, kind, input } = action;

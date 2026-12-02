@@ -78,6 +78,36 @@ test('unpaired_or_cross_origin_mutation_is_rejected', async (t) => {
   assert.deepEqual(await esf.store.snapshot(), before);
 });
 
+test('cookie_alone_does_not_grant_api_reads_and_sse_replays_committed_events', async (t) => {
+  const esf = await service(t);
+  const { cookie, csrf } = await pair(esf);
+  for (const route of ['snapshot', 'events']) {
+    const denied = await fetch(`${esf.origin}/api/v1/${route}`, { headers: { Cookie: cookie } });
+    await denied.body?.cancel();
+    assert.equal(denied.status, 403);
+  }
+  const headers = { Cookie: cookie, 'X-ESF-CSRF': csrf };
+  assert.equal((await fetch(`${esf.origin}/api/v1/snapshot`, { headers })).status, 200);
+  const admission = await mutate(esf, action, headers);
+  assert.equal(admission.status, 202);
+  const receipt = await admission.json();
+  const replay = await fetch(`${esf.origin}/api/v1/events`, {
+    headers: { ...headers, 'Last-Event-ID': '0' }, signal: AbortSignal.timeout(2_000),
+  });
+  assert.equal(replay.status, 200);
+  const stream = replay.body!.getReader();
+  try {
+    let frame = '';
+    while (!frame.includes('\n\n')) {
+      const chunk = await stream.read();
+      assert.ok(!chunk.done);
+      frame += Buffer.from(chunk.value).toString('utf8');
+    }
+    assert.match(frame, new RegExp(`^id: ${receipt.cursor}\\nevent: snapshot\\n`));
+    assert.deepEqual(JSON.parse(frame.split('\n')[2].slice('data: '.length)), await esf.store.snapshot());
+  } finally { await stream.cancel(); }
+});
+
 test('pairing ticket cannot be redeemed twice', async (t) => {
   const esf = await service(t);
   const { ticket } = await pair(esf);

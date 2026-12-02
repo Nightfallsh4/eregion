@@ -50,5 +50,5 @@ Not shipped: `/esf-setup`, real-repo onboarding, general chat routing, multi-rep
 ## Phase 1 sign-off
 
 - Gate: `bun run --cwd apps/esf verify:phase 1` and root unit/workflow regressions.
-- Signed-in smoke: approved the fixture route, closed the browser and restarted the dashboard while waiting, reopened the same run, approved the check, and verified the exact feature diff with `dev` unchanged.
+- Signed-in smoke (workflow build `27f30c0`, `openai/gpt-5.6-terra`): approved the route, closed Chromium, restarted the dashboard process, recovered run `836372dd-0cc6-412d-bf34-c90b157359ea`, and approved the check. The feature commit was `fc84e4a306b38ed986170d219c838a8cca7b18f5`; `dev` stayed at `16702c74376e4bccfdcd567c819bc5b9c6a7f002`.
 - Operator checkpoint: does the route-to-check flow feel useful, and is it clear what is waiting and what recovered after the restart? Feedback and agreement to proceed are pending.
