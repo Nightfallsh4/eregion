@@ -26,10 +26,13 @@ export async function enableUserService(entry: InstanceRegistration, model: stri
   const path = [...new Set(['node', 'git', 'wt', 'bwrap', 'pi'].map((name) => dirname(executable(name))))].join(':');
   const command = [process.execPath, '--import', import.meta.resolve('tsx'), join(app, 'src/bootstrap/instance-cli.ts'),
     '--serve', join(entry.state, 'registration.json'), '--model', model].map(quote).join(' ');
-  const unit = `[Unit]\nDescription=Eregion Software Factory (${entry.id})\n\n[Service]\nType=exec\nWorkingDirectory=${quote(app)}\nEnvironment=${quote(`PATH=${path}`)}\nExecStart=:${command}\nRestart=on-failure\nRestartSec=2\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`;
+  // WorkingDirectory= consumes a path, not a quoted command-line argument.
+  const workingDirectory = `WorkingDirectory=${app.replaceAll('%', '%%')}\n`;
+  const unit = `[Unit]\nDescription=Eregion Software Factory (${entry.id})\n\n[Service]\nType=exec\n${workingDirectory}Environment=${quote(`PATH=${path}`)}\nExecStart=:${command}\nRestart=on-failure\nRestartSec=2\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`;
   const previous = await readFile(file, 'utf8').catch((error) => { if (error.code !== 'ENOENT') throw error; });
-  if (previous !== undefined && previous !== unit) throw new Error('ESF unit settings changed; stop and reconfigure the existing user unit explicitly');
-  if (!previous) {
+  const legacy = unit.replace(workingDirectory, `WorkingDirectory=${quote(app)}\n`);
+  if (previous !== undefined && previous !== unit && previous !== legacy) throw new Error('ESF unit settings changed; stop and reconfigure the existing user unit explicitly');
+  if (previous !== unit) {
     await atomicWrite(file, unit);
     await chmod(file, 0o600);
   }
