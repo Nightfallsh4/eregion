@@ -6,6 +6,7 @@
  * definitions are resolved from this package, with project-local overrides.
  */
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { fileURLToPath } from "node:url";
 import oneForAll from "./one-for-all/index.js";
 import clarify from "./clarify/index.js";
 import openRouterDynamicModels from "./openrouter-dynamic-models/index.js";
@@ -29,6 +30,24 @@ export default function eregion(pi: ExtensionAPI): void {
 	butlerPersona(pi);
 	registerContext7Mcp(pi);
 	registerCoreProcessSkills(pi);
+	pi.registerCommand("esf-setup", {
+		description: "Start this project's local Eregion Software Factory and print its pairing link",
+		handler: async (args, ctx) => {
+			if (args.trim()) {
+				ctx.ui.notify("Usage: /esf-setup (run from the project root)", "warning");
+				return;
+			}
+			const app = fileURLToPath(new URL("../../apps/esf/", import.meta.url));
+			try {
+				const result = await pi.exec("node", ["--import", "tsx", "src/bootstrap/instance-cli.ts", "--setup", ctx.cwd], {
+					cwd: app, timeout: 60_000,
+				});
+				ctx.ui.notify(result.code === 0 ? result.stdout.trim() : result.stderr.trim() || "ESF setup failed", result.code === 0 ? "info" : "error");
+			} catch (error) {
+				ctx.ui.notify(`ESF setup failed: ${(error as Error).message}`, "error");
+			}
+		},
+	});
 
 	// Global installs may still leave an older project-local copy behind. In that
 	// case the package entrypoint must not register its equivalent again.

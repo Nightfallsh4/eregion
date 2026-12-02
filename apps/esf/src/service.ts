@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createConnection, createServer as createLocalServer, type Server } from 'node:net';
 import { join } from 'node:path';
@@ -10,14 +10,13 @@ import { openEsfStore, type EsfStore } from './durable-store.js';
 import { pairing, validCsrf } from './http/pairing.js';
 import { streamEvents } from './http/events.js';
 import { startDemoTasks } from './tasks/demo-task.js';
+import { controlSocket, type InstanceRegistration } from './bootstrap/instance.js';
+import { discoverRepos, enrolRepo, modelSetup, proposeRepoSetup, readEnrollment, type SetupTurn } from './bootstrap/onboard-repo.js';
+import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
 
-export interface InstanceConfig {
-  fixture: DemoFixture;
-  port?: number;
-  model?: string;
-  /** Used only by Node/Playwright fixtures, never exposed via HTTP or the demo CLI. */
-  testProvider?: boolean;
-}
+export type InstanceConfig = { port?: number; model?: string; testProvider?: boolean } & (
+  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn }
+);
 export interface EsfService {
   origin: string;
   store: EsfStore;
@@ -62,8 +61,9 @@ async function sessionSecret(root: string): Promise<Buffer> {
 }
 
 export async function startEsf(config: InstanceConfig): Promise<EsfService> {
-  assertFixture(config.fixture);
-  const { root } = config.fixture;
+  if (config.fixture) assertFixture(config.fixture);
+  const project = config.project;
+  const root = config.fixture?.root ?? project!.state;
   const id = createHash('sha256').update(root).digest('hex');
   const lease = createLocalServer((socket) => socket.destroy());
   // Linux's abstract namespace releases the exclusive writer lease on process exit.
@@ -87,17 +87,19 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
   try {
     const secret = await sessionSecret(root);
     const db = store = await openEsfStore(join(root, 'state.sqlite'));
-    await listen(http, { host: '127.0.0.1', port: config.port ?? 0 });
+    await listen(http, { host: '127.0.0.1', port: config.port ?? project?.port ?? 0 });
     const address = http.address();
     if (!address || typeof address === 'string') throw new Error('Missing dashboard address');
     const expectedHost = `127.0.0.1:${address.port}`;
     const origin = `http://${expectedHost}`;
-    const pairingSocket = join(root, `mint-${randomBytes(6).toString('hex')}.sock`);
+    const pairingSocket = project ? controlSocket(project) : join(root, `mint-${randomBytes(6).toString('hex')}.sock`);
+    if (project) await rm(pairingSocket, { force: true });
     const auth = pairing(secret, origin, id);
     mint = createLocalServer((socket) => { socket.on('error', () => socket.destroy()); socket.end(auth.mint()); });
     await listen(mint, { path: pairingSocket });
     await chmod(pairingSocket, 0o600);
-    const demo = tasks = startDemoTasks(db, config.fixture, { model: config.model, testProvider: config.testProvider });
+    const demo = config.fixture ? tasks = startDemoTasks(db, config.fixture, { model: config.model, testProvider: config.testProvider }) : undefined;
+    let settingUp = false;
 
     async function route(req: IncomingMessage, res: ServerResponse) {
       res.setHeader('Cache-Control', 'no-store');
@@ -111,8 +113,9 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 403, { error: 'Not a same-origin request' });
       }
       const path = req.url;
-      if (req.method === 'GET' && (path === '/' || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
-        const name = path === '/' ? 'index.html' : path!.slice(1);
+      const appPath = path === '/' || !!project && /^\/(?:setup|tasks\/[\w-]+|settings)$/.test(path ?? '');
+      if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
+        const name = appPath ? 'index.html' : path!.slice(1);
         const contents = await readFile(join(assets, name)).catch(() => null);
         if (!contents) return send(res, 404, { error: 'Build the dashboard first' });
         res.writeHead(200, { 'Content-Type': name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' });
@@ -131,11 +134,30 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
       // Cookies on a loopback host are not port-scoped. Require the
       // origin-held pairing verifier for reads as well as mutations.
       if (!csrf || !validCsrf(csrf, req.headers['x-esf-csrf'])) {
-        return send(res, 403, { error: 'Pair this browser with the fixture service' });
+        return send(res, 403, { error: 'Pair this browser with ESF' });
       }
-      if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot() });
+      if (project && path === '/api/v1/setup' && req.method === 'GET') {
+        const [enrolled, portable, repos] = await Promise.all([readEnrollment(project.root, root), readProjectConfig(project.root), discoverRepos(project.root)]);
+        return send(res, 200, { enrolled, portable, repos });
+      }
+      if (project && req.method === 'POST' && (path === '/api/v1/setup/propose' || path === '/api/v1/setup/enrol')) {
+        const input = await json(req) as { path?: unknown; target?: unknown; reviewService?: unknown; proposalId?: unknown } | null;
+        if (settingUp) throw new ActionConflict('Another setup action is in progress');
+        settingUp = true;
+        try {
+          if (path.endsWith('/propose') && relativeRepo(input?.path) && localTarget(input?.target)) {
+            return send(res, 200, await proposeRepoSetup({ root: project.root, state: root, path: input.path, target: input.target,
+              reviewService: input.reviewService, setup: config.setup ?? modelSetup(config.model) }));
+          }
+          if (path.endsWith('/enrol') && typeof input?.proposalId === 'string') {
+            return send(res, 200, await enrolRepo({ root: project.root, state: root, proposalId: input.proposalId }));
+          }
+          throw new TypeError('Choose a repo and local target or approve a setup proposal');
+        } finally { settingUp = false; }
+      }
+      if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot(), mode: project ? 'project' : 'fixture' });
       if (path === '/api/v1/events' && req.method === 'GET') return streamEvents(req, res, db);
-      if (path === '/api/v1/actions' && req.method === 'POST') {
+      if (demo && path === '/api/v1/actions' && req.method === 'POST') {
         const action = parseAction(await json(req));
         if (!action) return send(res, 400, { error: 'Invalid fixture action' });
         const { requestId, kind, input } = action;

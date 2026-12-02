@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { fixtureRequest, type Action, type Choice, type DecisionAction, type Snapshot } from '../../src/contracts.js';
 import { DemoRun } from './DemoRun.js';
 import { followEvents } from './events.js';
+import { Setup } from './Setup.js';
 
 const pairingKey = 'eregion-esf-pairing-verifier';
 async function api<T>(path: string, body?: unknown, csrf?: string): Promise<T> {
@@ -16,7 +17,7 @@ async function api<T>(path: string, body?: unknown, csrf?: string): Promise<T> {
 }
 
 export function App() {
-  const [state, setState] = useState<{ snapshot: Snapshot; csrf: string }>();
+  const [state, setState] = useState<{ snapshot: Snapshot; csrf: string; mode: 'fixture' | 'project' }>();
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
@@ -34,9 +35,9 @@ export function App() {
         localStorage.setItem(pairingKey, csrf);
       }
       if (!csrf) throw new Error('Open the pairing link printed by the launcher');
-      const { snapshot } = await api<{ snapshot: Snapshot }>('snapshot', undefined, csrf);
+      const { snapshot, mode } = await api<{ snapshot: Snapshot; mode: 'fixture' | 'project' }>('snapshot', undefined, csrf);
       if (stream.signal.aborted) return;
-      setState({ csrf, snapshot });
+      setState({ csrf, snapshot, mode });
       await followEvents({ csrf, cursor: snapshot.cursor, signal: stream.signal, reportConnection: setConnected,
         receive(next, reset) {
           setState((previous) => previous && (reset || next.cursor >= previous.snapshot.cursor) ? { ...previous, snapshot: next } : previous);
@@ -56,7 +57,7 @@ export function App() {
       await api('actions', { requestId: retry.current.id, kind, input }, state.csrf);
       retry.current = null;
       const current = await api<{ snapshot: Snapshot }>('snapshot', undefined, state.csrf);
-      setState((previous) => previous && previous.snapshot.cursor > current.snapshot.cursor ? previous : { ...current, csrf: state.csrf });
+      setState((previous) => previous && previous.snapshot.cursor > current.snapshot.cursor ? previous : { ...current, csrf: state.csrf, mode: state.mode });
       return true;
     } catch (err) { setError((err as Error).message); return false; }
     finally { setSending(false); }
@@ -68,6 +69,11 @@ export function App() {
   function decide(kind: DecisionAction['kind'], id: string, choice: Choice) {
     void sendAction(kind, { id, choice });
   }
+
+  if (state?.mode === 'project') return <>
+    <header className="top"><strong>Eregion Software Factory</strong><span className="badge">Phase 2 · Local only</span></header>
+    <main><Setup api={(path, body) => api(path, body, state.csrf)} onEnrolled={() => {}} /></main>
+  </>;
 
   return <>
     <header className="top"><strong>Eregion Software Factory</strong><span className="badge">Phase 1 · Local only</span></header>

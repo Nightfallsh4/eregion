@@ -1,0 +1,83 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import type { RepoCandidate, RepoEnrollment, SetupProposal } from '../../src/bootstrap/onboard-repo.js';
+import type { ProjectConfig, Target } from '../../src/project/config.js';
+
+export type Api = <T>(path: string, body?: unknown) => Promise<T>;
+export type SetupState = { repos: RepoCandidate[]; enrolled?: RepoEnrollment; portable: ProjectConfig };
+
+export function Setup({ api, onEnrolled }: { api: Api; onEnrolled: (row: RepoEnrollment) => void }) {
+  const [state, setState] = useState<SetupState>();
+  const [path, setPath] = useState('');
+  const [target, setTarget] = useState<Target | ''>('');
+  const [metadata, setMetadata] = useState('');
+  const [proposal, setProposal] = useState<SetupProposal>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  async function scan() {
+    setError(''); setBusy(true);
+    try {
+      const next = await api<SetupState>('setup');
+      setState(next);
+      setLoaded(true);
+      if (next.enrolled) onEnrolled(next.enrolled);
+      else if (next.portable.repo && next.repos.some((repo) => repo.path === next.portable.repo?.path)) {
+        setPath(next.portable.repo.path); setTarget(next.portable.repo.target);
+      }
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { void scan(); }, []);
+  const selected = state?.repos.find((row) => row.path === path);
+  async function propose(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true); setError(''); setProposal(undefined);
+    try {
+      setProposal(await api<SetupProposal>('setup/propose', { path, target, reviewService: metadata.trim() ? JSON.parse(metadata) : undefined }));
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function enrol() {
+    if (!proposal) return;
+    setBusy(true); setError('');
+    try {
+      const row = await api<RepoEnrollment>('setup/enrol', { proposalId: proposal.id });
+      setState((previous) => previous && { ...previous, enrolled: row });
+      setProposal(undefined);
+      onEnrolled(row);
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  return <section aria-labelledby="setup-title">
+    <p className="eyebrow">PROJECT SETUP / LOCAL ONLY</p>
+    <h1 id="setup-title">Set up a repository</h1>
+    {state?.enrolled ? <p><strong>Enrolled</strong> · <code>{state.enrolled.path}</code> → <code>{state.enrolled.target}</code></p> : <>
+      <p>Select one primary Git checkout and an existing local target. Nothing is enrolled until its approved quality profile lands.</p>
+      {error && <pre className="error" role="alert">Not enrolled · {error}</pre>}
+      {busy && <p role="status">{loaded ? 'Preparing or applying setup…' : 'Scanning for repositories…'}</p>}
+      {state && !state.repos.length && <p>No eligible Git repositories found. <button className="secondary" disabled={busy} onClick={() => void scan()}>Scan again</button></p>}
+      {!!state?.repos.length && <form onSubmit={propose}>
+        <label>Repository <select disabled={busy} value={path} onChange={(event) => { setPath(event.target.value); setTarget(''); setProposal(undefined); }}>
+          <option value="">Select a repository</option>{state.repos.map((row) => <option key={row.path} value={row.path}>{row.path === '.' ? 'Project root (.)' : row.path}</option>)}
+        </select></label>
+        <label>Local merge target <select disabled={busy || !selected} value={target} onChange={(event) => { setTarget(event.target.value as Target); setProposal(undefined); }}>
+          <option value="">Choose dev or main</option>{selected?.targets.map((row) => <option key={row.target} value={row.target}>{row.target} · quality profile {row.profile}</option>)}
+        </select></label>
+        {selected && !selected.targets.length && <p>This checkout needs an existing local <code>dev</code> or <code>main</code> branch.</p>}
+        <details><summary>Optional review service metadata</summary><p>Schema only in this phase. Setup will not start a service.</p>
+          <label htmlFor="review-metadata">Review service JSON</label><textarea id="review-metadata" disabled={busy} value={metadata} onChange={(event) => { setMetadata(event.target.value); setProposal(undefined); }} maxLength={4000} />
+        </details>
+        <button disabled={busy || !path || !target}>{error ? 'Retry setup' : 'Review & set up selected repo'}</button>
+      </form>}
+      {proposal && <div className="decision">
+        <h2>Review setup proposal</h2>
+        <p>{proposal.files.length ? 'Commit the quality setup and these supporting changes:' : `Keep the existing quality profile on ${proposal.target}.`}</p>
+        {proposal.files.length > 0 && <ul>{proposal.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul>}
+        <h3>Setup conversation</h3><ul>{proposal.conversation.map((text, i) => <li key={i}>{text}</li>)}</ul>
+        <p>Required checks passed: {proposal.checks.map((check) => check.name).join(', ')}. Service startup is not tested during setup.</p>
+        <button disabled={busy} onClick={() => void enrol()}>{proposal.files.length ? `Approve, commit to ${proposal.target} & enrol` : `Approve & enrol on ${proposal.target}`}</button>
+      </div>}
+    </>}
+  </section>;
+}
