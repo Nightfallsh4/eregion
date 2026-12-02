@@ -36,6 +36,7 @@ export class PiWorkflowAdapter {
   }
 
   async start(id: RunId, spec: RunSpec): Promise<RunRef> {
+    if (spec.workflow !== 'b') throw new ActionConflict('The fixture adapter supports /b only');
     if (await this.store.claimLaunch(id, spec)) await this.launch(id, spec);
     return { id };
   }

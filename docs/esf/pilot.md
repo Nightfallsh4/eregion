@@ -1,5 +1,20 @@
 # Eregion Software Factory — pilot runbook
 
+## Phase 3 work in progress: independent multi-repo `/b` pilot
+
+From the Eregion checkout, run `bun install --frozen-lockfile`, then `(cd apps/esf && bun install --frozen-lockfile && bun run build)`. Use `/esf-setup` from Pi in a **disposable project containing two primary Git checkouts**. Use the prerequisites and pairing steps below. In **Settings → Repository setup**, enrol `api` and `web` independently on their existing `dev` or `main` targets. Give each repo a locally runnable required check and a different small change to make.
+
+1. Ask the Project Manager for the two independent changes in one message. In **Waiting for you**, select **See other requests** to approve either repo first; the other row keeps its own approval. Use **Ask for changes** to revise one pending row. Older approvals cannot act on the replacement revision.
+2. Open **Workflows** and follow the link from each run to its parent task. An approved row can wait for a handoff or capacity; **Move to front** changes priority, not eligibility. **Settings → Execution** sets the project limit (default three) and routing mode. Automatic skips only routing approval for new assignments, not guarded checks.
+3. Approve the required workflow checks separately. A feature revision is not a landed revision. To exercise the batch guard, leave an unrelated edit in the second repo's target checkout before approving the final run. Verify neither `dev` (or `main`) moves. Restore only your test edit, choose **Retry merge**, and compare both reported landing revisions to the local Git refs. If an update is interrupted between repos, a partial landing is not **Done**; ESF reconciles its recorded intentions without rolling back an already-landed revision.
+
+```sh
+(cd apps/esf && bun run verify:phase 3)
+bun run verify:workflow-regression
+```
+
+The automated browser pilot uses a deterministic model and the real isolated Pi `/b` workflow, Worktrunk, and Git. The signed-in two-repo demonstration has not been performed. This build does **not** complete Phase 3: `/pbt`, `/pbr`, `/dpbt`, and `/dpbr` are not dispatchable from ESF yet, and full agent transcripts, per-agent pause/steer, and automatic bounded repair are not available. Tasks requiring combined integration proof are blocked. General network and credential grants, previews, retention, and notifications are not included. Do not advance to Phase 4 on these checks alone.
+
 ## Phase 2: Single-repository daily-use pilot
 
 From the Eregion checkout, install and build the app as described below. Make sure Pi loads the Eregion extension from that checkout. In Pi, **from the project directory**, run `/esf-setup`. It registers an instance, enables its systemd **user** unit at sign-in, and prints a stable loopback address and a short-lived, one-use pairing link. Open the link yourself. Run the command again to recover the address or pair another browser; the instance and port do not change. No root, systemd linger, or new provider login is required.

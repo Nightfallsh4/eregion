@@ -11,7 +11,7 @@ import { pairing, validCsrf } from './http/pairing.js';
 import { streamEvents } from './http/events.js';
 import { startDemoTasks } from './tasks/demo-task.js';
 import { controlSocket, type InstanceRegistration } from './bootstrap/instance.js';
-import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetup, readEnrollment, type SetupTurn } from './bootstrap/onboard-repo.js';
+import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetup, readEnrollments, type SetupTurn } from './bootstrap/onboard-repo.js';
 import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
 import { DirtyTarget, MovedTarget, RepoBusy } from './execution/project-git.js';
 import { startProjectManager, type ManagerTurn, type ResourceRef } from './tasks/manager.js';
@@ -119,7 +119,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 403, { error: 'Not a same-origin request' });
       }
       const path = req.url;
-      const appPath = path === '/' || !!project && /^\/(?:setup|(?:tasks|runs)\/[\w-]+|settings|workflows|evidence)$/.test(path ?? '');
+      const appPath = path === '/' || !!project && /^\/(?:setup|(?:tasks|runs)\/[\w-]+|settings(?:\/execution)?|workflows|evidence)$/.test(path ?? '');
       if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
         const name = appPath ? 'index.html' : path!.slice(1);
         const contents = await readFile(join(assets, name)).catch(() => null);
@@ -143,8 +143,8 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 403, { error: 'Pair this browser with ESF' });
       }
       if (project && path === '/api/v1/setup' && req.method === 'GET') {
-        const [enrolled, portable, repos, proposal] = await Promise.all([readEnrollment(project.root, root), readProjectConfig(project.root), discoverRepos(project.root), pendingRepoSetup(root)]);
-        return send(res, 200, { enrolled, portable, repos, proposal: enrolled ? undefined : proposal });
+        const [enrollments, portable, repos, proposal] = await Promise.all([readEnrollments(project.root, root), readProjectConfig(project.root), discoverRepos(project.root), pendingRepoSetup(root)]);
+        return send(res, 200, { enrollments, portable, repos, proposal });
       }
       if (project && req.method === 'POST' && (path === '/api/v1/setup/propose' || path === '/api/v1/setup/enrol')) {
         const input = await json(req) as { path?: unknown; target?: unknown; reviewService?: unknown; proposalId?: unknown } | null;
@@ -183,6 +183,13 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           return send(res, 202, await manager.applyTaskControl(input.id, input.action, requestId));
         }
         if (kind === 'merge.retry' && typeof input?.id === 'string') return send(res, 202, await manager.retryMerge(input.id, requestId));
+        if (kind === 'route.revise' && typeof input?.id === 'string' && typeof input.feedback === 'string' && typeof input.expectedRevision === 'number') {
+          return send(res, 202, await manager.reviseAssignment(input.id, input.expectedRevision, input.feedback, requestId));
+        }
+        if (kind === 'queue.prioritize' && typeof input?.id === 'string') return send(res, 202, await manager.moveToFront(input.id, requestId));
+        if (kind === 'execution.settings' && typeof input?.limit === 'number' && (input.routingMode === 'automatic' || input.routingMode === 'review-first')) {
+          return send(res, 202, await manager.settings(requestId, input.limit, input.routingMode));
+        }
         if (kind === 'brief.approve') return send(res, 202, await manager.approveDraft(requestId));
         throw new TypeError('Invalid project action');
       }

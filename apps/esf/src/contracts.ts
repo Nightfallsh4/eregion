@@ -2,10 +2,10 @@ export const fixtureRequest = 'Change the demo status label from Ready to Availa
 export const checkOperation = 'fixture.beforeQualityCheck';
 export type Choice = 'approve' | 'reject';
 export type ChatSubmission = { requestId: string; text: string };
-export type DecisionAction = { requestId: string; kind: 'route.resolve' | 'decision.resolve'; id: string; choice: Choice };
+export type DecisionAction = { requestId: string; kind: 'route.resolve' | 'decision.resolve'; id: string; choice: Choice; expectedRevision?: number };
 export type Action =
   | { requestId: string; kind: 'chat.submit'; input: { text: string } }
-  | { requestId: string; kind: DecisionAction['kind']; input: { id: string; choice: Choice } };
+  | { requestId: string; kind: DecisionAction['kind']; input: { id: string; choice: Choice; expectedRevision?: number } };
 
 export type DemoTask = {
   id: string;
@@ -31,9 +31,9 @@ export type RunId = string;
 export type RunSpec = {
   assignmentId: string;
   attempt: number;
-  workflow: 'b';
+  workflow: import('./tasks/routing.js').BuiltInWorkflow;
   workspace: import('./execution/workspace.js').Workspace;
-  project?: { request: string; brief?: string; commands: Record<string, string>; required: string[] };
+  project?: { request: string; brief?: string; commands: Record<string, string>; required: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[] };
 };
 export type RunRef = { id: RunId };
 export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };
@@ -43,6 +43,8 @@ export type RunObservation = RunRef & {
   commit?: string;
   detail?: string;
   handoff?: string;
+  nativeChecks?: import('./tasks/handoff.js').NativeCheck[];
+  activity?: { phase: string; at: number };
 };
 
 export class ActionConflict extends Error {}
@@ -56,7 +58,9 @@ export function parseAction(raw: unknown): Action | null {
   }
   if ((kind === 'route.resolve' || kind === 'decision.resolve') && typeof input?.id === 'string' &&
     /^[\w.:-]{1,140}$/.test(input.id) && (input.choice === 'approve' || input.choice === 'reject')) {
-    return { requestId, kind, input: { id: input.id, choice: input.choice } };
+    if (input.expectedRevision === undefined) return { requestId, kind, input: { id: input.id, choice: input.choice } };
+    if (kind !== 'route.resolve' || typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 1) return null;
+    return { requestId, kind, input: { id: input.id, choice: input.choice, expectedRevision: input.expectedRevision } };
   }
   return null;
 }

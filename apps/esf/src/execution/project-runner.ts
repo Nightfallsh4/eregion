@@ -20,7 +20,7 @@ export function projectRunDir(state: string, id: string) {
 }
 
 export async function prepareProjectRun(options: RunnerOptions, enrollment: RepoEnrollment, id: string,
-    assignmentId: string, request: string, brief?: string): Promise<ProjectRunSpec> {
+    assignmentId: string, request: string, brief?: string, handoffs?: NonNullable<RunSpec['project']>['handoffs']): Promise<ProjectRunSpec> {
   await probeIsolation();
   const repo = await canonicalRepo(options.root, enrollment.path);
   const base = await targetOid(repo, enrollment.target);
@@ -41,7 +41,7 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   const worktree = await createPinnedWorktree(dir, mirror, base);
   const spec: ProjectRunSpec = { assignmentId, attempt: 1, workflow: 'b',
     workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
-    project: { request, brief, commands, required } };
+    project: { request, brief, commands, required, handoffs } };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
   return spec;
 }
@@ -65,7 +65,11 @@ export async function observeProjectRun(state: string, id: string) {
   });
   if (!saved || saved.id !== id) return null;
   const live = !!saved.owner && await processIdentity(saved.owner.pid) === saved.owner.identity;
-  return { ...saved, live };
+  const activity = await readFile(join(dir, 'activity.json'), 'utf8').then((text) => JSON.parse(text) as WorkerStatus['activity']).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  return { ...saved, live, activity };
 }
 
 export async function suspendProjectRun(observation: WorkerStatus & { live: boolean }) {

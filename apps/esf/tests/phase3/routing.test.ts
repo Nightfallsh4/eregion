@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
+import { registerInstance } from '../../src/bootstrap/instance.js';
+import { enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js';
+import { startEsf } from '../../src/service.js';
+import type { ManagerTurn, ProjectSnapshot } from '../../src/tasks/manager.js';
+import { selectReadyRuns } from '../../src/execution/scheduler.js';
+
+const row = (repo: string) => ({ repo, workflow: 'b' as const, reason: 'A scoped change.', instruction: 'Change status.txt from Ready to Available' });
+async function project(t: TestContext, managerTurn: ManagerTurn) {
+  const temp = await mkdtemp(join(tmpdir(), 'esf-routing-'));
+  const root = join(temp, 'project');
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  for (const path of ['api', 'web']) {
+    const repo = join(root, path);
+    await mkdir(join(repo, '.pi'), { recursive: true });
+    await git(repo, 'init', '--initial-branch=dev', '--template=');
+    await writeFile(join(repo, '.pi/quality.json'), JSON.stringify({ commands: { unit: 'test -s status.txt' }, required: ['unit'], mergeTarget: 'dev' }));
+    await writeFile(join(repo, 'status.txt'), 'Ready\n');
+    await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'Initial');
+  }
+  const project = await registerInstance(root, join(temp, 'state'));
+  for (const path of ['api', 'web']) {
+    const proposal = await proposeRepoSetup({ root, state: project.state, path, target: 'dev' });
+    await enrolRepo({ root, state: project.state, proposalId: proposal.id });
+  }
+  const app = await startEsf({ project, managerTurn, testProvider: true });
+  t.after(() => app.close());
+  const ticket = new URL(await app.pairingLink()).hash.slice(1);
+  const pair = await fetch(`${app.origin}/api/v1/pair`, { method: 'POST', headers: { Origin: app.origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket }) });
+  assert.equal(pair.status, 200);
+  const { csrf } = await pair.json();
+  const headers = { Origin: app.origin, Cookie: pair.headers.get('set-cookie')!.split(';')[0], 'X-ESF-CSRF': csrf, 'Content-Type': 'application/json' };
+  const action = (requestId: string, kind: string, input: object) => fetch(`${app.origin}/api/v1/actions`, { method: 'POST', headers,
+    body: JSON.stringify({ requestId, kind, input }) });
+  async function until(predicate: (view: ProjectSnapshot) => unknown) {
+    const deadline = Date.now() + 20_000;
+    do {
+      const response = await fetch(`${app.origin}/api/v1/snapshot`, { headers });
+      assert.equal(response.status, 200);
+      const view = (await response.json()).snapshot.project as ProjectSnapshot;
+      if (predicate(view)) return view;
+      await wait(80);
+    } while (Date.now() < deadline);
+    assert.fail('Timed out waiting for durable project state');
+  }
+  return { action, until };
+}
+
+const plan: ManagerTurn = async ({ message }) => ({ kind: 'task', title: 'Change labels', instruction: 'Two independent changes.', integrationRequired: false,
+  assignments: message.revisionRequest ? [{ ...row('api'), reason: 'Revised API scope.' }] : [row('api'), row('web')] });
+
+test('stale_tab_cannot_approve_revised_row', async (t) => {
+  const { action, until } = await project(t, plan);
+  assert.equal((await action('chat', 'chat.submit', { text: 'Change the API and web labels' })).status, 202);
+  const first = (await until((view) => view.tasks[0]?.assignments?.length === 2)).tasks[0].assignments![0];
+  assert.equal((await action('revise', 'route.revise', { id: first.id, expectedRevision: 1, feedback: 'Narrow the API scope.' })).status, 202);
+  await until((view) => view.tasks[0]?.assignments?.[0]?.route.reason === 'Revised API scope.');
+  assert.equal((await action('stale', 'route.resolve', { id: first.id, expectedRevision: 1, choice: 'approve' })).status, 409);
+  const latest = (await until((view) => view.tasks[0]?.assignments?.[0]?.route.revision === 2)).tasks[0].assignments!;
+  assert.equal(latest[0].status, 'needs-approval');
+  assert.equal(latest[0].run, undefined);
+  assert.equal(latest[1].route.revision, 1);
+});
+
+test('approved_row_waits_for_dependency_and_its_parent_is_retained', async (t) => {
+  const { action, until } = await project(t, async () => ({ kind: 'task', title: 'Change labels', instruction: 'Two repo changes.', integrationRequired: false,
+    assignments: [row('api'), { ...row('web'), dependsOn: ['api'] }] }));
+  await action('chat', 'chat.submit', { text: 'Change the labels' });
+  const [api, web] = (await until((view) => view.tasks[0]?.assignments)).tasks[0].assignments!;
+  assert.equal((await action('web', 'route.resolve', { id: web.id, expectedRevision: 1, choice: 'approve' })).status, 202);
+  await action('priority', 'queue.prioritize', { id: web.id });
+  const view = await until((state) => state.tasks[0]?.assignments?.[1]?.priority === -1);
+  assert.equal(view.tasks[0].assignments![1].run, undefined);
+  assert.equal(web.parentId, api.id);
+  assert.equal(view.tasks[0].assignments![0].status, 'needs-approval');
+});
+
+test('new_repo_keeps_independent_approved_run', async (t) => {
+  const { action, until } = await project(t, async ({ task, message }) => task && message.context
+    ? { kind: 'extend', title: 'Change labels', instruction: 'Two independent changes.', integrationRequired: false, assignments: [row('web')] }
+    : { kind: 'task', title: 'Change labels', instruction: 'One change.', integrationRequired: false, assignments: [row('api')] });
+  await action('chat', 'chat.submit', { text: 'Change the API label' });
+  const first = (await until((view) => view.tasks.length)).tasks[0];
+  await action('approve', 'route.resolve', { id: first.id, expectedRevision: 1, choice: 'approve' });
+  const waiting = (await until((view) => view.tasks[0]?.run?.phase === 'waiting-for-check')).tasks[0];
+  await action('extend', 'chat.submit', { text: 'Also change the web label independently', context: { kind: 'task', id: first.id } });
+  const current = (await until((view) => view.tasks[0]?.assignments?.length === 2)).tasks[0].assignments!;
+  assert.equal(current[0].run?.id, waiting.run!.id);
+  assert.equal(current[0].route.choice, 'approve');
+  assert.equal(current[1].status, 'needs-approval');
+  await action('deny', 'decision.resolve', { id: waiting.run!.id, choice: 'reject' });
+  await until((view) => view.tasks[0]?.assignments?.[0]?.status === 'blocked');
+});
+
+test('priority_cannot_bypass_dependency_or_limit', () => {
+  const queue = [{ id: 'blocked', eligible: false }, { id: 'api' }, { id: 'web' }, { id: 'docs' }, { id: 'last' }];
+  assert.deepEqual(selectReadyRuns(queue, 0, 3), ['api', 'web', 'docs']);
+  assert.deepEqual(selectReadyRuns(queue, 2, 1), []);
+  assert.deepEqual(selectReadyRuns(queue, 0, 1), ['api'], 'a settled pause frees a slot');
+});

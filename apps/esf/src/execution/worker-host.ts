@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { Context } from '@earendil-works/pi-ai';
 import { trustedEnv } from '../bootstrap/fixture.js';
+import { atomicWrite } from '../project/config.js';
 import type { RunObservation, RunSpec } from '../contracts.js';
 import { processIdentity, type WorkerStatus } from './pi-adapter.js';
 import { operatorModel } from './provider-access.js';
@@ -26,6 +27,7 @@ let permitted = false;
 let denied = false;
 let checkedCommit: string | undefined;
 let handoff: string | undefined;
+let nativeChecks: RunObservation['nativeChecks'];
 let checks = 0;
 let generations = 0;
 let failed = 'The isolated /b worker did not return passing evidence';
@@ -34,7 +36,7 @@ const sockets = new Set<Socket>();
 const deadline = AbortSignal.timeout(15 * 60_000);
 
 async function status(phase: RunObservation['phase'], detail?: string, terminal = false) {
-  const value: WorkerStatus = { id, phase, nativeRunId: nativeRunId || undefined, detail, handoff,
+  const value: WorkerStatus = { id, phase, nativeRunId: nativeRunId || undefined, detail, handoff, nativeChecks,
     ...(phase === 'verified' ? { commit: checkedCommit } : {}), ...(terminal ? {} : { owner }) };
   const temporary = join(dir, 'status.next');
   await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
@@ -43,6 +45,7 @@ async function status(phase: RunObservation['phase'], detail?: string, terminal 
 
 async function main() {
   await status('starting');
+  if (spec.workflow !== 'b') throw new Error('This worker only supports /b');
   if (dirname(dirname(dir)) !== process.cwd() || await realpath(dir) !== dir || await realpath(spec.workspace.privateRepo) !== spec.workspace.privateRepo ||
     spec.workspace.privateRepo !== join(spec.project ? dir : process.cwd(), 'private-repo') || !(await lstat(spec.workspace.privateRepo)).isDirectory()) {
     throw new Error('Invalid worker workspace identity');
@@ -52,8 +55,13 @@ async function main() {
   failed = 'The isolated /b worker did not return passing evidence';
   const brokerDir = await mkdtemp(join(tmpdir(), 'esf-broker-'));
   const endpoint = join(brokerDir, 'worker.sock');
-  async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string }, signal: AbortSignal) {
+  async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string; phase?: string }, signal: AbortSignal) {
     if (request.kind === 'capabilities') return model.capabilities;
+    if (request.kind === 'activity' && spec.project && /^[\w.-]{1,100}$/.test(request.nativeRunId ?? '') &&
+      (!nativeRunId || request.nativeRunId === nativeRunId) && /^[a-z][a-z -]{0,48}$/.test(request.phase ?? '')) {
+      await atomicWrite(join(dir, 'activity.json'), JSON.stringify({ phase: request.phase, at: Date.now() }));
+      return true;
+    }
     if (request.kind === 'model' && !denied && !checkedCommit && ++generations <= 12 &&
       Array.isArray(request.messages) && request.messages.length <= 80) {
       return model.complete({ messages: request.messages }, AbortSignal.any([signal, AbortSignal.timeout(180_000), deadline]));
@@ -85,6 +93,11 @@ async function main() {
       checkedCommit = request.commit;
       const report = (request as { handoff?: unknown }).handoff;
       if (spec.project && typeof report === 'string') handoff = report.slice(0, 4000);
+      const results = (request as { nativeChecks?: RunObservation['nativeChecks'] }).nativeChecks;
+      if (spec.project && Array.isArray(results) && results.length === spec.project.required.length &&
+        results.every((check, index) => check?.name === spec.project!.required[index] && check.exitCode === 0)) {
+        nativeChecks = results.map(({ name, exitCode }) => ({ name, exitCode }));
+      }
       return true;
     }
     throw new Error('Unrecognised or out-of-scope worker request');

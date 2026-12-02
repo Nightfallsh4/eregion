@@ -164,8 +164,8 @@ export async function withRepoLock<T>(repo: string, run: () => Promise<T>) {
   finally { await new Promise<void>((resolve) => lock.close(() => resolve())); }
 }
 
-export async function updateLocalTarget(repo: string, target: Target, base: string, candidate: string, portableAtRoot = false) {
-  if (!localTarget(target) || !oid.test(base) || !oid.test(candidate)) throw new Error('Invalid target update');
+export async function preflightLocalTarget(repo: string, target: Target, base: string, portableAtRoot = false) {
+  if (!localTarget(target) || !oid.test(base)) throw new Error('Invalid target preflight');
   const ref = `refs/heads/${target}`;
   // Parse NUL-delimited worktree records. Branch names are never inferred from HEAD.
   const rows = (await git(repo, 'worktree', 'list', '--porcelain', '-z')).split('\0\0');
@@ -186,6 +186,13 @@ export async function updateLocalTarget(repo: string, target: Target, base: stri
     }
   }
   if (await targetOid(repo, target) !== base) throw new MovedTarget('Local target moved');
+  return checkout;
+}
+
+export async function updateLocalTarget(repo: string, target: Target, base: string, candidate: string, portableAtRoot = false) {
+  if (!oid.test(candidate)) throw new Error('Invalid target update');
+  const checkout = await preflightLocalTarget(repo, target, base, portableAtRoot);
+  const ref = `refs/heads/${target}`;
   if (base === candidate) return;
   await git(repo, 'merge-base', '--is-ancestor', base, candidate);
   if (checkout) {

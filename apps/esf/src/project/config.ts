@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 
 export type Target = 'dev' | 'main';
 export type RepoSelection = { path: string; target: Target };
-export type ProjectConfig = { repo?: RepoSelection };
+export type ProjectConfig = { repo?: RepoSelection; repos?: RepoSelection[] };
 export function localTarget(value: unknown): value is Target { return value === 'dev' || value === 'main'; }
 export function relativeRepo(value: unknown): value is string {
   return typeof value === 'string' && (value === '.' || !!value && !isAbsolute(value) &&
@@ -44,10 +44,16 @@ export async function readProjectConfig(root: string): Promise<ProjectConfig> {
   if (!dir) return {};
   const value = await readJson(join(dir, 'project.json')) as ProjectConfig | undefined;
   if (!value) return {};
-  if (!relativeRepo(value.repo?.path) || !localTarget(value.repo?.target)) throw new Error('Invalid portable repo selection');
-  return { repo: { path: value.repo.path, target: value.repo.target } };
+  const rows = value.repos ?? [value.repo];
+  if (!Array.isArray(rows) || !rows.length || rows.some((row) => !relativeRepo(row?.path) || !localTarget(row?.target)) ||
+    new Set(rows.map((row) => row?.path)).size !== rows.length) throw new Error('Invalid portable repo selection');
+  const repos = (rows as RepoSelection[]).map(({ path, target }) => ({ path, target }));
+  return repos.length === 1 ? { repo: repos[0] } : { repos };
 }
 
 export async function saveRepoSelection(root: string, repo: RepoSelection) {
-  await atomicWrite(join(await portableDir(root, true), 'project.json'), `${JSON.stringify({ repo }, null, 2)}\n`);
+  const current = await readProjectConfig(root);
+  const repos = (current.repos ?? (current.repo ? [current.repo] : [])).filter((row) => row.path !== repo.path);
+  repos.push(repo);
+  await atomicWrite(join(await portableDir(root, true), 'project.json'), `${JSON.stringify(repos.length === 1 ? { repo } : { repos }, null, 2)}\n`);
 }

@@ -2,15 +2,21 @@ import { useEffect, useRef, useState } from 'react';
 import type { ProjectSnapshot } from '../../src/tasks/manager.js';
 import { Setup, type Api } from './Setup.js';
 import { TaskPage, taskStatus } from './TaskPage.js';
+import { ApprovalQueue, taskRows } from './ApprovalQueue.js';
+import { Workflows } from './Workflows.js';
+import { RunPage } from './RunPage.js';
 import { ProjectManagerDrawer, type Go, type SendAction } from './ProjectManagerDrawer.js';
 
 export function Project({ state, api, send, disabled, connectionError }: { state: ProjectSnapshot; api: Api; send: SendAction; disabled: boolean; connectionError: string }) {
   const [path, setPath] = useState(location.pathname);
   const [open, setOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
-  const task = state.tasks.find((item) => path === `/tasks/${item.id}` || (!!item.run && path === `/runs/${item.run.id}`));
+  const run = state.tasks.flatMap(taskRows).find((row) => row.run && path === `/runs/${row.run.id}`);
+  const task = state.tasks.find((item) => path === `/tasks/${item.id}` || run && item.id === (run.parentId ?? run.id));
   const setup = path === '/setup' || (!state.enrolled && path === '/');
-  const settings = path === '/settings';
+  const settings = path === '/settings' || path === '/settings/execution';
+  const assigned = state.tasks.flatMap(taskRows);
+  const active = assigned.filter((row) => ['running', 'waiting-for-check', 'stopping'].includes(row.status)).length;
   const isRuns = path === '/workflows';
   const isEvidence = path === '/evidence';
   const title = task?.title ?? (setup ? 'Setup' : settings ? 'Settings' : isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Overview');
@@ -35,27 +41,47 @@ export function Project({ state, api, send, disabled, connectionError }: { state
     <div className={`project-layout${open ? ' with-drawer' : ''}`}>
       <main>
         {connectionError && <p className="error" role="alert">{connectionError}</p>}
-        {setup ? <Setup api={api} onEnrolled={() => {}} /> : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} /> : settings ? <>
+        {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} go={go} send={send} disabled={disabled} />
+          : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} /> : settings ? <>
           <p className="eyebrow">SETTINGS / PROJECT</p><h1>Settings</h1>
-          <section><h2>Execution and repos</h2><p>Review first · `/b` · One enrolled repository</p><a href="/setup" onClick={(event) => go(event, '/setup')}>Repository setup</a></section>
+          <section><h2>Execution and repos</h2>
+            <form key={`${state.limit}-${state.routingMode}`} onSubmit={(event) => {
+              event.preventDefault(); const data = new FormData(event.currentTarget);
+              void send('execution.settings', { limit: Number(data.get('limit')), routingMode: data.get('routingMode') });
+            }}>
+              <label>Workflow limit <input name="limit" type="number" min={1} max={32} required defaultValue={state.limit ?? 3} /></label>
+              <label>Routing mode <select name="routingMode" defaultValue={state.routingMode ?? 'review-first'}>
+                <option value="review-first">Review first</option><option value="automatic">Automatic</option>
+              </select></label>
+              <button disabled={disabled}>Save execution settings</button>
+            </form>
+            <ul>{state.enrollments?.map((repo) => <li key={repo.path}><code>{repo.path}</code> → <code>{repo.target}</code></li>)}</ul>
+            <a href="/setup" onClick={(event) => go(event, '/setup')}>Repository setup</a>
+          </section>
           <section><h2>Project brief</h2>{state.brief ? <><p>Approved revision {state.brief.revision}</p><pre>{state.brief.text}</pre></> : state.briefDraft ? <>
             <p>The draft is optional and does not block work.</p><pre>{state.briefDraft}</pre><button disabled={disabled} onClick={() => void send('brief.approve')}>Approve brief</button>
           </> : <p>Enrol a repository to draft a brief.</p>}</section>
         </> : (path === '/' || isRuns || isEvidence) ? <>
-          <p className="eyebrow">PHASE 2 / REVIEW FIRST / LOCAL ONLY</p>
+          <p className="eyebrow">LOCAL ONLY / {state.routingMode === 'automatic' ? 'AUTOMATIC' : 'REVIEW FIRST'}</p>
           <h1>{isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Factory floor'}</h1>
-          {!state.enrolled ? <p><a href="/setup" onClick={(event) => go(event, '/setup')}>Set up a repository</a> to get started.</p> : <p><code>{state.enrolled.path}</code> → <code>{state.enrolled.target}</code> · Assign a small task in Project Manager chat.</p>}
-          <section><h2>{isRuns ? 'Parent tasks and runs' : isEvidence ? 'Verified workflow outputs' : 'Project tasks'}</h2>
-            {state.tasks.filter((item) => isRuns ? item.run : isEvidence ? item.run?.phase === 'feature-ready' : true).map((item) => <div key={item.id} className="task-row">
-              <a href={`/tasks/${item.id}`} onClick={(event) => go(event, `/tasks/${item.id}`)}>#{item.number} · {item.title}</a>
-              <span>{taskStatus[item.status]}{item.run && isRuns ? ` · ${item.run.phase}` : ''}</span>
-            </div>)}
-            {!state.tasks.length && <p>No tasks yet.</p>}
-          </section>
+          {isRuns || isEvidence ? <Workflows tasks={state.tasks} evidence={isEvidence} go={go} send={send} disabled={disabled} /> : <>
+            <ApprovalQueue tasks={state.tasks} go={go} send={send} disabled={disabled} />
+            <section><h2>Project execution</h2>
+              <p>Active workflows: {active} / {state.limit ?? 3} · <a href="/settings/execution" onClick={(event) => go(event, '/settings/execution')}>Change project limit</a> · <a href="/workflows" onClick={(event) => go(event, '/workflows')}>Open launch queue</a></p>
+              <p>{state.enrollments?.length ?? 0} enrolled repos · Assign work in Project Manager chat.</p>
+            </section>
+            <section><h2>Project tasks</h2>
+              {state.tasks.map((item) => <div key={item.id} className="task-row">
+                <a href={`/tasks/${item.id}`} onClick={(event) => go(event, `/tasks/${item.id}`)}>#{item.number} · {item.title}</a>
+                <span>{item.partial && item.status !== 'done' ? 'Partial merge' : taskStatus[item.status]}</span>
+              </div>)}
+              {!state.tasks.length && <p>No tasks yet.</p>}
+            </section>
+          </>}
         </> : <><h1>Task not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
       </main>
       <ProjectManagerDrawer open={open} close={() => { setOpen(false); toggle.current?.focus(); }} messages={state.messages}
-        context={task ? { kind: 'task', id: task.id } : undefined} contextLabel={task ? `Task #${task.number} · ${task.title}` : undefined}
+        context={run?.run ? { kind: 'run', id: run.run.id } : task ? { kind: 'task', id: task.id } : undefined} contextLabel={task ? `Task #${task.number} · ${task.title}` : undefined}
         send={send} disabled={disabled || !state.enrolled} go={go} />
     </div>
   </>;

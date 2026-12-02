@@ -92,9 +92,24 @@ export const modelSetup = (model = ''): SetupTurn => async ({ workspace, force }
   return data;
 };
 
+async function enrolledRows(state: string): Promise<RepoEnrollment[]> {
+  const saved = await readJson(join(await canonicalOwnedDirectory(state), 'enrolled.json')) as RepoEnrollment | RepoEnrollment[] | undefined;
+  return Array.isArray(saved) ? saved : saved ? [saved] : [];
+}
+
+export async function readEnrollments(root: string, state: string): Promise<RepoEnrollment[]> {
+  const rows = await enrolledRows(state);
+  return (await Promise.all(rows.map(async (row) => {
+    try { return await validateEnrollment(root, row); } catch { return undefined; }
+  }))).filter((row) => row !== undefined);
+}
+
 export async function readEnrollment(root: string, state: string): Promise<RepoEnrollment | undefined> {
-  const row = await readJson(join(state, 'enrolled.json')) as RepoEnrollment | undefined;
-  if (!row) return;
+  const row = (await enrolledRows(state))[0];
+  return row && validateEnrollment(root, row);
+}
+
+async function validateEnrollment(root: string, row: RepoEnrollment): Promise<RepoEnrollment> {
   const repo = await canonicalRepo(root, row.path);
   if (!localTarget(row.target) || !oid.test(row.commit)) throw new Error('Invalid enrolment');
   const tip = await targetOid(repo, row.target);
@@ -107,7 +122,7 @@ export async function readEnrollment(root: string, state: string): Promise<RepoE
 export async function proposeRepoSetup(input: RepoSetupRequest): Promise<SetupProposal> {
   await probeIsolation();
   await canonicalOwnedDirectory(input.state);
-  if (await readEnrollment(input.root, input.state)) throw new ActionConflict('Phase 2 supports one enrolled repo');
+  if ((await enrolledRows(input.state)).some((row) => row.path === input.path)) throw new ActionConflict('This repo is already enrolled');
   const repo = await canonicalRepo(input.root, input.path);
   const base = await targetOid(repo, input.target);
   const id = randomUUID();
@@ -168,10 +183,11 @@ export async function enrolRepo({ root, state, proposalId }: SetupApproval): Pro
   const dir = join(state, `setup-${proposalId}`);
   const proposal = await readJson(join(await canonicalOwnedDirectory(dir), 'proposal.json')) as SetupProposal | undefined;
   if (!proposal || proposal.id !== proposalId || !localTarget(proposal.target) || !oid.test(proposal.base) || !oid.test(proposal.commit)) throw new ActionConflict('Setup proposal is unavailable');
-  const enrolled = await readEnrollment(root, state);
+  const rows = await enrolledRows(state);
+  const enrolled = rows.find((row) => row.path === proposal.path);
   if (enrolled) {
-    if (enrolled.path === proposal.path && enrolled.target === proposal.target && enrolled.commit === proposal.commit) return enrolled;
-    throw new ActionConflict('Phase 2 supports one enrolled repo');
+    if (enrolled.target === proposal.target && enrolled.commit === proposal.commit) return validateEnrollment(root, enrolled);
+    throw new ActionConflict('This repo is already enrolled');
   }
   const repo = await canonicalRepo(root, proposal.path);
   return withRepoLock(repo, async () => {
@@ -194,7 +210,7 @@ export async function enrolRepo({ root, state, proposalId }: SetupApproval): Pro
     if (config.mergeTarget !== proposal.target) throw new Error('Approved quality profile is not on the selected target');
     const row = { path: proposal.path, target: proposal.target, commit: proposal.commit };
     await saveRepoSelection(root, { path: row.path, target: row.target });
-    await atomicWrite(join(state, 'enrolled.json'), JSON.stringify(row));
+    await atomicWrite(join(state, 'enrolled.json'), JSON.stringify([...rows, row]));
     await rm(join(state, 'pending-setup.json'), { force: true });
     return row;
   });

@@ -1,4 +1,5 @@
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { workerFileAllowed } from './tool-scope.js';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { BrokerModel } from '../src/execution/provider-access.js';
@@ -27,10 +28,11 @@ export default async function provider(pi: ExtensionAPI) {
       return stream;
     },
   });
-  pi.on('tool_call', (event) => {
+  const fixture = !existsSync('/tmp/esf-task.json');
+  pi.on('tool_call', async (event) => {
     const { path } = event.input as { path?: string };
-    if (!['read', 'edit', 'write'].includes(event.toolName) || !path || resolve('/workspace', path) !== '/workspace/status.txt') {
-      return { block: true, reason: 'This demo only permits Builder tools on status.txt' };
+    if (!await workerFileAllowed('/workspace', event.toolName, path, fixture)) {
+      return { block: true, reason: fixture ? 'This demo only permits Builder tools on status.txt' : 'This tool or path is outside the assigned repo file scope' };
     }
   });
 }
