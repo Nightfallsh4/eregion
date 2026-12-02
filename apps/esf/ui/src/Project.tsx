@@ -11,12 +11,16 @@ export function Project({ state, api, send, disabled, connectionError }: { state
   const [path, setPath] = useState(location.pathname);
   const [open, setOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
-  const run = state.tasks.flatMap(taskRows).find((row) => row.run && path === `/runs/${row.run.id}`);
+  const runRoute = /^\/runs\/([\w-]+)(?:\/agents\/([\w-]+))?$/.exec(path);
+  const assigned = state.tasks.flatMap(taskRows);
+  const runRow = runRoute && assigned.find((row) => row.run?.id === runRoute[1] || row.earlierRuns?.some((run) => run.id === runRoute[1]));
+  const earlier = Boolean(runRow && runRow.run?.id !== runRoute?.[1]);
+  const run = runRow && (earlier ? { ...runRow, run: runRow.earlierRuns?.find((item) => item.id === runRoute?.[1]), agentControls: undefined } : runRow);
+  const agent = run?.run?.agents?.find((item) => item.role === runRoute?.[2]);
   const task = state.tasks.find((item) => path === `/tasks/${item.id}` || run && item.id === (run.parentId ?? run.id));
   const setup = path === '/setup' || (!state.enrolled && path === '/');
   const settings = path === '/settings' || path === '/settings/execution';
-  const assigned = state.tasks.flatMap(taskRows);
-  const active = assigned.filter((row) => ['running', 'waiting-for-check', 'stopping'].includes(row.status)).length;
+  const active = assigned.filter((row) => row.agentControls?.slot !== false && ['running', 'waiting-for-design', 'waiting-for-check', 'stopping'].includes(row.status)).length;
   const isRuns = path === '/workflows';
   const isEvidence = path === '/evidence';
   const title = task?.title ?? (setup ? 'Setup' : settings ? 'Settings' : isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Overview');
@@ -41,7 +45,7 @@ export function Project({ state, api, send, disabled, connectionError }: { state
     <div className={`project-layout${open ? ' with-drawer' : ''}`}>
       <main>
         {connectionError && <p className="error" role="alert">{connectionError}</p>}
-        {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} go={go} send={send} disabled={disabled} />
+        {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} agentId={runRoute?.[2]} earlier={earlier} go={go} send={send} disabled={disabled} />
           : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} /> : settings ? <>
           <p className="eyebrow">SETTINGS / PROJECT</p><h1>Settings</h1>
           <section><h2>Execution and repos</h2>
@@ -81,7 +85,8 @@ export function Project({ state, api, send, disabled, connectionError }: { state
         </> : <><h1>Task not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
       </main>
       <ProjectManagerDrawer open={open} close={() => { setOpen(false); toggle.current?.focus(); }} messages={state.messages}
-        context={run?.run ? { kind: 'run', id: run.run.id } : task ? { kind: 'task', id: task.id } : undefined} contextLabel={task ? `Task #${task.number} · ${task.title}` : undefined}
+        context={run?.run ? { kind: 'run', id: run.run.id, agent: agent?.role } : task ? { kind: 'task', id: task.id } : undefined}
+        contextLabel={agent && run ? `${run.route.repo} workflow · ${agent.role} conversation` : task ? `Task #${task.number} · ${task.title}` : undefined}
         send={send} disabled={disabled || !state.enrolled} go={go} />
     </div>
   </>;

@@ -1,19 +1,30 @@
 # Eregion Software Factory — pilot runbook
 
-## Phase 3 work in progress: independent multi-repo `/b` pilot
+## Phase 3: independent multi-repo pilot
 
 From the Eregion checkout, run `bun install --frozen-lockfile`, then `(cd apps/esf && bun install --frozen-lockfile && bun run build)`. Use `/esf-setup` from Pi in a **disposable project containing two primary Git checkouts**. Use the prerequisites and pairing steps below. In **Settings → Repository setup**, enrol `api` and `web` independently on their existing `dev` or `main` targets. Give each repo a locally runnable required check and a different small change to make.
 
 1. Ask the Project Manager for the two independent changes in one message. In **Waiting for you**, select **See other requests** to approve either repo first; the other row keeps its own approval. Use **Ask for changes** to revise one pending row. Older approvals cannot act on the replacement revision.
 2. Open **Workflows** and follow the link from each run to its parent task. An approved row can wait for a handoff or capacity; **Move to front** changes priority, not eligibility. **Settings → Execution** sets the project limit (default three) and routing mode. Automatic skips only routing approval for new assignments, not guarded checks.
-3. Approve the required workflow checks separately. A feature revision is not a landed revision. To exercise the batch guard, leave an unrelated edit in the second repo's target checkout before approving the final run. Verify neither `dev` (or `main`) moves. Restore only your test edit, choose **Retry merge**, and compare both reported landing revisions to the local Git refs. If an update is interrupted between repos, a partial landing is not **Done**; ESF reconciles its recorded intentions without rolling back an already-landed revision.
+3. Try `/pbr` in one repo and `/b` in the other. From the `/pbr` run, open **reviewer conversation** and select **Pause agent**. **Pause requested** means the current action is still settling. Once paused, send an instruction; it remains queued until you select **Resume** and a slot is available. The other repo can continue. Tool output is collapsed, including failed calls. `/pbt` and `/dpbt` report Tester evidence; `/pbr` and `/dpbr` report Reviewer evidence. The design workflows also ask for separate approval of the mockup before building.
+4. Approve the required workflow checks separately. A feature revision is not a landed revision. To exercise the batch guard, leave an unrelated edit in the second repo's target checkout before approving the final run. Verify neither `dev` (or `main`) moves. Restore only your test edit, choose **Retry merge**, and compare both reported landing revisions to the local Git refs. If an update is interrupted between repos, a partial landing is not **Done**; ESF reconciles its recorded intentions without rolling back an already-landed revision.
 
 ```sh
 (cd apps/esf && bun run verify:phase 3)
 bun run verify:workflow-regression
 ```
 
-The automated browser pilot uses a deterministic model and the real isolated Pi `/b` workflow, Worktrunk, and Git. The signed-in two-repo demonstration has not been performed. This build does **not** complete Phase 3: `/pbt`, `/pbr`, `/dpbt`, and `/dpbr` are not dispatchable from ESF yet, and full agent transcripts, per-agent pause/steer, and automatic bounded repair are not available. Tasks requiring combined integration proof are blocked. General network and credential grants, previews, retention, and notifications are not included. Do not advance to Phase 4 on these checks alone.
+A specific unmet requirement identified in feature review can trigger a focused repair, using the last verified feature for that repo as its base. Other repos keep their successful work. After three fresh failed fixes for the same requirement, ESF blocks and shows the finding and earlier runs. Internal workflow rounds and resuming an existing run do not count as fresh fixes. A lost worker is not automatically replayed from an uncertain checkpoint; only `/b` supports relaunch from a confirmed pre-check checkpoint in this pilot.
+
+The default suites use a deterministic provider with real isolated Pi workflows, Worktrunk, and Git. To run the signed-in browser smoke against two disposable fixtures using Pi’s default provider and model:
+
+```sh
+(cd apps/esf && ESF_SIGNED_IN_SMOKE=1 bun run test:browser tests/browser/phase3.spec.ts)
+```
+
+`ESF_SMOKE_MODEL=provider/model` overrides the model. This smoke starts the loopback service directly, not via `/esf-setup` or systemd. It prints the disposable fixture path and retains it for inspection. The signed-in smoke passed on retry: the dirty second target blocked both ref updates, then both clean targets matched their landing receipts. The first attempt blocked before publishing a feature; its cause was not captured.
+
+**Sign-off:** gather operator feedback on routing, status, and repair clarity before advancing. Tasks requiring combined integration proof still block. General network and credential grants, executable previews, retention, and notifications are outside this phase.
 
 ## Phase 2: Single-repository daily-use pilot
 

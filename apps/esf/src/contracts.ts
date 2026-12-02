@@ -38,12 +38,15 @@ export type RunSpec = {
 export type RunRef = { id: RunId };
 export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };
 export type RunObservation = RunRef & {
-  phase: 'starting' | 'build' | 'waiting-for-check' | 'checking' | 'verified' | 'feature-ready' | 'rejected' | 'blocked';
+  phase: 'starting' | 'build' | 'waiting-for-design' | 'waiting-for-check' | 'checking' | 'verified' | 'feature-ready' | 'rejected' | 'blocked';
   nativeRunId?: string;
   commit?: string;
   detail?: string;
   handoff?: string;
   nativeChecks?: import('./tasks/handoff.js').NativeCheck[];
+  nativeHandoff?: import('./tasks/handoff.js').NativeRunReport['handoffs'][number];
+  design?: { digest: string; source: string; summary: string };
+  agents?: import('./execution/agent-session.js').AgentView[];
   activity?: { phase: string; at: number };
 };
 

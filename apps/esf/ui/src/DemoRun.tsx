@@ -2,6 +2,7 @@ import type { Choice, DecisionAction, DemoTask, RunObservation } from '../../src
 
 const names: Record<RunObservation['phase'], string> = {
   starting: 'Starting isolated workflow', build: 'Building', 'waiting-for-check': 'Waiting for check decision',
+  'waiting-for-design': 'Waiting for design approval',
   checking: 'Checking', verified: 'Verifying the feature commit', 'feature-ready': 'Feature ready',
   rejected: 'Check rejected', blocked: 'Workflow blocked',
 };

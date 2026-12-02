@@ -7,7 +7,7 @@ export type NativeCheck = { name: string; exitCode: number };
 export type NativeRunReport = {
   workflow: BuiltInWorkflow; revision: string; requirements: readonly string[]; completed: boolean;
   required: readonly string[]; checks: readonly NativeCheck[];
-  handoffs: readonly { phase: string; testStage?: string; status?: string; summary: string; reviewedAcceptanceCriteria?: readonly string[] }[];
+  handoffs: readonly { phase: string; testStage?: string; status?: string; summary: string; reviewedAcceptanceCriteria?: string[] }[];
 };
 export type RequirementEvidence = {
   requirement: string; source: 'builder' | 'tester' | 'reviewer'; revision: string;

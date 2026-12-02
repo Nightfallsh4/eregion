@@ -17,6 +17,7 @@ import {
 	type ExtensionCommandContext,
 } from "@mariozechner/pi-coding-agent";
 import { PHASE_TIMEOUT_MS } from "./constants.js";
+import { esfWorkflow } from "./esf-workflow.js";
 import {
 	resolveFactoryPhase,
 	type PinnedAgentProfile,
@@ -443,6 +444,17 @@ export function buildPiSubagentArgs(
 export async function runSubagent(
 	options: SubagentOptions,
 ): Promise<AgentResult> {
+	const events = esfWorkflow()?.agentEvent;
+	if (!events) return executeSubagent(options);
+	await events(options.agentName, options.phase, 'started');
+	try {
+		return await executeSubagent({ ...options, permissionContext: undefined, tui: undefined });
+	} finally {
+		await events(options.agentName, options.phase, 'finished');
+	}
+}
+
+async function executeSubagent(options: SubagentOptions): Promise<AgentResult> {
 	const pinned = options.factoryProfiles
 		? resolveFactoryPhase(
 				options.factoryProfiles,

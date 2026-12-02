@@ -1,17 +1,63 @@
+import { setTimeout as wait } from 'node:timers/promises';
+import type { AssistantMessage, Context, TextContent, ToolCall } from '@earendil-works/pi-ai';
 import type { DemoModel } from '../../src/execution/provider-access.js';
+import type { BuiltInWorkflow } from '../../src/tasks/routing.js';
 
-export function fixtureProvider(): DemoModel {
+const criterion = 'Change status.txt from Ready to Available';
+const check = 'test -s status.txt && if test -f status.test.sh; then sh status.test.sh; fi';
+function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | ToolCall)[] {
+  const start = context.messages.findLastIndex((message) => message.role === 'user' && JSON.stringify(message.content).includes('Task:'));
+  const user = context.messages[start];
+  const task = user?.role === 'user' ? typeof user.content === 'string' ? user.content : user.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('') : '';
+  const turns = context.messages.slice(Math.max(0, start + 1)).filter((message) => message.role === 'toolResult');
+  const write = (path: string, content: string, id = 'write') => ({ type: 'toolCall' as const, id: `fixture-${id}`, name: 'write', arguments: { path, content } });
+  const report = (phase: string, data: Record<string, unknown> = {}) => [{ type: 'text' as const,
+    text: `\u0060\u0060\u0060json\n${JSON.stringify({ phase, iteration: 1, summary: `Fixture ${phase} checked the configured label.`, artifacts: [], decisions: [], ...data })}\n\u0060\u0060\u0060` }];
+  const artifact = (path: string, action = 'created') => ({ path, description: 'Fixture evidence', action });
+  if (workflow !== 'b' && task.includes('Create an isolated, reviewable static UI mockup')) {
+    const path = '/workspace/acache/esf-design/index.html';
+    return turns.length ? report('design', { artifacts: [artifact(path)] }) : [write(path, '<main><p>Available</p></main>')];
+  }
+  if (workflow !== 'b' && /Task: Plan this/.test(task)) {
+    const builder = /(?:Builder plan|implementation instructions) at ([^;\n]+)/.exec(task)?.[1];
+    const tester = /Tester test cases and scenarios at (\S+)\. Variant/.exec(task)?.[1];
+    if (!builder) throw new Error('Fixture could not locate the reserved plan');
+    if (!turns.length) return [write(builder, `# Status label\n\n## Acceptance Criteria\n\n- ${criterion}\n`, 'builder-plan')];
+    if (tester && turns.length === 1) return [write(tester, `# Tests\n\nCASE-1: check the status file.\n\n\`${check}\`\n`, 'tester-plan')];
+    return report('plan', { builderPlanPath: builder, testerPlanPath: tester, artifacts: [artifact(builder), ...(tester ? [artifact(tester)] : [])] });
+  }
+  if (workflow !== 'b' && /Task: (?:Independently author|Author) tests/.test(task)) {
+    return turns.length ? report('test', { testStage: 'authoring', testStrategy: 'Run the status scenario.', artifacts: [artifact('status.test.sh')] })
+      : [write('status.test.sh', 'test "$(cat status.txt)" = Available\n', 'author-test')];
+  }
+  if (workflow !== 'b' && /Task: Verify the implementation/.test(task)) {
+    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-run-tests', name: 'bash', arguments: { command: check } }];
+    const failed = turns.some((entry) => entry.isError);
+    return report('test', { testStage: 'verification', status: failed ? 'fail' : 'pass', testRuns: [{ name: 'unit', command: check, exitCode: failed ? 1 : 0 }],
+      testerPlanClearance: [{ id: 'CASE-1', evidence: 'Checked the actual status file.', status: failed ? 'failed' : 'passed' }] });
+  }
+  if (workflow !== 'b' && /Task: Review build iteration/.test(task)) {
+    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-review-diff', name: 'bash', arguments: { command: 'git diff --no-ext-diff --no-textconv' } }];
+    return report('review', { status: 'pass', reviewedAcceptanceCriteria: [criterion], gitDiffSummary: 'The status label changed from Ready to Available.' });
+  }
+  const usedTool = turns.length || workflow === 'b' && context.messages.some((message) => message.role === 'toolResult');
+  if (!usedTool) return [write('status.txt', 'Available\n', 'change')];
+  return workflow === 'b' ? [{ type: 'text', text: 'Changed status.txt from Ready to Available.' }]
+    : report('build', { buildStage: 'completed', artifacts: [artifact('status.txt', 'modified')] });
+}
+
+export function fixtureProvider(workflow: BuiltInWorkflow = 'b'): DemoModel {
   return {
     capabilities: { reasoning: false, contextWindow: 16000, maxTokens: 2048 },
-    async complete(context) {
-      const usedTool = context.messages.some((message) => message.role === 'toolResult');
+    async complete(context, signal) {
+      const last = context.messages.findLast((message) => message.role === 'user');
+      if (last?.role === 'user' && JSON.stringify(last.content).includes('Task: Review build iteration')) await wait(700, undefined, { signal });
+      const content = scripted(context, workflow);
       return {
         role: 'assistant', api: 'esf-unix', provider: 'esf', model: 'fixture', timestamp: Date.now(),
-        stopReason: usedTool ? 'stop' : 'toolUse',
-        content: usedTool ? [{ type: 'text', text: 'Changed status.txt from Ready to Available.' }]
-          : [{ type: 'toolCall', id: 'fixture-change-1', name: 'write', arguments: { path: 'status.txt', content: 'Available\n' } }],
+        stopReason: content.some((part) => part.type === 'toolCall') ? 'toolUse' : 'stop', content,
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-      };
+      } satisfies AssistantMessage;
     },
   };
 }

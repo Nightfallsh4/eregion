@@ -124,6 +124,8 @@ import {
 import { runDocumentationPhase } from "./documentation.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
+import { esfWorkflow } from './esf-workflow.js';
+
 export async function runWorkflow(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext | ExtensionCommandContext,
@@ -283,6 +285,10 @@ export async function runWorkflow(
 		state.workflowName || (useDesignReview ? "dpbt" : WORKFLOW_NAME);
 	state.workflowId = state.workflowId || workflowId;
 	state.tier = state.tier || tier;
+	const hosted = esfWorkflow();
+	if (useDesignReview && hosted?.approvedDesign && !state.design?.approvedAt) {
+		state.design = { ...hosted.approvedDesign, status: 'approved', revision: 1, feedback: [] };
+	}
 	state.builderPlanPath = planPaths.builderPlanPath;
 	state.testerPlanPath = planPaths.testerPlanPath;
 	state.planPath = planPaths.builderPlanPath;

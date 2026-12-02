@@ -10,6 +10,7 @@ import { atomicWrite, canonicalOwnedDirectory } from '../project/config.js';
 import { processIdentity, type WorkerStatus } from './pi-adapter.js';
 import { canonicalRepo, createPinnedWorktree, git, oid, qualityPath, readRepoFile, safeRelativeFile, seedRepo, targetOid } from './project-git.js';
 import { probeIsolation } from './sandbox.js';
+import { agentControlFile, agentViewFile, optionalJson, type AgentControls, type AgentView } from './agent-session.js';
 
 export type ProjectRunSpec = RunSpec & { project: NonNullable<RunSpec['project']> };
 export type RunnerOptions = { root: string; state: string; model?: string; testProvider?: boolean };
@@ -20,15 +21,23 @@ export function projectRunDir(state: string, id: string) {
 }
 
 export async function prepareProjectRun(options: RunnerOptions, enrollment: RepoEnrollment, id: string,
-    assignmentId: string, request: string, brief?: string, handoffs?: NonNullable<RunSpec['project']>['handoffs']): Promise<ProjectRunSpec> {
+    assignmentId: string, request: string, brief?: string, handoffs?: NonNullable<RunSpec['project']>['handoffs'], workflow: RunSpec['workflow'] = 'b',
+    repair?: { runId: string; commit: string; attempt: number }): Promise<ProjectRunSpec> {
   await probeIsolation();
   const repo = await canonicalRepo(options.root, enrollment.path);
-  const base = await targetOid(repo, enrollment.target);
+  const target = await targetOid(repo, enrollment.target);
+  const branch = repair ? `refs/heads/esf/${repair.runId}` : `refs/heads/${enrollment.target}`;
+  const base = repair?.commit ?? target;
+  if (repair && (!/^[a-f0-9-]{36}$/.test(repair.runId) || !oid.test(base) ||
+    await git(repo, 'rev-parse', '--verify', branch) !== base ||
+    await git(repo, 'rev-parse', `${target}:${qualityPath}`) !== await git(repo, 'rev-parse', `${base}:${qualityPath}`))) {
+    throw new Error('Repair base or quality policy changed');
+  }
   const dir = projectRunDir(options.state, id);
   await mkdir(join(options.state, 'runs'), { recursive: true, mode: 0o700 });
   await mkdir(dir, { mode: 0o700 });
   const privateRepo = join(dir, 'private-repo');
-  await seedRepo(repo, `refs/heads/${enrollment.target}`, base, privateRepo);
+  await seedRepo(repo, branch, base, privateRepo);
   const text = await readRepoFile(privateRepo, qualityPath);
   if (!text) throw new Error('Missing quality profile on the pinned target');
   const profile = parseQuality(text);
@@ -37,9 +46,9 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   // Keep the linked checkout in a separate mirror; the worker's private
   // object store contains no linked-worktree administration directories.
   const mirror = join(dir, 'checkout-source');
-  await seedRepo(repo, `refs/heads/${enrollment.target}`, base, mirror);
+  await seedRepo(repo, branch, base, mirror);
   const worktree = await createPinnedWorktree(dir, mirror, base);
-  const spec: ProjectRunSpec = { assignmentId, attempt: 1, workflow: 'b',
+  const spec: ProjectRunSpec = { assignmentId, attempt: repair?.attempt ?? 1, workflow,
     workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
     project: { request, brief, commands, required, handoffs } };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
@@ -69,7 +78,8 @@ export async function observeProjectRun(state: string, id: string) {
     if (error.code !== 'ENOENT') throw error;
     return undefined;
   });
-  return { ...saved, live, activity };
+  const agents = await optionalJson<AgentView[]>(join(dir, agentViewFile));
+  return { ...saved, live, activity, agents };
 }
 
 export async function suspendProjectRun(observation: WorkerStatus & { live: boolean }) {
@@ -83,6 +93,15 @@ export async function suspendProjectRun(observation: WorkerStatus & { live: bool
     if (Date.now() >= deadline) throw new Error('Worker did not settle at its checkpoint');
     await delay(50);
   }
+}
+
+export async function relayAgentControls(state: string, id: string, controls: AgentControls) {
+  const path = join(projectRunDir(state, id), agentControlFile);
+  if (JSON.stringify(await optionalJson<AgentControls>(path)) !== JSON.stringify(controls)) await atomicWrite(path, JSON.stringify(controls));
+}
+
+export async function relayDesignChoice(state: string, id: string, digest: string, choice: Choice) {
+  await atomicWrite(join(projectRunDir(state, id), 'design-decision'), `${choice}:${digest}`);
 }
 
 export async function relayProjectChoice(state: string, id: string, choice: Choice) {

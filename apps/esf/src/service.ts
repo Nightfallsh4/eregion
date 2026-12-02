@@ -14,10 +14,11 @@ import { controlSocket, type InstanceRegistration } from './bootstrap/instance.j
 import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetup, readEnrollments, type SetupTurn } from './bootstrap/onboard-repo.js';
 import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
 import { DirtyTarget, MovedTarget, RepoBusy } from './execution/project-git.js';
-import { startProjectManager, type ManagerTurn, type ResourceRef } from './tasks/manager.js';
+import { isAgentRole } from './execution/agent-session.js';
+import { startProjectManager, type FeatureReviewer, type ManagerTurn, type ResourceRef } from './tasks/manager.js';
 
 export type InstanceConfig = { port?: number; model?: string; testProvider?: boolean } & (
-  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn; managerTurn?: ManagerTurn }
+  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn; managerTurn?: ManagerTurn; reviewFeature?: FeatureReviewer }
 );
 export interface EsfService {
   origin: string;
@@ -98,7 +99,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     if (project) await rm(pairingSocket, { force: true });
     const auth = pairing(secret, origin, id);
     const manager = project ? await startProjectManager({ root: project.root, state: root, model: config.model,
-      testProvider: config.testProvider, turn: config.managerTurn }) : undefined;
+      testProvider: config.testProvider, turn: config.managerTurn, review: config.reviewFeature }) : undefined;
     tasks = manager;
     mint = createLocalServer((socket) => { socket.on('error', () => socket.destroy()); socket.end(auth.mint()); });
     await listen(mint, { path: pairingSocket });
@@ -119,7 +120,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 403, { error: 'Not a same-origin request' });
       }
       const path = req.url;
-      const appPath = path === '/' || !!project && /^\/(?:setup|(?:tasks|runs)\/[\w-]+|settings(?:\/execution)?|workflows|evidence)$/.test(path ?? '');
+      const appPath = path === '/' || !!project && /^\/(?:setup|tasks\/[\w-]+|runs\/[\w-]+(?:\/agents\/[\w-]+)?|settings(?:\/execution)?|workflows|evidence)$/.test(path ?? '');
       if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
         const name = appPath ? 'index.html' : path!.slice(1);
         const contents = await readFile(join(assets, name)).catch(() => null);
@@ -181,6 +182,12 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (action) return send(res, 202, await manager.decide({ requestId, kind: action.kind, ...action.input }));
         if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart')) {
           return send(res, 202, await manager.applyTaskControl(input.id, input.action, requestId));
+        }
+        if (kind === 'design.resolve' && typeof input?.id === 'string' && typeof input.digest === 'string' && /^[a-f0-9]{64}$/.test(input.digest) &&
+          (input.choice === 'approve' || input.choice === 'reject')) return send(res, 202, await manager.decideDesign(input.id, input.digest, input.choice, requestId));
+        if (kind === 'agent.control' && typeof input?.runId === 'string' && isAgentRole(input.role) &&
+          (input.action === 'pause' || input.action === 'resume' || input.action === 'instruct')) {
+          return send(res, 202, await manager.controlAgent(input.runId, input.role, input.action, requestId, typeof input.text === 'string' ? input.text : undefined));
         }
         if (kind === 'merge.retry' && typeof input?.id === 'string') return send(res, 202, await manager.retryMerge(input.id, requestId));
         if (kind === 'route.revise' && typeof input?.id === 'string' && typeof input.feedback === 'string' && typeof input.expectedRevision === 'number') {

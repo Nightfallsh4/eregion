@@ -8,7 +8,10 @@ import { enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js
 import { startEsf } from '../../src/service.js';
 
 test('partial_routing_then_two_local_merges', async ({ page }) => {
-  test.setTimeout(45_000);
+  const signedIn = process.env.ESF_SIGNED_IN_SMOKE === '1';
+  test.setTimeout(signedIn ? 300_000 : 45_000);
+  if (signedIn) page.setDefaultTimeout(90_000);
+  const visible = signedIn ? { timeout: 90_000 } : {};
   const temp = await mkdtemp(join(tmpdir(), 'esf-phase3-browser-'));
   const root = join(temp, 'project');
   try {
@@ -27,40 +30,48 @@ test('partial_routing_then_two_local_merges', async ({ page }) => {
       const proposal = await proposeRepoSetup({ root, state: project.state, path, target: 'dev' });
       await enrolRepo({ root, state: project.state, proposalId: proposal.id });
     }
-    const service = await startEsf({ project, testProvider: true, managerTurn: async () => ({
+    const service = await startEsf(signedIn ? { project, model: process.env.ESF_SMOKE_MODEL } : { project, testProvider: true, managerTurn: async () => ({
       kind: 'task', title: 'Update both labels', instruction: 'Update both repositories independently.', integrationRequired: false,
       assignments: ['api', 'web'].map((repo) => ({ repo, workflow: 'b' as const, reason: 'One bounded change.', instruction: 'Change status.txt from Ready to Available' })),
     }) });
     try {
       await page.goto(await service.pairingLink());
       await page.getByRole('button', { name: 'Project Manager', exact: true }).click();
-      await page.getByRole('textbox', { name: 'Message' }).fill('Change both status labels independently.');
+      await page.getByRole('textbox', { name: 'Message' }).fill('Please assign two independent /b workflows in one task: in api and web, change only status.txt from Ready to Available and keep the trailing newline. Do not change the quality profile. No combined integration proof is needed.');
       await page.getByRole('button', { name: 'Send' }).click();
       const queue = page.getByRole('region', { name: 'Waiting for you', exact: true });
-      await expect(queue.getByText('api /b', { exact: true })).toBeVisible();
-      await expect(queue.getByText('web /b', { exact: true })).toHaveCount(0);
+      await expect(queue.getByRole('button', { name: 'See other requests' })).toBeVisible(visible);
+      await expect(queue.getByRole('button', { name: 'Approve & start' })).toHaveCount(1);
       await queue.getByRole('button', { name: 'See other requests' }).click();
       await queue.getByRole('button', { name: 'Approve & start' }).nth(1).click();
       await page.getByRole('link', { name: 'Open task' }).click();
-      const web = page.getByRole('region', { name: 'web assignment' });
-      const api = page.getByRole('region', { name: 'api assignment' });
-      await web.getByRole('button', { name: 'Approve checks' }).click();
-      await expect(api.getByRole('button', { name: 'Approve & start' })).toBeVisible();
-      await expect(web.getByText('Feature ready', { exact: true }).first()).toBeVisible();
+      const pending = page.getByRole('region', { name: / assignment$/ }).filter({ has: page.getByRole('button', { name: 'Approve & start' }) });
+      const started = page.getByRole('region', { name: / assignment$/ }).filter({ has: page.getByRole('button', { name: 'Approve checks' }) });
+      await expect(pending.getByRole('button', { name: 'Approve & start' })).toBeVisible(visible);
+      await started.getByRole('button', { name: 'Approve checks' }).click();
+      await expect(page.getByRole('region', { name: / assignment$/ }).getByText('Feature ready', { exact: true }).first()).toBeVisible(visible);
       expect(await refs()).toEqual(base);
       await page.getByRole('link', { name: 'Workflows', exact: true }).click();
-      await expect(page.getByRole('link', { name: '#1 · Update both labels' }).first()).toBeVisible();
-      await page.getByRole('link', { name: '#1 · Update both labels' }).first().click();
+      const parent = page.getByRole('link', { name: /^#1 · / }).first();
+      await expect(parent).toBeVisible(visible);
+      await parent.click();
       await writeFile(join(root, 'web/status.txt'), 'Operator edit\n');
-      await api.getByRole('button', { name: 'Approve & start' }).click();
-      await api.getByRole('button', { name: 'Approve checks' }).click();
-      await expect(page.getByRole('button', { name: 'Retry merge' })).toBeVisible();
+      await pending.getByRole('button', { name: 'Approve & start' }).click();
+      await started.getByRole('button', { name: 'Approve checks' }).click();
+      await expect(page.getByRole('button', { name: 'Retry merge' })).toBeVisible(visible);
       expect(await refs()).toEqual(base);
       await expect(page.getByText('Done', { exact: true })).toHaveCount(0);
       await writeFile(join(root, 'web/status.txt'), 'Ready\n');
       await page.getByRole('button', { name: 'Retry merge' }).click();
-      await expect(page.getByRole('heading', { name: 'Completion summary' })).toBeVisible();
-      for (const path of ['api', 'web']) expect(await git(join(root, path), 'show', 'dev:status.txt')).toBe('Available');
+      await expect(page.getByRole('heading', { name: 'Completion summary' })).toBeVisible(visible);
+      for (const path of ['api', 'web']) {
+        const assignment = page.getByRole('region', { name: `${path} assignment` });
+        expect(await git(join(root, path), 'show', 'dev:status.txt')).toBe('Available');
+        await expect(assignment.getByTestId('landed-revision')).toHaveText(await git(join(root, path), 'rev-parse', 'dev'));
+      }
     } finally { await service.close(); }
-  } finally { await rm(temp, { recursive: true, force: true }); }
+  } finally {
+    if (signedIn) console.log(`Signed-in fixture: ${temp}`);
+    else await rm(temp, { recursive: true, force: true });
+  }
 });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { workerFileAllowed } from '../../runtime/tool-scope.js';
 import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
+import { recordFreshRepair, finishFreshRepair, repairEscalated } from '../../src/tasks/repairs.js';
 import { normaliseHandoff, requestRepoSummary } from '../../src/tasks/handoff.js';
 
 test('project_tools_are_not_limited_to_the_demo_but_stay_inside_the_repo', async (t) => {
@@ -41,12 +42,26 @@ test('tester_result_and_quality_are_pbt_evidence', () => {
 });
 
 test('reviewer_handoff_drives_pbr_completion', () => {
-  const review = { phase: 'review', status: 'pass', summary: 'Reviewed status label.', reviewedAcceptanceCriteria: ['Status label changed'] } as const;
+  const review = { phase: 'review', status: 'pass', summary: 'Reviewed status label.', reviewedAcceptanceCriteria: ['Status label changed'] };
   const common = { ...report, workflow: 'pbr' as const, handoffs: [review] };
   assert.equal(normaliseHandoff(common)[0].source, 'reviewer');
   assert.equal(normaliseHandoff(common)[0].outcome, 'pass');
   assert.equal(normaliseHandoff({ ...common, handoffs: [{ ...review, reviewedAcceptanceCriteria: [] }] })[0].outcome, 'unproven');
   assert.equal(normaliseHandoff({ ...common, handoffs: [{ ...review, phase: 'build' }] })[0].outcome, 'unproven');
+});
+
+test('no_fourth_fresh_fix_for_same_requirement', () => {
+  const attempts = [] as ReturnType<typeof recordFreshRepair>;
+  for (const runId of ['fix-1', 'fix-2', 'fix-3']) {
+    recordFreshRepair(attempts, 'criterion-a', runId);
+    recordFreshRepair(attempts, 'criterion-a', runId); // same durable launch / resumed phase
+    finishFreshRepair(attempts, runId, 'failed');
+    finishFreshRepair(attempts, runId, 'failed');
+  }
+  assert.equal(attempts.length, 3);
+  assert.equal(repairEscalated(attempts, 'criterion-a'), true);
+  assert.throws(() => recordFreshRepair(attempts, 'criterion-a', 'fix-4'), /three/i);
+  assert.equal(repairEscalated(attempts, 'criterion-b'), false);
 });
 
 test('summary_passes_answer_without_mounting_peer_repo', async (t) => {
