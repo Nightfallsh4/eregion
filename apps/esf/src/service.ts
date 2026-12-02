@@ -1,0 +1,154 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createConnection, createServer as createLocalServer, type Server } from 'node:net';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { assertFixture, type DemoFixture } from './bootstrap/fixture.js';
+import { ActionConflict, parseAction } from './contracts.js';
+import { openEsfStore, type EsfStore } from './durable-store.js';
+import { pairing, validCsrf } from './http/pairing.js';
+
+export interface InstanceConfig {
+  fixture: DemoFixture;
+  port?: number;
+}
+export interface EsfService {
+  origin: string;
+  store: EsfStore;
+  pairingLink(): Promise<string>;
+  close(): Promise<void>;
+}
+
+const assets = fileURLToPath(new URL('../dist/', import.meta.url));
+function send(res: ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
+}
+
+async function json(req: IncomingMessage): Promise<unknown> {
+  if (req.headers['content-type'] !== 'application/json') throw new TypeError('Expected JSON');
+  let body = '';
+  req.setEncoding('utf8');
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 8192) throw new TypeError('Request too large');
+  }
+  return JSON.parse(body);
+}
+
+function listen(server: Server, options: { path: string } | { host: string; port: number }) {
+  return new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options, () => { server.off('error', reject); resolve(); });
+  });
+}
+function closeServer(server: Server) {
+  return new Promise<void>((resolve) => server.close(() => resolve()));
+}
+async function sessionSecret(root: string): Promise<Buffer> {
+  const path = join(root, 'session.key');
+  await writeFile(path, randomBytes(32), { flag: 'wx', mode: 0o600 }).catch((error) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+  const secret = await readFile(path);
+  if (secret.length !== 32) throw new Error('Invalid ESF session key');
+  return secret;
+}
+
+export async function startEsf(config: InstanceConfig): Promise<EsfService> {
+  assertFixture(config.fixture);
+  const { root } = config.fixture;
+  const id = createHash('sha256').update(root).digest('hex');
+  const lease = createLocalServer((socket) => socket.destroy());
+  // Linux's abstract namespace releases the exclusive writer lease on process exit.
+  await listen(lease, { path: `\0eregion-esf-${id}` });
+  let store: EsfStore | undefined;
+  let mint: Server | undefined;
+  const http = createHttpServer({ requestTimeout: 15_000, headersTimeout: 10_000 });
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    const closed = closeServer(http);
+    http.closeAllConnections();
+    await closed;
+    if (mint) await closeServer(mint);
+    try { await store?.close(); } finally { await closeServer(lease); }
+  })();
+
+  try {
+    const secret = await sessionSecret(root);
+    const db = store = await openEsfStore(join(root, 'state.sqlite'));
+    await listen(http, { host: '127.0.0.1', port: config.port ?? 0 });
+    const address = http.address();
+    if (!address || typeof address === 'string') throw new Error('Missing dashboard address');
+    const expectedHost = `127.0.0.1:${address.port}`;
+    const origin = `http://${expectedHost}`;
+    const pairingSocket = join(root, `mint-${randomBytes(6).toString('hex')}.sock`);
+    const auth = pairing(secret, origin, id);
+    mint = createLocalServer((socket) => { socket.on('error', () => socket.destroy()); socket.end(auth.mint()); });
+    await listen(mint, { path: pairingSocket });
+    await chmod(pairingSocket, 0o600);
+
+    async function route(req: IncomingMessage, res: ServerResponse) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      const host = req.headers.host;
+      const suppliedOrigin = req.headers.origin;
+      if (host !== expectedHost || (suppliedOrigin !== undefined && suppliedOrigin !== origin) ||
+        req.headers['sec-fetch-site'] === 'cross-site' && req.url !== '/') {
+        return send(res, 403, { error: 'Not a same-origin request' });
+      }
+      const path = req.url;
+      if (req.method === 'GET' && (path === '/' || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
+        const name = path === '/' ? 'index.html' : path!.slice(1);
+        const contents = await readFile(join(assets, name)).catch(() => null);
+        if (!contents) return send(res, 404, { error: 'Build the dashboard first' });
+        res.writeHead(200, { 'Content-Type': name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' });
+        res.end(contents);
+        return;
+      }
+      if (req.method === 'POST' && suppliedOrigin !== origin) return send(res, 403, { error: 'Origin required' });
+      if (req.method === 'POST' && path === '/api/v1/pair') {
+        const body = await json(req) as { ticket?: unknown } | null;
+        const session = auth.redeem(body?.ticket);
+        if (!session) return send(res, 403, { error: 'Invalid or expired pairing ticket' });
+        res.setHeader('Set-Cookie', session.cookie);
+        return send(res, 200, { csrf: session.csrf });
+      }
+      const csrf = auth.authenticate(req);
+      if (!csrf) return send(res, 403, { error: 'Pair this browser with the fixture service' });
+      if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot(), csrf });
+      if (path === '/api/v1/actions' && req.method === 'POST') {
+        if (!validCsrf(csrf, req.headers['x-esf-csrf'])) return send(res, 403, { error: 'Invalid CSRF token' });
+        const action = parseAction(await json(req));
+        if (!action) return send(res, 400, { error: 'Invalid fixture action' });
+        return send(res, 202, await db.admit(action));
+      }
+      return send(res, 404, { error: 'Unknown route' });
+    }
+    http.on('request', (req, res) => {
+      route(req, res).catch((error: unknown) => {
+        if (res.destroyed || res.headersSent) return res.destroy();
+        const status = error instanceof ActionConflict ? 409 : error instanceof SyntaxError || error instanceof TypeError ? 400 : 500;
+        send(res, status, { error: status === 500 ? 'Service request failed' : (error as Error).message });
+      });
+    });
+    return {
+      origin, store: db, close,
+      async pairingLink() {
+        const ticket = await new Promise<string>((resolve, reject) => {
+          const socket = createConnection(pairingSocket);
+          let value = '';
+          socket.setEncoding('utf8').on('data', (chunk) => { value += chunk; });
+          socket.once('error', reject).once('end', () => resolve(value));
+        });
+        return `${origin}/#${ticket}`;
+      },
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
