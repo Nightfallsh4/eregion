@@ -181,6 +181,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart')) {
           return send(res, 202, await manager.applyTaskControl(input.id, input.action, requestId));
         }
+        if (kind === 'merge.retry' && typeof input?.id === 'string') return send(res, 202, await manager.retryMerge(input.id, requestId));
         if (kind === 'brief.approve') return send(res, 202, await manager.approveDraft(requestId));
         throw new TypeError('Invalid project action');
       }

@@ -4,11 +4,12 @@ import type { SendAction } from './ProjectManagerDrawer.js';
 export const taskStatus: Record<ProjectTask['status'], string> = {
   'needs-approval': 'Needs approval', approved: 'Approved · waiting to start', running: 'Running',
   'waiting-for-check': 'Needs check approval', stopping: 'Stop requested', stopped: 'Stopped', blocked: 'Blocked', 'feature-ready': 'Feature ready',
+  verifying: 'Verifying local merge', 'merge-blocked': 'Merge blocked', done: 'Done',
 };
 
 export function TaskPage({ task, messages, send, disabled }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean }) {
   const run = task.run;
-  const canStop = !task.manualStop && ['needs-approval', 'approved', 'running', 'waiting-for-check', 'feature-ready'].includes(task.status);
+  const canStop = !task.manualStop && ['needs-approval', 'approved', 'running', 'waiting-for-check', 'feature-ready', 'verifying'].includes(task.status);
   return <article>
     <p className="eyebrow">TASK #{task.number} / {task.route.repo}</p>
     <h1>{task.title}</h1>
@@ -18,6 +19,7 @@ export function TaskPage({ task, messages, send, disabled }: { task: ProjectTask
     <div className="actions">
       {canStop && <button className="secondary" disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'stop' })}>Stop</button>}
       {task.status === 'stopped' && <button disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'restart' })}>Restart</button>}
+      {task.status === 'merge-blocked' && <button disabled={disabled} onClick={() => void send('merge.retry', { id: task.id })}>Retry merge</button>}
     </div>
     <section aria-label="Routing plan">
       <h2>Routing plan</h2>
@@ -41,11 +43,23 @@ export function TaskPage({ task, messages, send, disabled }: { task: ProjectTask
         </div>
       </div>}
       {run.phase === 'feature-ready' && <div className="evidence">
-        <h3>Feature ready</h3><p>Workflow checks passed; the local target has not landed.</p>
+        <h3>Feature ready</h3><p>{task.status === 'done' ? 'The workflow passed its required checks.' : 'Workflow checks passed. The local target is not yet confirmed landed.'}</p>
         <p>Feature revision <code data-testid="feature-commit">{run.commit}</code></p>
         <p>Changed: {run.files?.join(', ')}</p>
         {run.handoff && <details><summary>Builder handoff</summary><pre>{run.handoff}</pre></details>}
       </div>}
+    </section>}
+    {task.merge && <section aria-labelledby="landing-heading">
+      <h2 id="landing-heading">{task.merge.receipt ? 'Completion summary' : 'Local landing evidence'}</h2>
+      {task.merge.review && <p>{task.merge.review}</p>}
+      {task.merge.receipt && <p>Landed on local <code>{task.merge.receipt.target}</code> at <code data-testid="landed-revision">{task.merge.receipt.commit}</code></p>}
+      {task.merge.evidence && <>
+        <p>{task.merge.evidence.passed ? 'Required candidate checks passed' : 'Required candidate checks failed'} · <code>{task.merge.evidence.candidate}</code></p>
+        {task.merge.evidence.checks.map((check) => <details key={check.name}>
+          <summary>{check.name} · {check.exitCode === 0 ? 'Passed' : 'Failed'}</summary>
+          <pre>{check.command}{'\n'}{check.output || 'No output'}</pre>
+        </details>)}
+      </>}
     </section>}
     <section aria-label="Task conversation"><h2>Task conversation</h2><ol>
       {messages.filter((message) => message.id === task.messageId || message.taskId === task.id ||

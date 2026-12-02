@@ -1,4 +1,32 @@
-# Eregion Software Factory — Phase 1 pilot
+# Eregion Software Factory — pilot runbook
+
+## Phase 2: Single-repository daily-use pilot
+
+From the Eregion checkout, install and build the app as described below. Make sure Pi loads the Eregion extension from that checkout. In Pi, **from the project directory**, run `/esf-setup`. It registers an instance, enables its systemd **user** unit at sign-in, and prints a stable loopback address and a short-lived, one-use pairing link. Open the link yourself. Run the command again to recover the address or pair another browser; the instance and port do not change. No root, systemd linger, or new provider login is required.
+
+Choose a disposable project first. It can be a Git repo itself or a folder containing one primary checkout. Use an existing local `dev` or `main` with a clean target and checks that can run offline using sandbox-available tools. For the simplest pilot, use `node check.mjs` or `sh check.sh` with a committed check script. ESF does not import ignored dependencies from the operator checkout, download packages, run host Git hooks, or grant the worker the operator's home directory.
+
+1. In **Setup**, select a repo and local target. Review the setup conversation and required check results. Approve the exact setup delta before enrolling. A valid existing quality profile is preserved; setup does not start any declared review service.
+2. Open **Project Manager** and send a small, unambiguous assignment such as `Change the Ready status label to Available in status.txt, keeping the trailing newline.` Open the resulting task and check the routing reason before selecting **Approve & start**. Only `/b` is offered. The optional brief under **Settings** does not block work. `Remember this for the project: <instruction>` saves guidance for future runs.
+3. At **Run the required checks?**, record the Run ID. Select **Stop**, wait for **Stopped**, and close the browser. Restart the corresponding user unit with `systemctl --user restart 'eregion-esf@<instance-id>.service'`. Reopen the stable URL, verify that the task is still stopped, and select **Restart**. Confirm the Run ID is unchanged before approving the checks.
+4. To exercise a blocked merge, make an unrelated tracked edit in the disposable target before approving the workflow checks. **Merge blocked** means ESF did not overwrite that edit. Save or undo your test edit yourself; ESF will not retry until you select **Retry merge**.
+5. **Done** requires a completion summary with the exact verified local revision. Compare it to `git rev-parse dev` (or `main`) in the enrolled repo. Workflow checks passing or the presence of an `esf/*` branch alone does not count.
+
+Inspect a failing service with `journalctl --user -u 'eregion-esf@<instance-id>.service'` and stop the disposable pilot with `systemctl --user disable --now 'eregion-esf@<instance-id>.service'`. The portable selection and approved brief are in `<project>/.esf/`; live state and pairing material are under `$XDG_STATE_HOME/eregion/esf/` (default `~/.local/state/eregion/esf/`). Copying a project does not resume the old instance or enrol its repo automatically.
+
+Phase 2 is limited to one enrolled primary checkout, `/b`, Review first, and local landing. The quality setup bridge uses the normal `/pbt-lint-setup` instructions with a bounded repo-guidance snapshot and explicit proposed file changes; unusual setups may need preparation in Pi before enrolment. If a worker disappears without a confirmed checkpoint before a guarded check, ESF blocks instead of replaying an uncertain action. No multi-repo work, integration runs, previews, general network grants, shell or credential access, remote Git operations, automatic retention, or notifications. The full Factory Floor and resizable drawer are later phases.
+
+### Phase 2 verification and feedback
+
+```sh
+bun run --cwd apps/esf verify:phase 2
+bun run verify:workflow-regression
+bun run verify:unit
+```
+
+The automated browser pilot uses a deterministic model with real Pi `/b`, Git, Worktrunk and Bubblewrap. It enrols a disposable repo, stops and recovers the same pending run, preserves a dirty checkout until explicit retry, then verifies and lands the exact revision. The signed-in `/esf-setup` pilot through the user's systemd session and operator feedback are still required for release sign-off. Do not start Phase 3 until that checkpoint.
+
+## Phase 1: Fixture-only proof
 
 This proof runs **one** known `/b` task in a disposable Git fixture. It publishes a feature commit, not a merge: the final state is **Feature ready**, not **Done**. Do not point the launcher at a real repository.
 
@@ -45,7 +73,7 @@ bun run verify:unit
 
 The automated suites use a deterministic model response over the broker but run the actual Pi CLI, Eregion `/b` workflow, Bubblewrap, Worktrunk, and Git publication. The signed-in smoke runs the same code with the operator's model instead. A lost launch acknowledgment is reconciled, never retried as a second launch. A lost worker, expired wait, or uncertain side effect can block the pilot; Phase 1 proves dashboard restart during a live decision, not reboot/login recovery or relaunch of a dead worker.
 
-Not shipped: `/esf-setup`, real-repo onboarding, general chat routing, multi-repo work, merge/landing, arbitrary network or shell grants, previews, task Stop/Restart controls, desktop notifications, automated retention, or the full Factory Floor. No Phase 2 work until operator feedback.
+The Phase 1 fixture launcher still has no real-repo onboarding, general chat routing, target landing, or task Stop/Restart controls. Use the separate Phase 2 launch above for those capabilities.
 
 ## Phase 1 sign-off
 

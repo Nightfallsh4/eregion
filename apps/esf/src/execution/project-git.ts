@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
 import { lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -130,6 +132,20 @@ export async function requiredChecks(repo: string, profile: { commands: Record<s
 
 export class DirtyTarget extends Error {}
 export class MovedTarget extends Error {}
+export class RepoBusy extends Error {}
+
+export async function withRepoLock<T>(repo: string, run: () => Promise<T>) {
+  const lock = createServer((socket) => socket.destroy());
+  const key = createHash('sha256').update(`${process.getuid?.()}\0${repo}`).digest('hex');
+  try {
+    await new Promise<void>((resolve, reject) => lock.once('error', reject).listen({ path: `\0eregion-esf-repo-${key}` }, resolve));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') throw new RepoBusy('Another ESF action is updating this repository. Retry after it completes.');
+    throw error;
+  }
+  try { return await run(); }
+  finally { await new Promise<void>((resolve) => lock.close(() => resolve())); }
+}
 
 export async function updateLocalTarget(repo: string, target: Target, base: string, candidate: string) {
   if (!localTarget(target) || !oid.test(base) || !oid.test(candidate)) throw new Error('Invalid target update');
@@ -153,7 +169,7 @@ export async function updateLocalTarget(repo: string, target: Target, base: stri
   await git(repo, 'merge-base', '--is-ancestor', base, candidate);
   if (checkout) {
     if (await git(repo, 'symbolic-ref', 'HEAD') !== ref || await targetOid(repo, target) !== base) throw new MovedTarget('Local target moved');
-    await git(repo, 'merge', '--ff-only', '--no-overwrite-ignore', candidate);
+    await git(repo, 'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', candidate);
   } else {
     await git(repo, 'update-ref', ref, candidate, base);
   }

@@ -5,11 +5,11 @@ export type TaskControl = 'stop' | 'restart';
 
 export function changeTaskControl(task: ProjectTask, action: TaskControl) {
   if (action === 'stop') {
-    if (task.manualStop || !['needs-approval', 'approved', 'running', 'waiting-for-check', 'feature-ready'].includes(task.status)) {
+    if (task.manualStop || !['needs-approval', 'approved', 'running', 'waiting-for-check', 'feature-ready', 'verifying'].includes(task.status)) {
       throw new ActionConflict('Only pending work can be stopped');
     }
     task.manualStop = true;
-    if (task.status === 'running' || (task.status === 'waiting-for-check' && task.decision)) {
+    if (task.status === 'running' || task.status === 'verifying' || (task.status === 'waiting-for-check' && task.decision)) {
       task.status = 'stopping';
     } else {
       task.status = 'stopped';
