@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { EsfStore } from '../durable-store.js';
 
-export function streamEvents(req: IncomingMessage, res: ServerResponse, store: EsfStore) {
+export function streamEvents(req: IncomingMessage, res: ServerResponse, store: Pick<EsfStore, 'eventsSince'>) {
   const previous = req.headers['last-event-id'];
   let cursor = typeof previous === 'string' && /^\d+$/.test(previous) ? Number(previous) : NaN;
   let pending = false;

@@ -13,7 +13,7 @@ import { operatorModel } from './provider-access.js';
 import { sandboxArgs } from './sandbox.js';
 import { maxFrame, workerSocket } from './worker-wire.js';
 
-const [dir, bubblewrap, mode, selection] = process.argv.slice(2);
+const [dir, bubblewrap, mode, selection, resumeNative] = process.argv.slice(2);
 const runtime = fileURLToPath(new URL('../../dist/worker', import.meta.url));
 const nodeModules = fileURLToPath(new URL('../../node_modules', import.meta.url));
 const testProvider = mode === 'fixture-test';
@@ -25,6 +25,7 @@ let nativeRunId: string | undefined;
 let permitted = false;
 let denied = false;
 let checkedCommit: string | undefined;
+let handoff: string | undefined;
 let checks = 0;
 let generations = 0;
 let failed = 'The isolated /b worker did not return passing evidence';
@@ -33,7 +34,7 @@ const sockets = new Set<Socket>();
 const deadline = AbortSignal.timeout(15 * 60_000);
 
 async function status(phase: RunObservation['phase'], detail?: string, terminal = false) {
-  const value: WorkerStatus = { id, phase, nativeRunId: nativeRunId || undefined, detail,
+  const value: WorkerStatus = { id, phase, nativeRunId: nativeRunId || undefined, detail, handoff,
     ...(phase === 'verified' ? { commit: checkedCommit } : {}), ...(terminal ? {} : { owner }) };
   const temporary = join(dir, 'status.next');
   await writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
@@ -43,7 +44,7 @@ async function status(phase: RunObservation['phase'], detail?: string, terminal 
 async function main() {
   await status('starting');
   if (dirname(dirname(dir)) !== process.cwd() || await realpath(dir) !== dir || await realpath(spec.workspace.privateRepo) !== spec.workspace.privateRepo ||
-    spec.workspace.privateRepo !== join(process.cwd(), 'private-repo') || !(await lstat(spec.workspace.privateRepo)).isDirectory()) {
+    spec.workspace.privateRepo !== join(spec.project ? dir : process.cwd(), 'private-repo') || !(await lstat(spec.workspace.privateRepo)).isDirectory()) {
     throw new Error('Invalid worker workspace identity');
   }
   failed = 'The selected Pi model is unavailable; check the sign-in and model in the launcher';
@@ -57,7 +58,7 @@ async function main() {
       Array.isArray(request.messages) && request.messages.length <= 80) {
       return model.complete({ messages: request.messages }, AbortSignal.any([signal, AbortSignal.timeout(180_000), deadline]));
     }
-    if (request.kind === 'before-check' && !denied && !checkedCommit && ++checks <= 4 &&
+    if (request.kind === 'before-check' && !denied && !checkedCommit && ++checks <= (spec.project ? 100 : 4) &&
       typeof request.nativeRunId === 'string' && /^[\w.-]{1,100}$/.test(request.nativeRunId) &&
       (!nativeRunId || request.nativeRunId === nativeRunId)) {
       nativeRunId = request.nativeRunId;
@@ -82,6 +83,8 @@ async function main() {
     }
     if (request.kind === 'result' && permitted && !checkedCommit && request.nativeRunId === nativeRunId && /^[a-f0-9]{40}$/.test(request.commit ?? '')) {
       checkedCommit = request.commit;
+      const report = (request as { handoff?: unknown }).handoff;
+      if (spec.project && typeof report === 'string') handoff = report.slice(0, 4000);
       return true;
     }
     throw new Error('Unrecognised or out-of-scope worker request');
@@ -110,10 +113,13 @@ async function main() {
   try {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(endpoint, resolve));
     await status('build');
+    const taskInput = join(brokerDir, 'task.json');
+    if (spec.project) await writeFile(taskInput, JSON.stringify({ ...spec.project, resumeNative }), { flag: 'wx', mode: 0o600 });
     const args = sandboxArgs(spec.workspace.privateRepo, ['node', '/runtime/bin/esf/workflow.mjs'], [
       { host: runtime, guest: '/runtime', readonly: true },
       { host: nodeModules, guest: '/runtime/node_modules', readonly: true },
       { host: endpoint, guest: workerSocket, readonly: true },
+      ...(spec.project ? [{ host: taskInput, guest: '/tmp/esf-task.json', readonly: true }] : []),
     ]);
     const child = spawn(bubblewrap, args, { stdio: ['ignore', 'ignore', 'pipe'], env: trustedEnv() });
     const stop = () => child.kill('SIGKILL');
@@ -132,9 +138,16 @@ async function main() {
   }
 }
 
-try { await main(); }
+// A host-side run lease survives loss of the launch acknowledgment and
+// prevents a second worker from entering the same workspace.
+const lease = createServer((socket) => socket.destroy());
+const leaseHeld = await new Promise<boolean>((resolve) => {
+  lease.once('error', () => resolve(false));
+  lease.listen({ path: `\0eregion-esf-run-${id}` }, () => resolve(true));
+});
+try { if (leaseHeld) await main(); }
 catch (error) {
   if (testProvider) await writeFile(join(dir, 'diagnostic.log'), `${String(error)}\n${log.join('')}`, { mode: 0o600 }).catch(() => {});
   await status('blocked', failed, true).catch(() => {});
   process.exitCode = 1;
-}
+} finally { if (leaseHeld) lease.close(); }

@@ -13,9 +13,10 @@ import { startDemoTasks } from './tasks/demo-task.js';
 import { controlSocket, type InstanceRegistration } from './bootstrap/instance.js';
 import { discoverRepos, enrolRepo, modelSetup, proposeRepoSetup, readEnrollment, type SetupTurn } from './bootstrap/onboard-repo.js';
 import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
+import { startProjectManager, type ManagerTurn, type ResourceRef } from './tasks/manager.js';
 
 export type InstanceConfig = { port?: number; model?: string; testProvider?: boolean } & (
-  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn }
+  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn; managerTurn?: ManagerTurn }
 );
 export interface EsfService {
   origin: string;
@@ -70,7 +71,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
   await listen(lease, { path: `\0eregion-esf-${id}` });
   let store: EsfStore | undefined;
   let mint: Server | undefined;
-  let tasks: ReturnType<typeof startDemoTasks> | undefined;
+  let tasks: { close(): Promise<void> } | undefined;
   const http = createHttpServer({ requestTimeout: 15_000, headersTimeout: 10_000 });
   let closing: Promise<void> | undefined;
   const close = () => closing ??= (async () => {
@@ -95,10 +96,14 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     const pairingSocket = project ? controlSocket(project) : join(root, `mint-${randomBytes(6).toString('hex')}.sock`);
     if (project) await rm(pairingSocket, { force: true });
     const auth = pairing(secret, origin, id);
+    const manager = project ? await startProjectManager({ root: project.root, state: root, model: config.model,
+      testProvider: config.testProvider, turn: config.managerTurn }) : undefined;
+    tasks = manager;
     mint = createLocalServer((socket) => { socket.on('error', () => socket.destroy()); socket.end(auth.mint()); });
     await listen(mint, { path: pairingSocket });
     await chmod(pairingSocket, 0o600);
-    const demo = config.fixture ? tasks = startDemoTasks(db, config.fixture, { model: config.model, testProvider: config.testProvider }) : undefined;
+    const demo = config.fixture ? startDemoTasks(db, config.fixture, { model: config.model, testProvider: config.testProvider }) : undefined;
+    if (demo) tasks = demo;
     let settingUp = false;
 
     async function route(req: IncomingMessage, res: ServerResponse) {
@@ -113,7 +118,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         return send(res, 403, { error: 'Not a same-origin request' });
       }
       const path = req.url;
-      const appPath = path === '/' || !!project && /^\/(?:setup|tasks\/[\w-]+|settings)$/.test(path ?? '');
+      const appPath = path === '/' || !!project && /^\/(?:setup|(?:tasks|runs)\/[\w-]+|settings|workflows|evidence)$/.test(path ?? '');
       if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
         const name = appPath ? 'index.html' : path!.slice(1);
         const contents = await readFile(join(assets, name)).catch(() => null);
@@ -155,8 +160,30 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           throw new TypeError('Choose a repo and local target or approve a setup proposal');
         } finally { settingUp = false; }
       }
-      if (path === '/api/v1/snapshot' && req.method === 'GET') return send(res, 200, { snapshot: await db.snapshot(), mode: project ? 'project' : 'fixture' });
-      if (path === '/api/v1/events' && req.method === 'GET') return streamEvents(req, res, db);
+      if (path === '/api/v1/snapshot' && req.method === 'GET') {
+        const snapshot = manager ? await manager.snapshot() : undefined;
+        return send(res, 200, { snapshot: snapshot ? { cursor: snapshot.cursor, messages: [], task: null, project: snapshot } : await db.snapshot(),
+          mode: project ? 'project' : 'fixture' });
+      }
+      if (path === '/api/v1/events' && req.method === 'GET') return streamEvents(req, res, manager ?? db);
+      if (manager && path === '/api/v1/actions' && req.method === 'POST') {
+        const raw = await json(req) as { requestId?: unknown; kind?: unknown; input?: Record<string, unknown> } | null;
+        if (typeof raw?.requestId !== 'string') throw new TypeError('Request ID required');
+        const { requestId, kind, input } = raw;
+        const action = parseAction(raw);
+        if (action?.kind === 'chat.submit') {
+          const context = input?.context;
+          if (context !== undefined && (typeof context !== 'object' || context === null ||
+            typeof (context as ResourceRef).id !== 'string' || !['task', 'run'].includes((context as ResourceRef).kind))) throw new TypeError('Invalid chat context');
+          return send(res, 202, await manager.submitChat({ requestId, text: action.input.text, context: context as ResourceRef | undefined }));
+        }
+        if (action) return send(res, 202, await manager.decide({ requestId, kind: action.kind, ...action.input }));
+        if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart')) {
+          return send(res, 202, await manager.applyTaskControl(input.id, input.action, requestId));
+        }
+        if (kind === 'brief.approve') return send(res, 202, await manager.approveDraft(requestId));
+        throw new TypeError('Invalid project action');
+      }
       if (demo && path === '/api/v1/actions' && req.method === 'POST') {
         const action = parseAction(await json(req));
         if (!action) return send(res, 400, { error: 'Invalid fixture action' });

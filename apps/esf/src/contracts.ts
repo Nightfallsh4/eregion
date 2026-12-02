@@ -24,6 +24,7 @@ export type Snapshot = {
   cursor: number;
   messages: { id: string; text: string }[];
   task: DemoTask | null;
+  project?: import('./tasks/manager.js').ProjectSnapshot;
 };
 
 export type RunId = string;
@@ -32,6 +33,7 @@ export type RunSpec = {
   attempt: number;
   workflow: 'b';
   workspace: import('./execution/workspace.js').Workspace;
+  project?: { request: string; brief?: string; commands: Record<string, string>; required: string[] };
 };
 export type RunRef = { id: RunId };
 export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };
@@ -40,6 +42,7 @@ export type RunObservation = RunRef & {
   nativeRunId?: string;
   commit?: string;
   detail?: string;
+  handoff?: string;
 };
 
 export class ActionConflict extends Error {}

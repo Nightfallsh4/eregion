@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { fixtureRequest, type Action, type Choice, type DecisionAction, type Snapshot } from '../../src/contracts.js';
+import { fixtureRequest, type Choice, type DecisionAction, type Snapshot } from '../../src/contracts.js';
 import { DemoRun } from './DemoRun.js';
 import { followEvents } from './events.js';
-import { Setup } from './Setup.js';
+import { Project } from './Project.js';
 
 const pairingKey = 'eregion-esf-pairing-verifier';
 async function api<T>(path: string, body?: unknown, csrf?: string): Promise<T> {
@@ -47,7 +47,7 @@ export function App() {
     return () => { stream.abort(); };
   }, []);
 
-  async function sendAction(kind: Action['kind'], input: Action['input']) {
+  async function sendAction(kind: string, input?: unknown) {
     if (!state || sending || !connected) return false;
     const key = JSON.stringify({ kind, input });
     if (retry.current?.key !== key) retry.current = { key, id: crypto.randomUUID() };
@@ -70,10 +70,9 @@ export function App() {
     void sendAction(kind, { id, choice });
   }
 
-  if (state?.mode === 'project') return <>
-    <header className="top"><strong>Eregion Software Factory</strong><span className="badge">Phase 2 · Local only</span></header>
-    <main><Setup api={(path, body) => api(path, body, state.csrf)} onEnrolled={() => {}} /></main>
-  </>;
+  if (state?.mode === 'project' && state.snapshot.project) return <Project state={state.snapshot.project}
+    api={(path, body) => api(path, body, state.csrf)} send={sendAction} disabled={!connected || sending}
+    connectionError={error || (!connected ? 'Reconnecting. No task actions can be accepted while offline.' : '')} />;
 
   return <>
     <header className="top"><strong>Eregion Software Factory</strong><span className="badge">Phase 1 · Local only</span></header>

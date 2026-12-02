@@ -1,6 +1,9 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { runBuildWorkflow } from '../../../extensions/eregion/one-for-all/build-orchestrator.js';
 import { withQualityApproval } from '../../../extensions/eregion/one-for-all/quality.js';
+import { loadState } from '../../../extensions/eregion/one-for-all/state.js';
+import type { RunSpec } from '../src/contracts.js';
 import { broker } from '../src/execution/worker-wire.js';
 
 const model = 'esf/fixture';
@@ -28,18 +31,29 @@ if (process.argv[2] === '--mode') {
   const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null',
     '-c', 'user.name=ESF Builder', '-c', 'user.email=builder@localhost', ...args], { cwd, encoding: 'utf8' }).trim();
   try {
-    const state = await withQualityApproval(async (name, command, signal) => {
-      if (name !== 'status' || command !== './check-status') return false;
-      return broker<boolean>({ kind: 'before-check', nativeRunId }, signal);
-    }, () => runBuildWorkflow(api as never, ctx as never,
-      'Change the demo status label from Ready to Available in status.txt. Change only that file, keeping its final newline. Do not run commands; the orchestrator will ask the operator before running the required quality check.',
-      1, undefined, undefined, false, 'b', { default: model }, false, { default: 'off' }));
-    if (state.status !== 'completed' || !state.qualityRuns?.some((check) => check.name === 'status' && check.exitCode === 0)) {
-      throw new Error(state.failureReason ?? 'Native /b did not record a passing quality check');
+    const project = existsSync('/tmp/esf-task.json') ? JSON.parse(readFileSync('/tmp/esf-task.json', 'utf8')) as
+      NonNullable<RunSpec['project']> & { resumeNative?: string } : undefined;
+    const request = project ? `${project.request}\n\nDo not change the quality profile, credentials, workflow artifacts, or scope. The orchestrator runs pinned checks.\n${project.brief ? `Approved project brief:\n${project.brief}` : ''}`
+      : 'Change the demo status label from Ready to Available in status.txt. Change only that file, keeping its final newline. Do not run commands; the orchestrator will ask the operator before running the required quality check.';
+    const resume = project?.resumeNative ? loadState(cwd, project.resumeNative) : null;
+    if (project?.resumeNative && (!resume || !resume.handoffs.some((item) => item.phase === 'build') || resume.phase !== 'build quality')) {
+      throw new Error('The saved pre-check checkpoint cannot be safely resumed');
     }
-    git('add', '--', 'status.txt');
-    git('commit', '-m', 'Change demo status label to Available');
-    await broker({ kind: 'result', nativeRunId, commit: git('rev-parse', 'HEAD') });
+    const required = project?.required ?? ['status'];
+    const commands = project?.commands ?? { status: './check-status' };
+    const state = await withQualityApproval(async (name, command, signal) => {
+      if (!required.includes(name) || commands[name] !== command) return false;
+      return broker<boolean>({ kind: 'before-check', nativeRunId }, signal);
+    }, () => runBuildWorkflow(api as never, ctx as never, request,
+      1, undefined, resume ?? undefined, false, 'b', { default: model }, false, { default: 'off' }));
+    if (state.status !== 'completed' || !required.every((name) => state.qualityRuns?.filter((check) => check.name === name).at(-1)?.exitCode === 0)) {
+      throw new Error(state.failureReason ?? 'Native /b did not record passing quality checks');
+    }
+    if (project) git('add', '-A', '--', '.', ':(exclude)acache/**');
+    else git('add', '--', 'status.txt');
+    git('commit', '-m', project ? 'Implement approved ESF task' : 'Change demo status label to Available');
+    await broker({ kind: 'result', nativeRunId, commit: git('rev-parse', 'HEAD'),
+      handoff: project ? state.handoffs.filter((item) => item.phase === 'build').at(-1)?.summary : undefined });
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Isolated /b failed');
     process.exitCode = 1;

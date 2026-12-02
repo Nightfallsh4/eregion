@@ -13,7 +13,7 @@ const sandboxGit = (repo: string, args: string[]) => exec(executable('bwrap'), s
 });
 
 export type WorkspaceRequest = { fixture: DemoFixture };
-export type Workspace = { base: string; featureRef: typeof featureRef; worktree: string; privateRepo: string };
+export type Workspace = { base: string; featureRef: string; worktree: string; privateRepo: string };
 
 function identify(fixture: DemoFixture): Workspace {
   assertFixture(fixture);

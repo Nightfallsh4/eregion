@@ -1,0 +1,116 @@
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseQuality, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
+import type { Choice, RunSpec } from '../contracts.js';
+import { atomicWrite, canonicalOwnedDirectory } from '../project/config.js';
+import { processIdentity, type WorkerStatus } from './pi-adapter.js';
+import { canonicalRepo, createPinnedWorktree, git, oid, qualityPath, readRepoFile, safeRelativeFile, seedRepo, targetOid } from './project-git.js';
+import { probeIsolation } from './sandbox.js';
+
+export type ProjectRunSpec = RunSpec & { project: NonNullable<RunSpec['project']> };
+export type RunnerOptions = { root: string; state: string; model?: string; testProvider?: boolean };
+
+export function projectRunDir(state: string, id: string) {
+  if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid run ID');
+  return join(state, 'runs', id);
+}
+
+export async function prepareProjectRun(options: RunnerOptions, enrollment: RepoEnrollment, id: string,
+    assignmentId: string, request: string, brief?: string): Promise<ProjectRunSpec> {
+  await probeIsolation();
+  const repo = await canonicalRepo(options.root, enrollment.path);
+  const base = await targetOid(repo, enrollment.target);
+  const dir = projectRunDir(options.state, id);
+  await mkdir(join(options.state, 'runs'), { recursive: true, mode: 0o700 });
+  await mkdir(dir, { mode: 0o700 });
+  const privateRepo = join(dir, 'private-repo');
+  await seedRepo(repo, `refs/heads/${enrollment.target}`, base, privateRepo);
+  const text = await readRepoFile(privateRepo, qualityPath);
+  if (!text) throw new Error('Missing quality profile on the pinned target');
+  const profile = parseQuality(text);
+  if (profile.mergeTarget !== enrollment.target) throw new Error('Pinned quality profile targets the wrong branch');
+  // Keep the linked checkout in a separate mirror; the worker's private
+  // object store contains no linked-worktree administration directories.
+  const mirror = join(dir, 'checkout-source');
+  await seedRepo(repo, `refs/heads/${enrollment.target}`, base, mirror);
+  const worktree = await createPinnedWorktree(dir, mirror, base);
+  const spec: ProjectRunSpec = { assignmentId, attempt: 1, workflow: 'b',
+    workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
+    project: { request, brief, commands: profile.commands, required: profile.required } };
+  await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
+  return spec;
+}
+
+export async function launchProjectRun(options: RunnerOptions, id: string, resumeNative?: string) {
+  const { bubblewrap } = await probeIsolation();
+  const dir = projectRunDir(options.state, id);
+  await canonicalOwnedDirectory(dir);
+  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('./worker-host.ts', import.meta.url)),
+    dir, bubblewrap, options.testProvider ? 'fixture-test' : 'operator', options.model ?? '', resumeNative ?? ''],
+  { detached: true, stdio: 'ignore', cwd: options.state });
+  child.unref();
+  await new Promise<void>((resolve, reject) => child.once('spawn', resolve).once('error', reject));
+}
+
+export async function observeProjectRun(state: string, id: string) {
+  const dir = projectRunDir(state, id);
+  const saved = await readFile(join(dir, 'status.json'), 'utf8').then((text) => JSON.parse(text) as WorkerStatus).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!saved || saved.id !== id) return null;
+  const live = !!saved.owner && await processIdentity(saved.owner.pid) === saved.owner.identity;
+  return { ...saved, live };
+}
+
+export async function relayProjectChoice(state: string, id: string, choice: Choice) {
+  await atomicWrite(join(projectRunDir(state, id), 'decision'), choice);
+}
+
+export async function publishProjectFeature(options: RunnerOptions, enrollment: RepoEnrollment, id: string, spec: ProjectRunSpec, expected: string) {
+  if (!oid.test(expected) || spec.workspace.featureRef !== `refs/heads/esf/${id}` ||
+    spec.workspace.privateRepo !== join(projectRunDir(options.state, id), 'private-repo')) throw new Error('Feature does not match the reserved workspace');
+  const { workspace } = spec;
+  const repo = await canonicalRepo(options.root, enrollment.path);
+  const dir = await canonicalOwnedDirectory(projectRunDir(options.state, id));
+  const packageDir = await mkdtemp(join(dir, 'publish-'));
+  const quarantine = join(packageDir, 'quarantine');
+  try {
+    // Never invoke host Git using configuration writable by the worker.
+    const { bubblewrap } = await probeIsolation();
+    const { sandboxArgs } = await import('./sandbox.js');
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    await canonicalOwnedDirectory(workspace.privateRepo);
+    const { stdout } = await promisify(execFile)(bubblewrap, sandboxArgs(workspace.privateRepo, ['git', 'bundle', 'create', '-', 'HEAD']),
+      { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, timeout: 25_000 });
+    const incoming = join(packageDir, 'incoming.bundle');
+    await writeFile(incoming, stdout, { flag: 'wx', mode: 0o600 });
+    await mkdir(quarantine, { mode: 0o700 });
+    await git(quarantine, 'init', '--initial-branch=esf-publish', '--template=');
+    await git(quarantine, '-c', 'protocol.file.allow=always', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-tags', incoming, 'HEAD');
+    if (await git(quarantine, 'rev-parse', 'FETCH_HEAD') !== expected || await git(quarantine, 'show', '-s', '--format=%P', expected) !== workspace.base) {
+      throw new Error('Feature is not one commit on the pinned base');
+    }
+    const files = (await git(quarantine, 'diff', '--name-only', '-z', workspace.base, expected)).split('\0').filter(Boolean);
+    if (!files.length || files.length > 20 || files.some((file) => !safeRelativeFile(file) || file === qualityPath ||
+      file === '.gitmodules' || file.startsWith('acache/'))) throw new Error('Feature modifies files outside the Phase 2 policy');
+    // Never install new gitlinks or symlinks in the operator checkout.
+    const changes = (await git(quarantine, 'diff', '--raw', '--no-renames', '--no-abbrev', '-z', workspace.base, expected)).split('\0');
+    if (changes.some((field, i) => i % 2 === 0 && field.startsWith(':') && !/^:\d{6} (100644|100755|000000) /.test(field))) {
+      throw new Error('Feature contains an unsupported file type');
+    }
+    const current = await git(repo, 'rev-parse', '--verify', workspace.featureRef).catch(() => null);
+    if (current && current !== expected) throw new Error('Assigned feature ref already has a different commit');
+    if (!current) {
+      const verified = join(packageDir, 'feature.bundle');
+      await git(quarantine, 'update-ref', 'HEAD', expected);
+      await git(quarantine, 'bundle', 'create', verified, 'HEAD');
+      await git(repo, '-c', 'protocol.file.allow=always', '-c', 'fetch.fsckObjects=true', 'fetch', '--no-tags', '--no-write-fetch-head', verified, 'HEAD');
+      await git(repo, 'update-ref', workspace.featureRef, expected, '0'.repeat(40));
+    }
+    return { commit: expected, files };
+  } finally { await rm(packageDir, { recursive: true, force: true }); }
+}
