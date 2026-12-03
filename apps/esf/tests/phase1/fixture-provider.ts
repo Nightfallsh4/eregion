@@ -37,8 +37,11 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
       testerPlanClearance: [{ id: 'CASE-1', evidence: 'Checked the actual status file.', status: failed ? 'failed' : 'passed' }] });
   }
   if (workflow !== 'b' && /Task: Review build iteration/.test(task)) {
-    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-review-diff', name: 'bash', arguments: { command: 'git diff --no-ext-diff --no-textconv' } }];
-    return report('review', { status: 'pass', reviewedAcceptanceCriteria: task.includes('fixture-missing-criteria') ? [] : [criterion],
+    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-review-diff', name: 'esf_inspect_changes', arguments: {} }];
+    const sawActualDiff = turns.some((entry) => entry.toolName === 'esf_inspect_changes' && !entry.isError && JSON.stringify(entry.content).includes('+Available'));
+    const missing = task.includes('fixture-missing-criteria') || !sawActualDiff ||
+      (task.includes('fixture-retry-after-block') && !task.includes('Retry of blocked workflow'));
+    return report('review', { status: 'pass', reviewedAcceptanceCriteria: missing ? [] : [criterion],
       gitDiffSummary: 'The status label changed from Ready to Available.' });
   }
   const inputs = workflow === 'b' ? context.messages.flatMap((message) => message.role === 'user' ? [JSON.stringify(message.content)] : []).join('\n') : '';

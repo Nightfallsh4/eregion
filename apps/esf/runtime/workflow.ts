@@ -36,7 +36,10 @@ if (process.argv[2] === '--mode') {
   args[prompt] = `/runtime/agents/${agent}.md`;
   const permitted = new Set(['read', 'edit', 'write', 'bash']);
   const scopedTools = args[toolIndex].split(',').filter((tool) => permitted.has(tool) && (role !== 'reviewer' || ['read', 'bash'].includes(tool)));
-  if (existsSync(input) && (role === 'builder' || role === 'tester')) scopedTools.push('esf_http', 'esf_connect', 'esf_env_check');
+  if (existsSync(input)) {
+    if (['builder', 'tester', 'reviewer'].includes(role)) scopedTools.push('esf_inspect_changes');
+    if (role === 'builder' || role === 'tester') scopedTools.push('esf_http', 'esf_connect', 'esf_env_check');
+  }
   args[toolIndex] = scopedTools.join(',');
   const child = spawn(process.execPath, ['/runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js',
     '--no-extensions', '--extension', '/runtime/bin/esf/provider.mjs', '--no-mcp', '--no-skills',

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { RunSpec } from '../src/contracts.js';
 import { workerFileAllowed } from './tool-scope.js';
-import { gitInspection } from './git-inspection.js';
+import { gitInspection, inspectChanges } from './git-inspection.js';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { BrokerModel } from '../src/execution/provider-access.js';
@@ -13,6 +13,14 @@ export default async function provider(pi: ExtensionAPI) {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return undefined; } })();
   const role = process.env.ESF_ROLE;
   const guarded = !!project && (role === 'builder' || role === 'tester');
+  const canInspect = !!project && (guarded || role === 'reviewer');
+  if (canInspect) pi.registerTool({ name: 'esf_inspect_changes', label: 'Inspect repository changes',
+    description: 'Read working-tree status, whitespace findings and the diff against HEAD for the assigned checkout. No shell command or approval is needed.',
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute(_id, _params, signal) {
+      return { content: [{ type: 'text', text: await inspectChanges('/workspace', signal) }], details: {} };
+    },
+  });
   const format = (result: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(result) }], details: {} });
   if (guarded) {
     pi.registerTool({ name: 'esf_http', label: 'Request HTTP access',
@@ -45,7 +53,7 @@ export default async function provider(pi: ExtensionAPI) {
       void boundary('model', options?.signal).then(({ instructions }) => {
         const messages = instructions.length ? [...context.messages, { role: 'user',
           content: `Operator intervention (within the approved scope):\n${instructions.join('\n')}`, timestamp: Date.now() }] : context.messages;
-        const scope = project ? `\n\nESF workspace policy: read the pinned checkout at /workspace. No web or documentation lookup is available. Use the files in this checkout; do not emit a Get-Docs request for external documentation. Use these exact read-only Git commands (one at a time, no pipes or shell operators): ${gitInspection.join('; ')}.${role === 'reviewer' ? ' Do not run quality commands or commit; the workflow handles those after review. For each reviewed acceptance criterion, report the evidence or what is missing. On failure include an issues array; each issue needs a stable id, a description of the defect, and actionable details. Never claim a pass without inspecting the evidence.' : ''}` : '';
+        const scope = project ? `\n\nESF workspace policy: read the pinned checkout at /workspace. No web or documentation lookup is available. Use the files in this checkout; do not emit a Get-Docs request for external documentation. Use these exact read-only Git commands (one at a time, no pipes or shell operators): ${gitInspection.join('; ')}.${canInspect ? ' Prefer esf_inspect_changes for a complete status, whitespace and diff inspection in one call.' : ''}${role === 'reviewer' ? ' Do not run quality commands or commit; the workflow handles those after review. For each reviewed acceptance criterion, report the evidence or what is missing. On failure include an issues array; each issue needs a stable id, a description of the defect, and actionable details. Never claim a pass without inspecting the evidence.' : ''}` : '';
         return broker<AssistantMessage>({ kind: 'model', role, systemPrompt: `${context.systemPrompt ?? ''}${scope}`, messages, tools: context.tools }, options?.signal);
       }).then((response) => {
         const message = { ...response, api: model.api, provider: model.provider, model: model.id };
@@ -67,7 +75,7 @@ export default async function provider(pi: ExtensionAPI) {
     const { path, command } = event.input as { path?: string; command?: string };
     if ((await boundary('tool')).interrupt) return { block: true, reason: 'An operator instruction is queued. Reconsider this tool after your next model turn.' };
     let allowed = false;
-    if (guarded && ['esf_http', 'esf_connect', 'esf_env_check'].includes(event.toolName)) {
+    if (canInspect && event.toolName === 'esf_inspect_changes' || guarded && ['esf_http', 'esf_connect', 'esf_env_check'].includes(event.toolName)) {
       allowed = true;
     } else if (project && event.toolName === 'bash' && command) {
       allowed = gitInspection.includes(command);
@@ -81,7 +89,7 @@ export default async function provider(pi: ExtensionAPI) {
     }
     if (!allowed) {
       const reason = project && event.toolName === 'bash' && role === 'reviewer'
-        ? `Reviewer shell access is limited to these exact commands: ${gitInspection.join('; ')}`
+        ? `Use esf_inspect_changes to read status, whitespace findings, and diff together. Reviewer shell access is limited to these exact commands: ${gitInspection.join('; ')}`
         : 'This tool or path is outside the assigned role or repo scope';
       if (project) await broker({ kind: 'agent-tool', role, label: `${event.toolName}: ${command ?? path ?? ''}`, failed: true, output: reason }).catch(() => {});
       return { block: true, reason };

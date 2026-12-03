@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -55,7 +55,7 @@ async function project(t: TestContext, managerTurn: ManagerTurn, reviewFeature?:
     } while (Date.now() < deadline);
     assert.fail(`Expected durable project state: ${JSON.stringify(latest?.tasks)}`);
   }
-  return { action, until };
+  return { action, until, project };
 }
 
 test('approved repository tests recover a saved feature without another worker run', async (t) => {
@@ -106,6 +106,32 @@ test('approved_row_waits_for_dependency_and_its_parent_is_retained', async (t) =
   assert.equal(view.tasks[0].assignments![1].run, undefined);
   assert.equal(web.parentId, api.id);
   assert.equal(view.tasks[0].assignments![0].status, 'needs-approval');
+});
+
+test('blocked API retry retains its draft and releases the approved dependent after a verified handoff', async (t) => {
+  const { action, until, project: instance } = await project(t, async () => ({ kind: 'task', title: 'Change labels', instruction: 'Two repo changes.', integrationRequired: false,
+    assignments: [{ ...row('api'), workflow: 'pbr', instruction: `${row('api').instruction} fixture-retry-after-block` }, { ...row('web'), dependsOn: ['api'] }] }));
+  await action('chat', 'chat.submit', { text: 'Change both labels' });
+  const [api, web] = (await until((view) => view.tasks[0]?.assignments)).tasks[0].assignments!;
+  for (const assignment of [web, api]) await action(`route-${assignment.id}`, 'route.resolve', { id: assignment.id, expectedRevision: 1, choice: 'approve' });
+  const blocked = (await until((view) => view.tasks[0]?.assignments?.[0].status === 'blocked')).tasks[0].assignments!;
+  const oldRun = blocked[0].run!.id;
+  const draft = join(instance.state, 'runs', oldRun, 'private-repo', 'status.txt');
+  assert.equal(await readFile(draft, 'utf8'), 'Available\n');
+  assert.equal(blocked[1].run, undefined);
+  assert.match(blocked[1].queueReason ?? '', /api.*blocked/i);
+  assert.equal((await action('stale-retry', 'workflow.retry', { id: api.id, runId: web.id })).status, 409);
+  assert.equal((await action('retry', 'workflow.retry', { id: api.id, runId: oldRun })).status, 202);
+  const retry = (await until((view) => view.tasks[0]?.assignments?.[0].run?.phase === 'waiting-for-check')).tasks[0].assignments!;
+  assert.notEqual(retry[0].run!.id, oldRun);
+  assert.equal(retry[0].earlierRuns?.at(-1)?.id, oldRun);
+  assert.equal(retry[1].run, undefined);
+  await action('approve-retry-checks', 'decision.resolve', { id: retry[0].run!.id, choice: 'approve' });
+  const resumed = (await until((view) => view.tasks[0]?.assignments?.[1].run?.phase === 'waiting-for-check')).tasks[0].assignments!;
+  assert.equal(resumed[1].incoming?.[0].runId, retry[0].run?.id);
+  assert.equal(await readFile(draft, 'utf8'), 'Available\n');
+  await action('web-checks', 'decision.resolve', { id: resumed[1].run!.id, choice: 'approve' });
+  await until((view) => view.tasks[0]?.status === 'done');
 });
 
 test('new_repo_keeps_independent_approved_run', async (t) => {

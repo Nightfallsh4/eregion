@@ -142,7 +142,9 @@ async function main() {
     }
     if (request.kind === 'model' && !denied && !checkedCommit && ++generations <= (spec.project ? 140 : 12) &&
       Array.isArray(request.messages) && request.messages.length <= 100) {
-      const allow = ['read', 'write', 'edit', 'bash', ...(policy && (role === 'builder' || role === 'tester') ? ['esf_http', 'esf_connect', 'esf_env_check'] : [])];
+      const allow = ['read', 'write', 'edit', 'bash'];
+      if (spec.project && (role === 'reviewer' || role === 'builder' || role === 'tester')) allow.push('esf_inspect_changes');
+      if (policy && (role === 'builder' || role === 'tester')) allow.push('esf_http', 'esf_connect', 'esf_env_check');
       const tools = Array.isArray(request.tools) ? request.tools.filter((tool) => tool && allow.includes(tool.name)).slice(0, allow.length) : undefined;
       const systemPrompt = typeof request.systemPrompt === 'string' ? request.systemPrompt.slice(0, 30_000) : undefined;
       if (agents && isAgentRole(role) && systemPrompt && lastSystemPrompt.get(role) !== systemPrompt) {

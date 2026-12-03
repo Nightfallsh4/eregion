@@ -23,8 +23,7 @@ export function TaskPage({ task, messages, send, disabled, go, api }: { task: Pr
       {task.assignments.map((row) => <section key={row.id} aria-label={`${row.route.repo} assignment`}>
         <h3><code>{row.route.repo} /{row.route.workflow}</code> → <code>{row.route.target}</code></h3>
         <p>{row.route.reason}</p><p>{row.status === 'done' ? 'Landed' : row.status === 'approved'
-          ? row.dependsOn?.some((id) => !task.assignments!.some((dep) => dep.id === id && dep.run?.phase === 'feature-ready'))
-            ? 'Approved · waiting for handoff' : 'Waiting for capacity' : taskStatus[row.status]}</p>
+          ? row.queueReason ?? 'Waiting for capacity' : taskStatus[row.status]}</p>
         {row.id !== task.id && row.blocker && <p className="error">{row.blocker}</p>}
         <RouteApproval row={row} send={send} disabled={disabled} />
         {row.run && <a href={`/runs/${row.run.id}`} onClick={(event) => go(event, `/runs/${row.run!.id}`)}>Open run</a>}
@@ -81,6 +80,9 @@ export function RunEvidence({ task, send, disabled }: { task: ProjectTask; send:
         <p>{handoff.question}</p><p>{handoff.answer}</p>
       </details>)}
       <WorkflowApproval row={task} send={send} disabled={disabled} />
+      {task.status === 'blocked' && !task.manualStop && !task.repair && !task.merge && task.route.choice === 'approve' && run.phase === 'blocked' && !run.commit &&
+        <div className="actions"><button disabled={disabled} onClick={() => void send('workflow.retry', { id: task.id, runId: run.id })}>Retry {task.route.repo} workflow</button>
+          <p>Starts a fresh run and keeps the earlier run and its checkout for inspection.</p></div>}
       {run.phase === 'feature-ready' && <div className="evidence">
         <h3>Feature ready</h3><p>{task.status === 'done' ? 'The workflow passed its required checks.' : 'Workflow checks passed. The local target is not yet confirmed landed.'}</p>
         <p>Feature revision <code data-testid="feature-commit">{run.commit}</code></p>
@@ -112,7 +114,7 @@ export function LandingEvidence({ task, standalone = false }: { task: ProjectTas
 
 function RepairHistory({ task, go }: { task: ProjectTask; go: Go }) {
   if (!task.repair && !task.earlierRuns?.length) return null;
-  return <section><h3>Focused repairs</h3>
+  return <section><h3>{task.repair || task.repairs?.length ? 'Focused repairs' : 'Earlier workflow attempts'}</h3>
     {task.repair && <p>{task.repair.requirement} · {task.repair.finding}</p>}
     <ol>{task.earlierRuns?.map((run) => {
       const path = `/runs/${run.id}`;
