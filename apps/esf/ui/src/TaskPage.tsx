@@ -1,6 +1,8 @@
 import type { ProjectMessage, ProjectTask } from '../../src/tasks/manager.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
 import { RouteApproval } from './ApprovalQueue.js';
+import { ReviewPage } from './ReviewPage.js';
+import type { Api } from './Setup.js';
 
 export const taskStatus: Record<ProjectTask['status'], string> = {
   'needs-approval': 'Needs approval', approved: 'Approved · waiting to start', running: 'Running',
@@ -8,7 +10,7 @@ export const taskStatus: Record<ProjectTask['status'], string> = {
   verifying: 'Verifying local merge', 'merge-blocked': 'Merge blocked', done: 'Done',
 };
 
-export function TaskPage({ task, messages, send, disabled, go }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean; go: Go }) {
+export function TaskPage({ task, messages, send, disabled, go, api }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean; go: Go; api: Api }) {
   if (task.assignments) {
     const awaiting = task.assignments.filter((row) => row.status === 'needs-approval').length;
     return <article><p className="eyebrow">TASK #{task.number}</p><h1>{task.title}</h1>
@@ -16,6 +18,7 @@ export function TaskPage({ task, messages, send, disabled, go }: { task: Project
         {awaiting > 0 && task.status !== 'needs-approval' && ` · ${awaiting} approval pending`}</p>
       <p>{task.instruction}</p>{task.blocker && <p className="error">{task.blocker}</p>}
       <TaskControls task={task} send={send} disabled={disabled} />
+      <ReviewPage task={task} api={api} disabled={disabled} />
       <h2>Routing plan</h2>
       {task.assignments.map((row) => <section key={row.id} aria-label={`${row.route.repo} assignment`}>
         <h3><code>{row.route.repo} /{row.route.workflow}</code> → <code>{row.route.target}</code></h3>

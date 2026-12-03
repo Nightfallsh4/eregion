@@ -5,11 +5,32 @@ import { createAssistantMessageEventStream, type AssistantMessage } from '@earen
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { BrokerModel } from '../src/execution/provider-access.js';
 import { broker } from '../src/execution/worker-wire.js';
+import { Type } from 'typebox';
 
 export default async function provider(pi: ExtensionAPI) {
   const project = (() => { try { return JSON.parse(readFileSync('/tmp/esf-task.json', 'utf8')) as RunSpec['project'] & { workflow: RunSpec['workflow'] }; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return undefined; } })();
   const role = process.env.ESF_ROLE;
+  const guarded = !!project && (role === 'builder' || role === 'tester');
+  const format = (result: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(result) }], details: {} });
+  if (guarded) {
+    pi.registerTool({ name: 'esf_http', label: 'Request HTTP access',
+      description: 'Read a bounded unauthenticated HTTP response through ESF. Requires a grant for the exact origin and method; no raw egress or redirects.',
+      parameters: Type.Object({ url: Type.String(), method: Type.Union([Type.Literal('GET'), Type.Literal('HEAD')]), reason: Type.String() }),
+      async execute(_id, params, signal) { return format(await broker({ ...params, kind: 'access-http', role }, signal)); },
+    });
+    pi.registerTool({ name: 'esf_connect', label: 'Request TCP reachability check',
+      description: 'Ask ESF to test TCP reachability for one host and port. Requires its own destination grant, returns reachable/unreachable, and sends no data.',
+      parameters: Type.Object({ host: Type.String(), port: Type.Integer(), reason: Type.String() }),
+      async execute(_id, params, signal) { return format(await broker({ ...params, kind: 'access-connect', role }, signal)); },
+    });
+    pi.registerTool({ name: 'esf_env_check', label: 'Request test credentials for check',
+      description: 'Run a pinned quality check with only named credentials from .env.test, .env or esf:<name>.env. Returns pass/fail only, never values or command output. File mode uses ESF_DOTENV_FILE.',
+      parameters: Type.Object({ check: Type.String(), source: Type.String(), keys: Type.Array(Type.String()),
+        accessMode: Type.Union([Type.Literal('command'), Type.Literal('file')]), reason: Type.String() }),
+      async execute(_id, params, signal) { return format(await broker({ ...params, kind: 'access-env', role }, signal)); },
+    });
+  }
   const boundary = (next: 'tool' | 'model', signal?: AbortSignal) => project
     ? broker<{ interrupt: boolean; instructions: string[] }>({ kind: 'agent-boundary', role, next }, signal)
     : Promise.resolve({ interrupt: false, instructions: [] });
@@ -45,7 +66,9 @@ export default async function provider(pi: ExtensionAPI) {
     if ((await boundary('tool')).interrupt) return { block: true, reason: 'An operator instruction is queued. Reconsider this tool after your next model turn.' };
     const allowedGit = ['git status --short', 'git diff --no-ext-diff --no-textconv', 'git diff --check', 'git rev-parse HEAD'];
     let allowed = false;
-    if (project && event.toolName === 'bash' && command) {
+    if (guarded && ['esf_http', 'esf_connect', 'esf_env_check'].includes(event.toolName)) {
+      allowed = true;
+    } else if (project && event.toolName === 'bash' && command) {
       allowed = allowedGit.includes(command);
       if (!allowed && project.workflow !== 'b' && ['builder', 'tester'].includes(role ?? '') && project.required.some((name) => project.commands[name] === command)) {
         allowed = await broker<boolean>({ kind: 'before-check', nativeRunId: process.env.ESF_NATIVE_RUN_ID });

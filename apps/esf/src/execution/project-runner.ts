@@ -22,7 +22,7 @@ export function projectRunDir(state: string, id: string) {
 
 export async function prepareProjectRun(options: RunnerOptions, enrollment: RepoEnrollment, id: string,
     assignmentId: string, request: string, brief?: string, handoffs?: NonNullable<RunSpec['project']>['handoffs'], workflow: RunSpec['workflow'] = 'b',
-    repair?: { runId: string; commit: string; attempt: number }): Promise<ProjectRunSpec> {
+    repair?: { runId: string; commit: string; attempt: number }, parentId = assignmentId): Promise<ProjectRunSpec> {
   await probeIsolation();
   const repo = await canonicalRepo(options.root, enrollment.path);
   const target = await targetOid(repo, enrollment.target);
@@ -43,14 +43,16 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   const profile = parseQuality(text);
   if (profile.mergeTarget !== enrollment.target) throw new Error('Pinned quality profile targets the wrong branch');
   const { commands, required } = parseQualityConfig(profile);
+  const startup = (profile.reviewService as { startCommand?: string } | undefined)?.startCommand;
+  const envChecks = Object.keys(commands).filter((name) => name !== startup);
   // Keep the linked checkout in a separate mirror; the worker's private
   // object store contains no linked-worktree administration directories.
   const mirror = join(dir, 'checkout-source');
   await seedRepo(repo, branch, base, mirror);
   const worktree = await createPinnedWorktree(dir, mirror, base);
   const spec: ProjectRunSpec = { assignmentId, attempt: repair?.attempt ?? 1, workflow,
-    workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
-    project: { request, brief, commands, required, handoffs } };
+    access: { task: parentId, repo: enrollment.path, repoRoot: repo }, workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
+    project: { request, brief, commands, required, envChecks, handoffs } };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
   return spec;
 }

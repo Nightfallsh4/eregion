@@ -37,7 +37,9 @@ function reviewMetadata(value: unknown, profile: Quality) {
 export function parseQuality(text: string): Quality {
   const value: unknown = JSON.parse(text);
   parseQualityConfig(value);
-  return value as Quality;
+  const profile = value as Quality;
+  if (profile.reviewService !== undefined) reviewMetadata(profile.reviewService, profile);
+  return profile;
 }
 
 async function profileOnRef(repo: string, ref: string) {

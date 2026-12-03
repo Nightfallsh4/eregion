@@ -16,12 +16,12 @@ export function executable(name: string): string {
 type Mount = { host: string; guest: string; readonly?: boolean };
 
 /** Phase 1's validated host layout is Arch Linux with a merged /usr. */
-export function sandboxArgs(privateRepo: string | null, command: string[], mounts: Mount[] = []): string[] {
+export function sandboxArgs(privateRepo: string | null, command: string[], mounts: Mount[] = [], options: { proc?: boolean } = {}): string[] {
   const args = [
     '--unshare-user', '--unshare-net', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup',
     '--disable-userns', '--cap-drop', 'ALL', '--new-session', '--die-with-parent', '--clearenv',
     '--ro-bind', '/usr/lib', '/usr/lib', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
-    '--symlink', 'usr/bin', '/bin', '--tmpfs', '/usr/lib/node_modules', '--dev', '/dev', '--proc', '/proc',
+    '--symlink', 'usr/bin', '/bin', '--tmpfs', '/usr/lib/node_modules', '--dev', '/dev', ...(options.proc === false ? [] : ['--proc', '/proc']),
     '--tmpfs', '/tmp', '--dir', '/tmp/home', '--dir', '/workspace',
   ];
   for (const name of ['sh', 'git', 'cmp', 'env', 'true', 'node', 'ls', 'cat']) {

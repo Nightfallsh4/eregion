@@ -33,7 +33,8 @@ export type RunSpec = {
   attempt: number;
   workflow: import('./tasks/routing.js').BuiltInWorkflow;
   workspace: import('./execution/workspace.js').Workspace;
-  project?: { request: string; brief?: string; commands: Record<string, string>; required: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[] };
+  access?: { task: string; repo: string; repoRoot: string };
+  project?: { request: string; brief?: string; commands: Record<string, string>; required: string[]; envChecks?: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[] };
 };
 export type RunRef = { id: RunId };
 export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };

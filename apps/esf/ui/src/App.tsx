@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { fixtureRequest, type Choice, type DecisionAction, type Snapshot } from '../../src/contracts.js';
 import { DemoRun } from './DemoRun.js';
 import { followEvents } from './events.js';
@@ -70,8 +70,10 @@ export function App() {
     void sendAction(kind, { id, choice });
   }
 
+  const csrf = state?.csrf;
+  const projectApi = useCallback(<T,>(path: string, body?: unknown) => api<T>(path, body, csrf), [csrf]);
   if (state?.mode === 'project' && state.snapshot.project) return <Project state={state.snapshot.project}
-    api={(path, body) => api(path, body, state.csrf)} send={sendAction} disabled={!connected || sending}
+    api={projectApi} send={sendAction} disabled={!connected || sending}
     connectionError={error || (!connected ? 'Reconnecting. No task actions can be accepted while offline.' : '')} />;
 
   return <>

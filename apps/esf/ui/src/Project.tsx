@@ -4,6 +4,7 @@ import { Setup, type Api } from './Setup.js';
 import { TaskPage, taskStatus } from './TaskPage.js';
 import { ApprovalQueue, taskRows } from './ApprovalQueue.js';
 import { Workflows } from './Workflows.js';
+import { PermissionSheet } from './PermissionSheet.js';
 import { RunPage } from './RunPage.js';
 import { ProjectManagerDrawer, type Go, type SendAction } from './ProjectManagerDrawer.js';
 
@@ -45,8 +46,9 @@ export function Project({ state, api, send, disabled, connectionError }: { state
     <div className={`project-layout${open ? ' with-drawer' : ''}`}>
       <main>
         {connectionError && <p className="error" role="alert">{connectionError}</p>}
+        {!settings && !setup && <PermissionSheet access={state.access} tasks={task ? [task] : state.tasks} send={send} disabled={disabled} />}
         {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} agentId={runRoute?.[2]} earlier={earlier} go={go} send={send} disabled={disabled} />
-          : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} /> : settings ? <>
+          : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} api={api} /> : settings ? <>
           <p className="eyebrow">SETTINGS / PROJECT</p><h1>Settings</h1>
           <section><h2>Execution and repos</h2>
             <form key={`${state.limit}-${state.routingMode}`} onSubmit={(event) => {
@@ -62,6 +64,7 @@ export function Project({ state, api, send, disabled, connectionError }: { state
             <ul>{state.enrollments?.map((repo) => <li key={repo.path}><code>{repo.path}</code> → <code>{repo.target}</code></li>)}</ul>
             <a href="/setup" onClick={(event) => go(event, '/setup')}>Repository setup</a>
           </section>
+          <PermissionSheet access={state.access} tasks={state.tasks} send={send} disabled={disabled} grants />
           <section><h2>Project brief</h2>{state.brief ? <><p>Approved revision {state.brief.revision}</p><pre>{state.brief.text}</pre></> : state.briefDraft ? <>
             <p>The draft is optional and does not block work.</p><pre>{state.briefDraft}</pre><button disabled={disabled} onClick={() => void send('brief.approve')}>Approve brief</button>
           </> : <p>Enrol a repository to draft a brief.</p>}</section>

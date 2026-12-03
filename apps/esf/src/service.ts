@@ -168,6 +168,14 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           mode: project ? 'project' : 'fixture' });
       }
       if (path === '/api/v1/events' && req.method === 'GET') return streamEvents(req, res, manager ?? db);
+      const reviewPreview = /^\/api\/v1\/reviews\/([a-f0-9-]{36})\/preview$/.exec(path ?? '');
+      if (manager && reviewPreview && req.method === 'GET') return send(res, 200, await manager.previewStatus(reviewPreview[1]));
+      if (manager && reviewPreview && req.method === 'POST') {
+        const input = await json(req) as { action?: unknown } | null;
+        if (input?.action === 'start') return send(res, 200, await manager.startPreview(reviewPreview[1]));
+        if (input?.action === 'stop') { await manager.stopPreview(reviewPreview[1]); return send(res, 200, null); }
+        throw new TypeError('Invalid preview action');
+      }
       if (manager && path === '/api/v1/actions' && req.method === 'POST') {
         const raw = await json(req) as { requestId?: unknown; kind?: unknown; input?: Record<string, unknown> } | null;
         if (typeof raw?.requestId !== 'string') throw new TypeError('Request ID required');
@@ -196,6 +204,15 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'queue.prioritize' && typeof input?.id === 'string') return send(res, 202, await manager.moveToFront(input.id, requestId));
         if (kind === 'execution.settings' && typeof input?.limit === 'number' && (input.routingMode === 'automatic' || input.routingMode === 'review-first')) {
           return send(res, 202, await manager.settings(requestId, input.limit, input.routingMode));
+        }
+        if (kind === 'access.resolve' && typeof input?.id === 'string' &&
+          (input.choice === 'task' || input.choice === 'project' || input.choice === 'reject')) {
+          if (input.note !== undefined && typeof input.note !== 'string') throw new TypeError('Invalid rejection note');
+          return send(res, 202, await manager.decideAccess(input.id, input.choice, input.note));
+        }
+        if (kind === 'access.revoke' && typeof input?.id === 'string') {
+          await manager.revokeAccess(input.id);
+          return send(res, 202, null);
         }
         if (kind === 'brief.approve') return send(res, 202, await manager.approveDraft(requestId));
         throw new TypeError('Invalid project action');

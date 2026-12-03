@@ -1,0 +1,71 @@
+import { useEffect, useState } from 'react';
+import type { ProjectTask } from '../../src/tasks/manager.js';
+import type { ReviewReceipt } from '../../src/review/reviewer.js';
+import type { PreviewRef } from '../../src/review/preview.js';
+import type { Api } from './Setup.js';
+
+export function ReviewPage({ task, api, disabled }: { task: ProjectTask; api: Api; disabled: boolean }) {
+  if (!task.integrationRequired) return null;
+  return <section aria-label="Integration review">
+    <h2>Integration review</h2>
+    {task.scenario && <><p>Scenario: {task.scenario.instructions}</p>
+      <ul>{task.scenario.checks.map((check, index) => <li key={index}>{check.requirement} · <code>{check.repo}{check.path}</code> must contain <q>{check.contains}</q></li>)}</ul></>}
+    {task.activeReview ? <LiveReview id={task.activeReview.id} ready={task.activeReview.ready} api={api} /> : !task.reviews?.length &&
+      <p>Combined review runs after the local merge candidates pass their required checks.</p>}
+    {task.reviews?.map((review, index) => <Attempt key={review.id} review={review} number={index + 1} api={api} disabled={disabled} />)}
+  </section>;
+}
+
+function LiveReview({ id, ready, api }: { id: string; ready: boolean; api: Api }) {
+  const [preview, setPreview] = useState<PreviewRef | null>(null);
+  useEffect(() => {
+    if (!ready) return;
+    let live = true;
+    void api<PreviewRef | null>(`reviews/${id}/preview`).then((url) => { if (live) setPreview(url); }).catch(() => {});
+    return () => { live = false; };
+  }, [id, ready, api]);
+  return <div className="evidence">
+    <p role="status">{ready ? 'Review running · services ready' : 'Review starting · waiting for readiness'}</p>
+    {preview && <a href={preview.url} target="_blank" rel="noopener noreferrer">Open live preview</a>}
+  </div>;
+}
+
+function Attempt({ review, number, api, disabled }: { review: ReviewReceipt; number: number; api: Api; disabled: boolean }) {
+  const [preview, setPreview] = useState<PreviewRef | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const path = `reviews/${review.id}/preview`;
+  useEffect(() => {
+    let live = true;
+    // Notice automatic shutdown while this attempt is visible.
+    const refresh = () => { void api<PreviewRef | null>(path).then((current) => { if (live) setPreview(current); }).catch(() => {}); };
+    refresh();
+    const timer = setInterval(refresh, 3000);
+    return () => { live = false; clearInterval(timer); };
+  }, [path, api]);
+  async function update(action: 'start' | 'stop') {
+    setBusy(true); setError('');
+    try { setPreview(await api<PreviewRef | null>(path, { action })); }
+    catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <div className="evidence" aria-label={`Review attempt ${number}`}>
+    <h3>Attempt {number} · {review.verdict === 'passed' ? 'Passed' : 'Failed'}</h3>
+    <p>Tested revisions:</p><ul>{review.refs.map(({ repo, commit }) => <li key={repo}>{repo} · <code>{commit}</code></li>)}</ul>
+    <p>Scenario: {review.scenario.instructions}</p>
+    {review.error && <p className="error">{review.error}</p>}
+    {review.findings.map((finding, index) => <details key={index}>
+      <summary>{finding.requirement} · {finding.passed ? 'Passed' : 'Failed'}</summary>
+      <p>Probe: <code>{finding.repo}{finding.path}</code></p>
+      <p>Expected: {finding.expected}. Observed: {finding.observed}.</p>
+      {finding.output && <pre>{finding.output}</pre>}
+    </details>)}
+    <div className="actions">
+      <p role="status">{busy ? preview ? 'Stopping preview…' : 'Starting preview · waiting for readiness…' : preview ? 'Preview ready' : 'Preview stopped'}</p>
+      {preview ? <><a href={preview.url} target="_blank" rel="noopener noreferrer">Open preview</a>
+        <button disabled={disabled || busy} onClick={() => void update('stop')}>Stop preview</button></> :
+        <button disabled={disabled || busy} onClick={() => void update('start')}>Start preview</button>}
+    </div>
+    {error && <p role="alert" className="error">{error}</p>}
+  </div>;
+}

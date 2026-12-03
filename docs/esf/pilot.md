@@ -1,5 +1,41 @@
 # Eregion Software Factory — pilot runbook
 
+## Phase 4: integrated app/API pilot
+
+Build with `bun install --frozen-lockfile` at the Eregion root and `(cd apps/esf && bun install --frozen-lockfile && bun run build)`. Use the Phase 2 `/esf-setup` and pairing steps below from a **disposable project containing separate app and API Git checkouts**. Enrol both on clean local `dev` or `main` targets. Use apps that can run directly from committed source with the sandbox's local executables; dependencies are not downloaded or copied from ignored host directories.
+
+Before enrolment, commit each repo's offline quality profile on its target. For example, the web repo can use:
+
+```json
+{
+  "commands": { "unit": "node check.cjs", "start": "node server.cjs" },
+  "required": ["unit"],
+  "mergeTarget": "dev",
+  "reviewService": {
+    "startCommand": "start",
+    "portEnv": "PORT",
+    "ready": { "kind": "http", "path": "/ready", "timeoutMs": 10000 },
+    "peerUrls": { "API_URL": "api" }
+  }
+}
+```
+
+Give `api` its own profile, without the web-to-API `peerUrls` entry. Each service must listen on the injected port inside the review namespace. The startup command must be a separate named command, not a required quality check. Declare TCP readiness with `{"kind":"tcp"}` if the service has no health endpoint. The web service uses the injected API URL server-side; the browser sees only the web entry point, so browser-side API calls should use a same-origin project proxy.
+
+1. Ask the Project Manager to change both repos and state the combined scenario explicitly, for example: “Change both status labels and verify that the web home page renders the new label returned by the API, not hardcoded text. Expected response: `web=Available, API=Available`. Open `/` in the web preview.” Inspect the scenario on the task page and approve each repo and its workflow checks separately.
+2. Watch **Integration review** on the task. If the review is still running after readiness, **Open live preview** shows the real app at a separate loopback origin (`127.0.0.2`). The live preview closes at review end. A completed attempt retains its exact tested revisions, scenario, verdict and bounded HTTP evidence. A failing startup/readiness check prevents all target updates; an attributable functional mismatch can queue a focused repair while preserving the other repo's work.
+3. On the finished attempt choose **Start preview**, then **Open preview**. It starts the same pinned sources and declared services afresh, not a database snapshot. Inspect the behaviour, use **Stop preview**, and start it again. Reopening does not rerun the review or change the task's status. An operator-restarted preview also shuts down after 30 minutes or on service exit.
+4. Verify **Done** only after both targets contain the reviewed revisions. Confirm each `git rev-parse dev` (or `main`) against the displayed result. A changed candidate invalidates the old combined result. If a partially landed target has itself advanced past the verified revision, ESF blocks rather than landing the other repo against a stale tuple or rolling back the first.
+
+**Permissions.** Builders and Testers can request `esf_http` (`GET`/`HEAD`, exact origin, no redirects), `esf_connect` (reachability of one host and port; no payload or socket), and `esf_env_check` (an exact pinned quality command). Existing grants resolve first; otherwise **Tool permissions** shows the request. Choose **Allow for this task**, **Remember for project** after reviewing the exact lasting scope, or **Reject access** with an optional note. Revoke grants in **Settings → Tool permissions**. Credentials may come from the exact enrolled checkout's `.env.test` or `.env`, or from `esf:<name>.env` in the instance state's private `secrets/` directory. Supply only named test variables. A check can receive those variables in its command environment or a projected read-only file at `ESF_DOTENV_FILE`; it reports only pass/fail. Use an optional pinned probe for checks needing credentials; ordinary required landing checks still run without credentials. Direct agent secret reads, credential-bearing review services, package-download tunnels, external infrastructure orchestration and retention are not part of this pilot. The preview strips cookies and authentication headers and does not support WebSockets or cross-origin services.
+
+```sh
+(cd apps/esf && bun run verify:phase 4)
+bun run verify:workflow-regression
+```
+
+The browser pilot uses a deterministic model but real Pi workflows, Git, Worktrunk, Bubblewrap and two HTTP services. It exercises an approved request to a local endpoint, a failed combined check that leaves both targets unchanged, a focused repair, live preview shutdown, two preview restarts, and local landing. The separate signed-in `/esf-setup` run on the operator's app/API project and operator feedback remain the sign-off checkpoint. Do not advance to Phase 5 before completing that pilot.
+
 ## Phase 3: independent multi-repo pilot
 
 From the Eregion checkout, run `bun install --frozen-lockfile`, then `(cd apps/esf && bun install --frozen-lockfile && bun run build)`. Use `/esf-setup` from Pi in a **disposable project containing two primary Git checkouts**. Use the prerequisites and pairing steps below. In **Settings → Repository setup**, enrol `api` and `web` independently on their existing `dev` or `main` targets. Give each repo a locally runnable required check and a different small change to make.

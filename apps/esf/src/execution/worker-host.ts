@@ -15,6 +15,9 @@ import { operatorModel } from './provider-access.js';
 import { sandboxArgs } from './sandbox.js';
 import { maxFrame, workerSocket } from './worker-wire.js';
 import { displayText, isAgentRole, openAgentSession } from './agent-session.js';
+import { openAccessPolicy } from './access-policy.js';
+import { mediatedConnect, mediatedHttp } from './network-mediator.js';
+import { runEnvCheck } from './env-provider.js';
 
 const [dir, bubblewrap, mode, selection, resumeNative] = process.argv.slice(2);
 const runtime = fileURLToPath(new URL('../../dist/worker', import.meta.url));
@@ -56,11 +59,15 @@ async function main() {
   const model = testProvider ? (await import('../../tests/phase1/fixture-provider.js')).fixtureProvider(spec.workflow) : await operatorModel(selection, process.cwd());
   failed = `The isolated /${spec.workflow} worker did not return passing evidence`;
   const agents = spec.project && await openAgentSession(dir);
+  const policy = spec.access && spec.project && await openAccessPolicy(process.cwd());
+  let accessInFlight = false;
+  let accessCalls = 0;
   const brokerDir = await mkdtemp(join(tmpdir(), 'esf-broker-'));
   const endpoint = join(brokerDir, 'worker.sock');
   async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string; phase?: string;
     role?: string; state?: string; next?: string; label?: string; durationMs?: number; failed?: boolean; output?: string;
-    systemPrompt?: string; tools?: Context['tools']; source?: string; summary?: string }, signal: AbortSignal) {
+    systemPrompt?: string; tools?: Context['tools']; source?: string; summary?: string; method?: string; url?: string; reason?: string;
+    keys?: string[]; accessMode?: string; check?: string; host?: string; port?: number }, signal: AbortSignal) {
     if (request.kind === 'capabilities') return model.capabilities;
     if (request.kind === 'activity' && spec.project && /^[\w.-]{1,100}$/.test(request.nativeRunId ?? '') &&
       (!nativeRunId || request.nativeRunId === nativeRunId) && /^[a-z][a-z -]{0,48}$/.test(request.phase ?? '')) {
@@ -81,6 +88,31 @@ async function main() {
         return true;
       }
     }
+    if (['access-http', 'access-connect', 'access-env'].includes(request.kind ?? '') && policy && spec.access && spec.project &&
+      (role === 'builder' || role === 'tester') && !denied && !checkedCommit && !accessInFlight && ++accessCalls <= 32 &&
+      typeof request.reason === 'string' && request.reason.trim() && request.reason.length <= 1000) {
+      accessInFlight = true;
+      try {
+        const wait = AbortSignal.any([signal, deadline, AbortSignal.timeout(9 * 60_000)]);
+        const scope = { task: spec.access.task, repo: spec.access.repo, requester: role, phase: 'workflow', reason: displayText(request.reason, 1000) };
+        const attempt = request.kind === 'access-http' && typeof request.url === 'string' && request.url.length <= 2048 &&
+          (request.method === 'GET' || request.method === 'HEAD')
+          ? () => mediatedHttp(policy, scope, { url: request.url!, method: request.method as 'GET' | 'HEAD' }, wait)
+          : request.kind === 'access-connect' && typeof request.host === 'string' && typeof request.port === 'number'
+            ? () => mediatedConnect(policy, scope, { host: request.host!, port: request.port! }, wait)
+          : request.kind === 'access-env' && typeof request.check === 'string' && typeof request.source === 'string' && Array.isArray(request.keys) &&
+            (request.accessMode === 'command' || request.accessMode === 'file')
+            ? () => runEnvCheck(policy, { ...scope, operation: { kind: 'env', command: request.check, source: request.source!, keys: request.keys!, mode: request.accessMode as 'command' | 'file' } },
+              { workspace: spec.workspace.privateRepo, repoRoot: spec.access!.repoRoot, state: process.cwd(), bubblewrap, commands: spec.project!.commands, checks: spec.project!.envChecks ?? spec.project!.required }, wait)
+            : undefined;
+        if (!attempt) throw new TypeError('Invalid guarded operation');
+        while (!wait.aborted) {
+          const result = await attempt();
+          if (result.status !== 'pending') return result;
+          await delay(250, undefined, { signal: wait });
+        }
+      } finally { accessInFlight = false; }
+    }
     if (request.kind === 'design' && spec.project && spec.workflow.startsWith('d') && !design &&
       typeof request.source === 'string' && request.source.length > 0 && request.source.length <= 24_000 && typeof request.summary === 'string') {
       design = { source: displayText(request.source, 24_000), digest: createHash('sha256').update(request.source).digest('hex'), summary: displayText(request.summary, 1600) };
@@ -95,7 +127,8 @@ async function main() {
     }
     if (request.kind === 'model' && !denied && !checkedCommit && ++generations <= (spec.project ? 140 : 12) &&
       Array.isArray(request.messages) && request.messages.length <= 100) {
-      const tools = Array.isArray(request.tools) ? request.tools.filter((tool) => tool && ['read', 'write', 'edit', 'bash'].includes(tool.name)).slice(0, 4) : undefined;
+      const allow = ['read', 'write', 'edit', 'bash', ...(policy && (role === 'builder' || role === 'tester') ? ['esf_http', 'esf_connect', 'esf_env_check'] : [])];
+      const tools = Array.isArray(request.tools) ? request.tools.filter((tool) => tool && allow.includes(tool.name)).slice(0, allow.length) : undefined;
       const response = await model.complete({ messages: request.messages, tools,
         systemPrompt: typeof request.systemPrompt === 'string' ? request.systemPrompt.slice(0, 30_000) : undefined },
       AbortSignal.any([signal, AbortSignal.timeout(180_000), deadline]));

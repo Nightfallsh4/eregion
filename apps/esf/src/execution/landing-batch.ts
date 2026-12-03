@@ -5,8 +5,10 @@ import { landLockedCandidate, preflightCandidate, type MergeReceipt } from './lo
 import { prepareCandidate, verifyCandidate, type QualityEvidence, type RepoAssignment, type VerifiedCandidate } from './merge-candidate.js';
 import { canonicalRepo, DirtyTarget, MovedTarget, RepoBusy, withRepoLock } from './project-git.js';
 
-export type LandingPlan = { taskId: string; state: string; assignments: RepoAssignment[]; integrationRequired: boolean };
-export type VerifiedBatch = { kind: 'verified'; taskId: string; state: string; candidates: VerifiedCandidate[] };
+import { candidateRefs, verifyReviewTuple, type ReviewReceipt } from '../review/reviewer.js';
+
+export type LandingPlan = { taskId: string; state: string; assignments: RepoAssignment[]; integrationRequired: boolean; integration?: ReviewReceipt };
+export type VerifiedBatch = { kind: 'verified'; taskId: string; state: string; candidates: VerifiedCandidate[]; integrationRequired?: boolean; integration?: ReviewReceipt };
 export type Blocker = { kind: 'blocked'; blocker: string; failure?: { repo: string; evidence: QualityEvidence } };
 export type LandingProgress = {
   status: 'blocked' | 'partial' | 'done';
@@ -30,7 +32,19 @@ function reason(error: unknown) {
 }
 
 export async function verifyLandingBatch(plan: LandingPlan): Promise<VerifiedBatch | Blocker> {
-  if (plan.integrationRequired) return { kind: 'blocked', blocker: 'This task requires combined integration evidence; Phase 3 cannot land it.' };
+  if (plan.integrationRequired && (!plan.integration || plan.integration.taskId !== plan.taskId)) return { kind: 'blocked', blocker: integrationBlocker };
+  const batch = await prepareLandingBatch(plan);
+  if (batch.kind === 'verified' && !hasIntegrationProof(batch)) return { kind: 'blocked', blocker: integrationBlocker };
+  return batch;
+}
+
+const integrationBlocker = 'Passing integration evidence for the exact local candidates is required before any target can advance.';
+function hasIntegrationProof(batch: VerifiedBatch) {
+  return !batch.integrationRequired || !!batch.integration && batch.integration.taskId === batch.taskId && verifyReviewTuple(batch.integration, candidateRefs(batch.candidates));
+}
+
+/** Produce quality-checked candidates for review; landBatch still enforces combined evidence. */
+export async function prepareLandingBatch(plan: LandingPlan): Promise<VerifiedBatch | Blocker> {
   if (!plan.assignments.length || plan.assignments.some((assignment) => assignment.state !== plan.state || assignment.root !== plan.assignments[0].root) ||
     new Set(plan.assignments.map((assignment) => assignment.enrollment.path)).size !== plan.assignments.length) {
     throw new TypeError('A landing batch requires distinct repos in the same project');
@@ -46,11 +60,12 @@ export async function verifyLandingBatch(plan: LandingPlan): Promise<VerifiedBat
       candidates.push({ ...candidate, evidence });
     } catch (error) { return { kind: 'blocked', blocker: `${assignment.enrollment.path}: ${reason(error)}` }; }
   }
-  return { kind: 'verified', taskId: plan.taskId, state: plan.state, candidates };
+  return { kind: 'verified', taskId: plan.taskId, state: plan.state, candidates, integrationRequired: plan.integrationRequired, integration: plan.integration };
 }
 
 export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo: string): void }) : Promise<LandingProgress> {
   if (batch.kind !== 'verified' || !batch.candidates.length) throw new TypeError('A verified landing batch is required');
+  if (!hasIntegrationProof(batch)) return { status: 'blocked', landed: [], pending: batch.candidates.map(({ enrollment }) => enrollment.path), blocker: integrationBlocker, observed: false };
   const path = journalPath(await canonicalOwnedDirectory(batch.state), batch.taskId);
   const entries = await Promise.all(batch.candidates.map(async (candidate) => {
     if (candidate.state !== batch.state || candidate.root !== batch.candidates[0].root) throw new TypeError('Invalid batch candidate');
@@ -66,6 +81,7 @@ export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo
     if (index < entries.length) return withRepoLock(entries[index].repo, () => lock(index + 1));
     const previous = await readJson(path) as Journal | undefined;
     if (previous && (previous.batch.taskId !== batch.taskId || previous.batch.state !== batch.state ||
+      (previous.batch.integrationRequired && !batch.integrationRequired) ||
       previous.batch.candidates.length !== batch.candidates.length || entries.some(({ candidate, name }) => {
         const saved = previous.batch.candidates.find((row) => row.enrollment.path === name);
         if (!saved || saved.root !== candidate.root || saved.state !== candidate.state || saved.runId !== candidate.runId ||
@@ -79,8 +95,12 @@ export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo
     for (const { candidate, repo, name } of entries) {
       try {
         const proof = await preflightCandidate(candidate, repo, journal.intended.includes(name));
-        if (proof.receipt) receipts.set(name, proof.receipt);
-        else if (journal.intended.includes(name) && proof.tip === candidate.commit && candidate.base !== candidate.commit) {
+        if (proof.receipt) {
+          receipts.set(name, proof.receipt);
+          if (batch.integrationRequired && proof.tip !== candidate.commit) {
+            throw new ActionConflict('An already-landed target moved past the reviewed revision. Reconcile its live state before landing the remaining repositories.');
+          }
+        } else if (journal.intended.includes(name) && proof.tip === candidate.commit && candidate.base !== candidate.commit) {
           receipts.set(name, await landLockedCandidate(candidate, repo));
         }
       } catch (error) {
@@ -107,8 +127,10 @@ export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo
     // is still present before reporting the whole task done.
     for (const { candidate, repo, name } of entries) {
       current = name;
-      try { await preflightCandidate(candidate, repo, true); }
-      catch (error) { receipts.delete(name); throw error; }
+      try {
+        const proof = await preflightCandidate(candidate, repo, true);
+        if (batch.integrationRequired && proof.tip !== candidate.commit) throw new ActionConflict('A landed target changed during integrated landing.');
+      } catch (error) { receipts.delete(name); throw error; }
     }
   };
   let blocker: string | undefined;

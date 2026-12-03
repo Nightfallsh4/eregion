@@ -40,6 +40,15 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
     if (!turns.length) return [{ type: 'toolCall', id: 'fixture-review-diff', name: 'bash', arguments: { command: 'git diff --no-ext-diff --no-textconv' } }];
     return report('review', { status: 'pass', reviewedAcceptanceCriteria: [criterion], gitDiffSummary: 'The status label changed from Ready to Available.' });
   }
+  const inputs = workflow === 'b' ? context.messages.flatMap((message) => message.role === 'user' ? [JSON.stringify(message.content)] : []).join('\n') : '';
+  const probe = /ESF fixture access (http:\/\/127\.0\.0\.1:\d+\/probe)/.exec(inputs);
+  if (probe) {
+    const results = context.messages.filter((message) => message.role === 'toolResult');
+    if (!results.some((message) => message.toolName === 'esf_http')) return [{ type: 'toolCall', id: 'fixture-brokered-http', name: 'esf_http',
+      arguments: { url: probe[1], method: 'GET', reason: 'Read the disposable fixture endpoint' } }];
+    if (!results.some((message) => message.toolName === 'write')) return [write('status.txt', 'Incorrect\n', 'initial-integration-failure')];
+    return [{ type: 'text', text: 'Wrote the initial status label for integration review.' }];
+  }
   const usedTool = turns.length || workflow === 'b' && context.messages.some((message) => message.role === 'toolResult');
   if (!usedTool) return [write('status.txt', 'Available\n', 'change')];
   return workflow === 'b' ? [{ type: 'text', text: 'Changed status.txt from Ready to Available.' }]
