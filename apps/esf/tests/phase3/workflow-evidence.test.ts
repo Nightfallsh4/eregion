@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { normalizeHandoff, validateReviewHandoff } from '../../../../extensions/eregion/one-for-all/handoffs.js';
 import { workerFileAllowed } from '../../runtime/tool-scope.js';
 import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
 import { recordFreshRepair, finishFreshRepair, repairEscalated } from '../../src/tasks/repairs.js';
@@ -48,6 +49,16 @@ test('reviewer_handoff_drives_pbr_completion', () => {
   assert.equal(normaliseHandoff(common)[0].outcome, 'pass');
   assert.equal(normaliseHandoff({ ...common, handoffs: [{ ...review, reviewedAcceptanceCriteria: [] }] })[0].outcome, 'unproven');
   assert.equal(normaliseHandoff({ ...common, handoffs: [{ ...review, phase: 'build' }] })[0].outcome, 'unproven');
+});
+
+test('reviewer findings with a title and details stay actionable', () => {
+  const handoff = normalizeHandoff({ phase: 'review', iteration: 1, status: 'fail', summary: 'Migration testing is incomplete.',
+    reviewedAcceptanceCriteria: ['Existing tasks survive the upgrade'], gitDiffSummary: 'Migration code changed.',
+    issues: [{ title: 'Add legacy schema regression test', details: 'Insert a legacy row and verify it survives the migration.' }] }, 'review', 1);
+  assert.ok(handoff);
+  validateReviewHandoff(handoff, { requireCommit: false, requireQuality: false });
+  assert.equal(handoff.issues?.[0]?.description, 'Add legacy schema regression test');
+  assert.match(handoff.issues?.[0]?.details ?? '', /legacy row/);
 });
 
 test('no_fourth_fresh_fix_for_same_requirement', () => {

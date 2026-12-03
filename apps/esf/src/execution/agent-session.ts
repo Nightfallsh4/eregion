@@ -8,7 +8,8 @@ export type AgentRole = typeof agentRoles[number];
 export const isAgentRole = (value: unknown): value is AgentRole => typeof value === 'string' && agentRoles.includes(value as AgentRole);
 export type AgentControl = { pause?: boolean; resumeRequested?: boolean; instructions?: { id: string; text: string }[] };
 export type AgentControls = { slot: boolean; roles: Partial<Record<AgentRole, AgentControl>> };
-export type TranscriptEntry = { kind: 'message' | 'tool' | 'instruction'; text: string; at: number; outcome?: string; durationMs?: number };
+export type TranscriptEntry = { kind: 'message' | 'tool' | 'instruction' | 'prompt' | 'handoff-sent' | 'handoff-received';
+  text: string; at: number; label?: string; outcome?: string; durationMs?: number };
 export type AgentView = { role: AgentRole; phase: string; state: 'working' | 'paused' | 'finished'; at: number; transcript: TranscriptEntry[]; delivered: string[]; slotReleased?: boolean };
 export const agentControlFile = 'agent-control.json';
 export const agentViewFile = 'agents.json';
@@ -21,8 +22,10 @@ export async function optionalJson<T>(file: string): Promise<T | undefined> {
 }
 
 export function displayText(text: string, max: number) {
-  return text.slice(0, max).replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{12,}|AKIA[A-Z\d]{16})\b/g, '[redacted]')
-    .replace(/((?:password|token|secret|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]');
+  return text.replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{12,}|AKIA[A-Z\d]{16})\b/g, '[redacted]')
+    .replace(/((?:password|token|secret|api[_-]?key)["']?\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+    .replace(/\b(Bearer\s+)[\w.~+/=-]+/gi, '$1[redacted]')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted private key]').slice(0, max);
 }
 
 /** Only the worker host writes observations. Rapid role events share one atomic write queue. */
@@ -37,8 +40,11 @@ export async function openAgentSession(dir: string) {
   const record = async (role: AgentRole, entry: Omit<TranscriptEntry, 'at'>) => {
     const row = rows.get(role);
     if (!row) return;
-    row.transcript.push({ ...entry, text: displayText(entry.text, entry.kind === 'tool' ? 300 : 1600), at: Date.now() });
-    if (row.transcript.length > 48) row.transcript.shift();
+    const limit = entry.kind === 'tool' ? 300 : entry.kind === 'instruction' ? 1600 : 6000;
+    const text = displayText(entry.text, limit);
+    row.transcript.push({ ...entry, label: entry.label && displayText(entry.label, 160),
+      text: text.length === limit ? `${text}\n[Excerpt — longer content omitted]` : text, at: Date.now() });
+    if (row.transcript.length > 64) row.transcript.shift();
     await save();
   };
   return {

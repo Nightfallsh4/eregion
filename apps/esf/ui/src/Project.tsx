@@ -1,16 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ProjectSnapshot } from '../../src/tasks/manager.js';
 import { Setup, type Api } from './Setup.js';
 import { TaskPage, taskStatus } from './TaskPage.js';
-import { ApprovalQueue, taskRows } from './ApprovalQueue.js';
+import { ApprovalQueue, BriefApproval, taskRows } from './ApprovalQueue.js';
 import { Workflows } from './Workflows.js';
 import { RunPage } from './RunPage.js';
 import { ProjectManagerDrawer, type Go, type SendAction } from './ProjectManagerDrawer.js';
+import { ConversationSidebar, useSidebarWidth } from './ConversationSidebar.js';
 
 export function Project({ state, api, send, disabled, connectionError }: { state: ProjectSnapshot; api: Api; send: SendAction; disabled: boolean; connectionError: string }) {
   const [path, setPath] = useState(location.pathname);
   const [open, setOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
+  const sizing = useSidebarWidth();
   const runRoute = /^\/runs\/([\w-]+)(?:\/agents\/([\w-]+))?$/.exec(path);
   const assigned = state.tasks.flatMap(taskRows);
   const runRow = runRoute && assigned.find((row) => row.run?.id === runRoute[1] || row.earlierRuns?.some((run) => run.id === runRoute[1]));
@@ -40,9 +42,9 @@ export function Project({ state, api, send, disabled, connectionError }: { state
     <header className="top project-top"><strong>Eregion Software Factory</strong>
       <nav aria-label="Project pages">{[['/', 'Overview'], ['/workflows', 'Workflows'], ['/evidence', 'Evidence'], ['/settings', 'Settings']].map(([page, label]) =>
         <a key={page} href={page} aria-current={path === page ? 'page' : undefined} onClick={(event) => go(event, page)}>{label}</a>)}</nav>
-      <button ref={toggle} aria-expanded={open} aria-controls="project-manager" onClick={() => setOpen(!open)}>Project Manager</button>
+      <button ref={toggle} aria-expanded={open} aria-controls="conversation-sidebar" onClick={() => setOpen(!open)}>Project Manager</button>
     </header>
-    <div className={`project-layout${open ? ' with-drawer' : ''}`}>
+    <div className={`project-layout${open ? ' with-drawer' : ''}`} style={{ '--drawer-width': `${sizing.width}px` } as CSSProperties}>
       <main>
         {connectionError && <p className="error" role="alert">{connectionError}</p>}
         {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} agentId={runRoute?.[2]} earlier={earlier} go={go} send={send} disabled={disabled} />
@@ -62,14 +64,16 @@ export function Project({ state, api, send, disabled, connectionError }: { state
             <ul>{state.enrollments?.map((repo) => <li key={repo.path}><code>{repo.path}</code> → <code>{repo.target}</code></li>)}</ul>
             <a href="/setup" onClick={(event) => go(event, '/setup')}>Repository setup</a>
           </section>
-          <section><h2>Project brief</h2>{state.brief ? <><p>Approved revision {state.brief.revision}</p><pre>{state.brief.text}</pre></> : state.briefDraft ? <>
-            <p>The draft is optional and does not block work.</p><pre>{state.briefDraft}</pre><button disabled={disabled} onClick={() => void send('brief.approve')}>Approve brief</button>
-          </> : <p>Enrol a repository to draft a brief.</p>}</section>
+          <section><h2>Project brief</h2>
+            {state.brief && <><p>Approved revision {state.brief.revision}</p><pre>{state.brief.text}</pre></>}
+            <BriefApproval brief={state.brief} briefDraft={state.briefDraft} send={send} disabled={disabled} />
+            {!state.briefDraft && !state.brief && <p>Enrol a repository to draft a brief.</p>}
+          </section>
         </> : (path === '/' || isRuns || isEvidence) ? <>
           <p className="eyebrow">LOCAL ONLY / {state.routingMode === 'automatic' ? 'AUTOMATIC' : 'REVIEW FIRST'}</p>
           <h1>{isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Factory floor'}</h1>
           {isRuns || isEvidence ? <Workflows tasks={state.tasks} evidence={isEvidence} go={go} send={send} disabled={disabled} /> : <>
-            <ApprovalQueue tasks={state.tasks} go={go} send={send} disabled={disabled} />
+            <ApprovalQueue state={state} api={api} go={go} send={send} disabled={disabled} />
             <section><h2>Project execution</h2>
               <p>Active workflows: {active} / {state.limit ?? 3} · <a href="/settings/execution" onClick={(event) => go(event, '/settings/execution')}>Change project limit</a> · <a href="/workflows" onClick={(event) => go(event, '/workflows')}>Open launch queue</a></p>
               <p>{state.enrollments?.length ?? 0} enrolled repos · Assign work in Project Manager chat.</p>
@@ -84,10 +88,12 @@ export function Project({ state, api, send, disabled, connectionError }: { state
           </>}
         </> : <><h1>Task not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
       </main>
-      <ProjectManagerDrawer open={open} close={() => { setOpen(false); toggle.current?.focus(); }} messages={state.messages}
-        context={run?.run ? { kind: 'run', id: run.run.id, agent: agent?.role } : task ? { kind: 'task', id: task.id } : undefined}
-        contextLabel={agent && run ? `${run.route.repo} workflow · ${agent.role} conversation` : task ? `Task #${task.number} · ${task.title}` : undefined}
-        send={send} disabled={disabled || !state.enrolled} go={go} />
+      <ConversationSidebar open={open} label="Project Manager" sizing={sizing} close={() => { toggle.current?.focus(); setOpen(false); }}>
+        <ProjectManagerDrawer open={open} messages={state.messages}
+          context={run?.run ? { kind: 'run', id: run.run.id, agent: agent?.role } : task ? { kind: 'task', id: task.id } : undefined}
+          contextLabel={agent && run ? `${run.route.repo} workflow · ${agent.role} conversation` : task ? `Task #${task.number} · ${task.title}` : undefined}
+          send={send} disabled={disabled || !state.enrolled} go={go} />
+      </ConversationSidebar>
     </div>
   </>;
 }

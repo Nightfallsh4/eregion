@@ -12,7 +12,7 @@ import type { FeatureReviewer, ManagerTurn, ProjectSnapshot } from '../../src/ta
 import { selectReadyRuns } from '../../src/execution/scheduler.js';
 
 const row = (repo: string) => ({ repo, workflow: 'b' as const, reason: 'A scoped change.', instruction: 'Change status.txt from Ready to Available' });
-async function project(t: TestContext, managerTurn: ManagerTurn, reviewFeature?: FeatureReviewer) {
+async function project(t: TestContext, managerTurn: ManagerTurn, reviewFeature?: FeatureReviewer, npmFixture = false) {
   const temp = await mkdtemp(join(tmpdir(), 'esf-routing-'));
   const root = join(temp, 'project');
   t.after(() => rm(temp, { recursive: true, force: true }));
@@ -22,6 +22,10 @@ async function project(t: TestContext, managerTurn: ManagerTurn, reviewFeature?:
     await git(repo, 'init', '--initial-branch=dev', '--template=');
     await writeFile(join(repo, '.pi/quality.json'), JSON.stringify({ commands: { unit: 'test -s status.txt && if test -f status.test.sh; then sh status.test.sh; fi' }, required: ['unit'], mergeTarget: 'dev' }));
     await writeFile(join(repo, 'status.txt'), 'Ready\n');
+    if (npmFixture) {
+      await writeFile(join(repo, 'package.json'), JSON.stringify({ name: 'esf-fixture', scripts: { test: 'read -r label < status.txt && test "$label" = Available' } }));
+      await writeFile(join(repo, 'package-lock.json'), JSON.stringify({ name: 'esf-fixture', lockfileVersion: 3, packages: { '': { name: 'esf-fixture' } } }));
+    }
     await git(repo, 'add', '.'); await git(repo, 'commit', '-m', 'Initial');
   }
   const project = await registerInstance(root, join(temp, 'state'));
@@ -53,6 +57,27 @@ async function project(t: TestContext, managerTurn: ManagerTurn, reviewFeature?:
   }
   return { action, until };
 }
+
+test('approved repository tests recover a saved feature without another worker run', async (t) => {
+  const { action, until } = await project(t, async () => ({ kind: 'task', title: 'Change label', instruction: 'Change label and run npm test', integrationRequired: false,
+    assignments: [{ ...row('api'), instruction: 'Change status.txt from Ready to Available and run npm test.' }] }),
+  async (task) => {
+    const passed = !!task.merge?.evidence?.checks.some((check) => check.command === 'npm test' && check.exitCode === 0);
+    return { accept: passed, reason: passed ? 'The exact candidate passed npm test.' : 'The repository suite did not run.' };
+  }, true);
+  await action('chat', 'chat.submit', { text: 'Change the API label and run npm test' });
+  const task = (await until((view) => view.tasks.length)).tasks[0];
+  await action('approve', 'route.resolve', { id: task.id, expectedRevision: 1, choice: 'approve' });
+  const run = (await until((view) => view.tasks[0]?.run?.phase === 'waiting-for-check')).tasks[0].run!;
+  await action('checks', 'decision.resolve', { id: run.id, choice: 'approve' });
+  const blocked = (await until((view) => view.tasks[0]?.status === 'blocked')).tasks[0];
+  assert.equal(blocked.run?.phase, 'feature-ready');
+  assert.equal((await action('stale-test', 'landing.npm-test', { id: task.id, runId: 'stale' })).status, 409);
+  assert.equal((await action('test', 'landing.npm-test', { id: task.id, runId: run.id })).status, 202);
+  const done = (await until((view) => view.tasks[0]?.status === 'done')).tasks[0];
+  assert.equal(done.run?.id, run.id);
+  assert.equal(done.merge?.receipt?.commit, blocked.run?.commit);
+});
 
 const plan: ManagerTurn = async ({ message }) => ({ kind: 'task', title: 'Change labels', instruction: 'Two independent changes.', integrationRequired: false,
   assignments: message.revisionRequest ? [{ ...row('api'), reason: 'Revised API scope.' }] : [row('api'), row('web')] });
@@ -116,6 +141,41 @@ for (const workflow of ['pbt', 'pbr', 'dpbt', 'dpbr'] as const) test(`native /${
   const done = (await until((view) => view.tasks[0]?.status === 'done')).tasks[0];
   assert.equal(done.run?.evidence?.[0]?.source, workflow.endsWith('r') ? 'reviewer' : 'tester');
   assert.equal(done.run?.evidence?.[0]?.outcome, 'pass');
+  const reviewer = workflow.endsWith('r');
+  const transcript = done.run?.agents?.find(({ role }) => role === (reviewer ? 'reviewer' : 'tester'))?.transcript ?? [];
+  assert.ok(transcript.some(({ kind, text }) => kind === 'prompt' && text.includes(reviewer ? 'Task: Review build iteration' : 'Task: Verify the implementation')));
+  assert.ok(transcript.some(({ kind, label, text }) => kind === 'handoff-received' && label?.startsWith('builder') && text.includes('Fixture build')));
+  assert.ok(transcript.some(({ kind, text }) => kind === 'handoff-sent' && text.includes(reviewer ? 'Fixture review' : 'Fixture test')));
+});
+
+test('pbr_check_approval_lists_commands_and_expires_without_running_them', async (t) => {
+  const previous = process.env.ESF_TEST_CHECK_APPROVAL_MS;
+  process.env.ESF_TEST_CHECK_APPROVAL_MS = '2100';
+  t.after(() => { if (previous === undefined) delete process.env.ESF_TEST_CHECK_APPROVAL_MS; else process.env.ESF_TEST_CHECK_APPROVAL_MS = previous; });
+  const { action, until } = await project(t, async () => ({ kind: 'task', title: 'Change label', instruction: 'Change the API label',
+    integrationRequired: false, assignments: [{ ...row('api'), workflow: 'pbr' }] }));
+  await action('chat', 'chat.submit', { text: 'Change the API label' });
+  const task = (await until((view) => view.tasks[0]?.route.workflow === 'pbr')).tasks[0];
+  await action('approve', 'route.resolve', { id: task.id, expectedRevision: 1, choice: 'approve' });
+  const pending = (await until((view) => view.tasks[0]?.status === 'waiting-for-check')).tasks[0];
+  assert.deepEqual(pending.run?.checkApproval?.checks, [{ name: 'unit', command: 'test -s status.txt && if test -f status.test.sh; then sh status.test.sh; fi' }]);
+  assert.ok((pending.run?.checkApproval?.expiresAt ?? 0) > Date.now());
+  const blocked = (await until((view) => view.tasks[0]?.status === 'blocked')).tasks[0];
+  assert.match(blocked.blocker ?? '', /approval expired.*no required checks were run/i);
+  assert.equal(blocked.run?.commit, undefined);
+  assert.equal((await action('late', 'decision.resolve', { id: pending.run!.id, choice: 'approve' })).status, 409);
+});
+
+test('pbr reports missing acceptance evidence without asking the operator to approve checks', async (t) => {
+  const { action, until } = await project(t, async () => ({ kind: 'task', title: 'Change label', instruction: 'Change the API label',
+    integrationRequired: false, assignments: [{ ...row('api'), instruction: 'fixture-missing-criteria: Change status.txt from Ready to Available', workflow: 'pbr' }] }));
+  await action('chat', 'chat.submit', { text: 'Change the API label' });
+  const task = (await until((view) => view.tasks[0]?.route.workflow === 'pbr')).tasks[0];
+  await action('approve', 'route.resolve', { id: task.id, expectedRevision: 1, choice: 'approve' });
+  const blocked = (await until((view) => view.tasks[0]?.status === 'blocked')).tasks[0];
+  assert.match(blocked.blocker ?? '', /reviewer did not provide acceptance-criteria/i);
+  assert.equal(blocked.run?.checkApproval, undefined);
+  assert.ok(blocked.run?.nativeRunId);
 });
 
 test('paused_agent_instruction_precedes_next_action_other_agents_continue', async (t) => {

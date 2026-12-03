@@ -7,8 +7,7 @@ import { AgentConversation, agentStatus } from './AgentConversation.js';
 export function RunPage({ row, go, send, disabled, agentId, earlier }: { row: ProjectTask; go: Go; send: SendAction; disabled: boolean; agentId?: string; earlier?: boolean }) {
   const parent = taskLink(row);
   const runPath = `/runs/${row.run?.id}`;
-  const selected = row.run?.agents?.find(({ role }) => role === agentId);
-  const showConversation = agentId !== undefined;
+  const agent = row.run?.agents?.find(({ role }) => role === agentId);
   const phaseList = [...(row.route.workflow.startsWith('d') ? ['Design'] : []), ...(row.route.workflow === 'b' ? [] : ['Plan']),
     'Build', ...(row.route.workflow.endsWith('t') ? ['Test'] : row.route.workflow.endsWith('r') ? ['Review'] : []), 'Required checks'];
   return <article>
@@ -16,11 +15,13 @@ export function RunPage({ row, go, send, disabled, agentId, earlier }: { row: Pr
     <h1>{row.route.repo} /{row.route.workflow}</h1>
     <p role="status">{earlier ? 'Earlier run' : row.status === 'done' ? 'Landed' : taskStatus[row.status]}</p>
     {row.blocker && <p className="error">{row.blocker}</p>}
-    {showConversation ? <>
+    {agentId ? <>
       <a href={runPath} onClick={(event) => go(event, runPath)}>Back to run</a>
-      {selected && row.run ? <AgentConversation key={`${row.run.id}:${selected.role}`} agent={selected} control={row.agentControls?.roles[selected.role]} runId={row.run.id}
-        canControl={!earlier && !row.manualStop && ['running', 'waiting-for-check'].includes(row.status)} disabled={disabled} send={send} />
-        : <p>This agent conversation is not available.</p>}
+      {agent && row.run ? <section aria-label={`${agent.role} conversation`}>
+        <h2>{agent.role} conversation</h2>
+        <AgentConversation key={`${row.run.id}:${agent.role}`} agent={agent} control={row.agentControls?.roles[agent.role]}
+          runId={row.run.id} canControl={!earlier && !row.manualStop && ['running', 'waiting-for-check'].includes(row.status)} disabled={disabled} send={send} />
+      </section> : <p>This agent conversation is not available.</p>}
     </> : <>
       <section><h2>Happening now</h2><p>{row.run?.phase} {row.run?.activity ? `· ${row.run.activity.phase}` : ''}</p>
         <p>Workflow stages: {phaseList.join(' → ')}</p>

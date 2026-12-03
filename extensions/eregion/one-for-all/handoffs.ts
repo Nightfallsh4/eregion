@@ -55,15 +55,9 @@ export function normalizeIssue(
 	index: number,
 ): TestIssue | null {
 	if (!isRecord(value)) return null;
-	// `description` is the canonical field. Accept `summary` as a tolerant
-	// fallback because testers commonly use that equivalent field in handoffs;
-	// otherwise actionable issues can disappear during normalization.
-	const description =
-		typeof value.description === "string"
-			? value.description
-			: typeof value.summary === "string"
-				? value.summary
-				: undefined;
+	// Keep equivalent model spellings, but a bare title is not an actionable finding.
+	const description = asString(value.description) || asString(value.summary) ||
+		((asString(value.details) || asString(value.recommendedAction)) ? asString(value.title) : undefined);
 	if (!description) return null;
 	const recommendedAction =
 		typeof value.recommendedAction === "string"

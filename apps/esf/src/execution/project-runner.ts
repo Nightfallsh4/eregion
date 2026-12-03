@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,6 +10,7 @@ import { atomicWrite, canonicalOwnedDirectory } from '../project/config.js';
 import { processIdentity, type WorkerStatus } from './pi-adapter.js';
 import { canonicalRepo, createPinnedWorktree, git, oid, qualityPath, readRepoFile, safeRelativeFile, seedRepo, targetOid } from './project-git.js';
 import { probeIsolation } from './sandbox.js';
+import { prepareNpmDependencies, usesProjectPackages } from './npm-dependencies.js';
 import { agentControlFile, agentViewFile, optionalJson, type AgentControls, type AgentView } from './agent-session.js';
 
 export type ProjectRunSpec = RunSpec & { project: NonNullable<RunSpec['project']> };
@@ -43,6 +44,12 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   const profile = parseQuality(text);
   if (profile.mergeTarget !== enrollment.target) throw new Error('Pinned quality profile targets the wrong branch');
   const { commands, required } = parseQualityConfig(profile);
+  if (required.some((name) => usesProjectPackages(commands[name]))) {
+    if (await prepareNpmDependencies(privateRepo, dir)) {
+      await mkdir(join(privateRepo, '.git', 'info'), { recursive: true });
+      await appendFile(join(privateRepo, '.git', 'info', 'exclude'), '\n/node_modules/\n');
+    }
+  }
   // Keep the linked checkout in a separate mirror; the worker's private
   // object store contains no linked-worktree administration directories.
   const mirror = join(dir, 'checkout-source');
@@ -50,7 +57,7 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   const worktree = await createPinnedWorktree(dir, mirror, base);
   const spec: ProjectRunSpec = { assignmentId, attempt: repair?.attempt ?? 1, workflow,
     workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
-    project: { request, brief, commands, required, handoffs } };
+    project: { request, repo: enrollment.path, brief, commands, required, handoffs } };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
   return spec;
 }
@@ -135,7 +142,7 @@ export async function publishProjectFeature(options: RunnerOptions, enrollment: 
     }
     const files = (await git(quarantine, 'diff', '--name-only', '-z', workspace.base, expected)).split('\0').filter(Boolean);
     if (!files.length || files.length > 20 || files.some((file) => !safeRelativeFile(file) || file === qualityPath ||
-      file === '.gitmodules' || file.startsWith('acache/'))) throw new Error('Feature modifies files outside the Phase 2 policy');
+      file === '.gitmodules' || file.startsWith('node_modules/') || file.startsWith('acache/'))) throw new Error('Feature modifies files outside the Phase 2 policy');
     // Never install new gitlinks or symlinks in the operator checkout.
     const changes = (await git(quarantine, 'diff', '--raw', '--no-renames', '--no-abbrev', '-z', workspace.base, expected)).split('\0');
     if (changes.some((field, i) => i % 2 === 0 && field.startsWith(':') && !/^:\d{6} (100644|100755|000000) /.test(field))) {
