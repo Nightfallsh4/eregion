@@ -8,6 +8,7 @@ import * as setup from '../../src/bootstrap/onboard-repo.js';
 import { discoverRepos, enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js';
 import { readProjectConfig } from '../../src/project/config.js';
 import { registerInstance } from '../../src/bootstrap/instance.js';
+import { sandboxTools } from '../../src/execution/sandbox.js';
 
 async function project(t: TestContext, profile?: string) {
   const temp = await mkdtemp(join(tmpdir(), 'esf-onboarding-'));
@@ -47,6 +48,43 @@ test('setup_reuses_url_and_only_enrols_after_target_commit', async (t) => {
   assert.notEqual((await registerInstance(copy, p.state)).id, instance.id);
 });
 
+test('generated setup retries an unavailable sandbox command before asking for approval', async (t) => {
+  const p = await project(t);
+  await writeFile(join(p.repo, 'app.js'), 'export const status = "Ready";\n');
+  await git(p.repo, 'add', 'app.js');
+  await git(p.repo, 'commit', '-m', 'Add app');
+  const target = await git(p.repo, 'rev-parse', 'dev');
+  let turns = 0;
+  const proposal = await proposeRepoSetup({ ...p, setup: async ({ failure }) => {
+    const files: Record<string, string> = {};
+    turns++;
+    if (turns === 1) {
+      assert.equal(failure, undefined);
+      files['.pi/quality.json'] = JSON.stringify({ commands: { format: 'npx prettier --check .' }, required: ['format'] });
+      files['failed-attempt.sh'] = 'exit 1\n';
+      return { files, conversation: ['Try the npx check.'] };
+    }
+    assert.equal(turns, 2);
+    assert.equal(failure?.name, 'format');
+    assert.match(failure?.output ?? '', /npx.*command not found/);
+    files['.pi/quality.json'] = JSON.stringify({ commands: { syntax: 'node --check app.js' }, required: ['syntax'] });
+    return { files, conversation: ['Syntax only; dependency-based formatting checks are unavailable.'] };
+  } });
+  assert.equal(turns, 2);
+  assert.equal(await git(p.repo, 'rev-parse', 'dev'), target);
+  assert.deepEqual(proposal.files, ['.pi/quality.json']);
+  assert.deepEqual(proposal.checks.map(({ name, exitCode }) => [name, exitCode]), [['syntax', 0]]);
+  assert.match(proposal.conversation.join('\n'), /format.*unavailable/i);
+  const enrolled = await enrolRepo({ ...p, proposalId: proposal.id });
+  assert.equal(await git(p.repo, 'rev-parse', 'dev'), enrolled.commit);
+});
+
+test('setup never replaces an existing valid profile when its tool is unavailable', async (t) => {
+  const p = await project(t, JSON.stringify({ commands: { format: 'npx prettier --check .' }, required: ['format'] }));
+  await assert.rejects(proposeRepoSetup({ ...p, setup: async () => assert.fail('Existing profile was replaced') }), /npx.*command not found/);
+  assert.equal(await setup.pendingRepoSetup(p.state), undefined);
+});
+
 test('bad_profile_is_repaired_existing_valid_checks_preserved', async (t) => {
   const bad = await project(t, '{broken');
   const proposal = await proposeRepoSetup({ ...bad, setup: async ({ force }) => {
@@ -68,6 +106,19 @@ test('valid_pi_quality_names_and_formatting_are_preserved', async (t) => {
   const proposal = await proposeRepoSetup({ ...p, setup: async () => assert.fail('regenerated a valid Pi profile') });
   await enrolRepo({ ...p, proposalId: proposal.id });
   assert.deepEqual(JSON.parse(await git(p.repo, 'show', 'dev:.pi/quality.json')), { ...quality, mergeTarget: 'dev' });
+});
+
+test('sandbox package tools run repo scripts without host home or installed dependency mounts', async (t) => {
+  const tools = ['npm', 'bun'].filter((tool) => sandboxTools().includes(tool));
+  if (!tools.length) return t.skip('Neither optional package runtime is installed on this host');
+  const commands = Object.fromEntries(tools.map((tool) => [tool, `${tool} run validate`]));
+  const p = await project(t, JSON.stringify({ commands, required: tools }));
+  await writeFile(join(p.repo, 'package.json'), JSON.stringify({ scripts: { validate: 'test "$HOME" = /tmp/home && test ! -e node_modules/host-only && test ! -e /usr/lib/node_modules/tsx' } }));
+  await git(p.repo, 'add', 'package.json');
+  await git(p.repo, 'commit', '-m', 'Add offline package script');
+  await mkdir(join(p.repo, 'node_modules', 'host-only'), { recursive: true });
+  const proposal = await proposeRepoSetup(p);
+  assert.deepEqual(proposal.checks.map(({ name, exitCode }) => [name, exitCode]), tools.map((tool) => [tool, 0]));
 });
 
 test('onboarding_checks_independently_see_the_approved_tree', async (t) => {

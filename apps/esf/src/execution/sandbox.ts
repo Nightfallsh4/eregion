@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { trustedEnv } from '../bootstrap/fixture.js';
@@ -14,6 +15,25 @@ export function executable(name: string): string {
 }
 
 type Mount = { host: string; guest: string; readonly?: boolean };
+const baseTools = ['sh', 'git', 'cmp', 'env', 'true', 'node', 'ls', 'cat'] as const;
+const npmRoot = '/usr/lib/node_modules/npm';
+const npmCli = `${npmRoot}/bin/npm-cli.js`;
+
+function npmAvailable() {
+  return existsSync(npmCli) && realpathSync(npmRoot) === npmRoot && realpathSync(npmCli) === npmCli;
+}
+
+export function bunExecutable(): string | undefined {
+  try { return executable('bun'); } catch { /* service PATH can omit the user install */ }
+  try {
+    const path = realpathSync(join(homedir(), '.bun', 'bin', 'bun'));
+    return statSync(path).isFile() ? path : undefined;
+  } catch { return undefined; }
+}
+
+export function sandboxTools() {
+  return [...baseTools, ...(npmAvailable() ? ['npm'] : []), ...(bunExecutable() ? ['bun'] : [])];
+}
 
 /** Phase 1's validated host layout is Arch Linux with a merged /usr. */
 export function sandboxArgs(privateRepo: string | null, command: string[], mounts: Mount[] = [], options: { proc?: boolean } = {}): string[] {
@@ -24,9 +44,14 @@ export function sandboxArgs(privateRepo: string | null, command: string[], mount
     '--symlink', 'usr/bin', '/bin', '--tmpfs', '/usr/lib/node_modules', '--dev', '/dev', ...(options.proc === false ? [] : ['--proc', '/proc']),
     '--tmpfs', '/tmp', '--dir', '/tmp/home', '--dir', '/workspace',
   ];
-  for (const name of ['sh', 'git', 'cmp', 'env', 'true', 'node', 'ls', 'cat']) {
+  for (const name of baseTools) {
     args.push('--ro-bind', realpathSync(`/usr/bin/${name}`), `/usr/bin/${name}`);
   }
+  if (npmAvailable()) args.push('--ro-bind', npmRoot, npmRoot, '--symlink', npmCli, '/usr/bin/npm');
+  const bun = bunExecutable();
+  if (bun) args.push('--ro-bind', bun, '/usr/bin/bun');
+  args.push('--setenv', 'npm_config_offline', 'true', '--setenv', 'npm_config_audit', 'false', '--setenv', 'npm_config_update_notifier', 'false',
+    '--setenv', 'npm_config_userconfig', '/tmp/esf-user.npmrc', '--setenv', 'npm_config_globalconfig', '/tmp/esf-global.npmrc');
   for (const [name, value] of Object.entries(trustedEnv())) if (value) args.push('--setenv', name, value);
   args.push('--setenv', 'HOME', '/tmp/home', '--setenv', 'SHELL', '/bin/sh', '--setenv', 'PI_OFFLINE', '1');
   if (privateRepo) args.push('--bind', privateRepo, '/workspace');

@@ -23,6 +23,8 @@ const [dir, bubblewrap, mode, selection, resumeNative] = process.argv.slice(2);
 const runtime = fileURLToPath(new URL('../../dist/worker', import.meta.url));
 const nodeModules = fileURLToPath(new URL('../../node_modules', import.meta.url));
 const testProvider = mode === 'fixture-test';
+const fixtureApprovalMs = testProvider ? Number(process.env.ESF_TEST_CHECK_APPROVAL_MS) : NaN;
+const approvalMs = fixtureApprovalMs > 0 && fixtureApprovalMs < 60_000 ? Math.trunc(fixtureApprovalMs) : 10 * 60_000;
 const { id, spec } = JSON.parse(await readFile(join(dir, 'intent.json'), 'utf8')) as { id: string; spec: RunSpec };
 const identity = await processIdentity(process.pid);
 if (!identity) throw new Error('Missing worker identity');
@@ -35,16 +37,22 @@ let handoff: string | undefined;
 let nativeChecks: RunObservation['nativeChecks'];
 let nativeHandoff: RunObservation['nativeHandoff'];
 let design: RunObservation['design'];
+let approvalEndsAt: number | undefined;
+let suspended = false;
 let checks = 0;
 let generations = 0;
 let failed = 'The isolated /b worker did not return passing evidence';
 const log: string[] = [];
 const sockets = new Set<Socket>();
-const deadline = AbortSignal.timeout(15 * 60_000);
+const runEndsAt = Date.now() + 15 * 60_000;
+const deadline = AbortSignal.timeout(runEndsAt - Date.now());
 
 async function status(phase: RunObservation['phase'], detail?: string, terminal = false) {
   const value: WorkerStatus = { id, phase, nativeRunId: nativeRunId || undefined, detail, handoff, nativeChecks, nativeHandoff, design,
-    ...(phase === 'verified' ? { commit: checkedCommit } : {}), ...(terminal ? {} : { owner }) };
+    ...(phase === 'waiting-for-check' && approvalEndsAt && spec.project ? { checkApproval: {
+      expiresAt: approvalEndsAt,
+      checks: spec.project.required.map((name) => ({ name, command: displayText(spec.project!.commands[name], 4000) })),
+    } } : {}), ...(phase === 'verified' ? { commit: checkedCommit } : {}), ...(terminal ? {} : { owner }) };
   await atomicWrite(join(dir, 'status.json'), JSON.stringify(value));
 }
 
@@ -62,15 +70,17 @@ async function main() {
   const policy = spec.access && spec.project && await openAccessPolicy(process.cwd());
   let accessInFlight = false;
   let accessCalls = 0;
+  const lastSystemPrompt = new Map<string, string>();
   const brokerDir = await mkdtemp(join(tmpdir(), 'esf-broker-'));
   const endpoint = join(brokerDir, 'worker.sock');
   async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string; phase?: string;
-    role?: string; state?: string; next?: string; label?: string; durationMs?: number; failed?: boolean; output?: string;
-    systemPrompt?: string; tools?: Context['tools']; source?: string; summary?: string; method?: string; url?: string; reason?: string;
-    keys?: string[]; accessMode?: string; check?: string; host?: string; port?: number }, signal: AbortSignal) {
+    role?: string; state?: string; next?: string; label?: string; durationMs?: number; failed?: boolean; missingIssues?: boolean; output?: string;
+    systemPrompt?: string; tools?: Context['tools']; source?: string; summary?: string; entry?: string; text?: string;
+    method?: string; url?: string; reason?: string; keys?: string[]; accessMode?: string; check?: string; host?: string; port?: number }, signal: AbortSignal) {
     if (request.kind === 'capabilities') return model.capabilities;
     if (request.kind === 'activity' && spec.project && /^[\w.-]{1,100}$/.test(request.nativeRunId ?? '') &&
       (!nativeRunId || request.nativeRunId === nativeRunId) && /^[a-z][a-z -]{0,48}$/.test(request.phase ?? '')) {
+      nativeRunId ??= request.nativeRunId;
       await atomicWrite(join(dir, 'activity.json'), JSON.stringify({ phase: request.phase, at: Date.now() }));
       return true;
     }
@@ -78,6 +88,11 @@ async function main() {
     if (agents && isAgentRole(role)) {
       if (request.kind === 'agent-event' && /^(?:started|finished)$/.test(request.state ?? '') && /^[\w -]{1,70}$/.test(request.phase ?? '')) {
         await agents.event(role, request.phase!, request.state === 'started'); return true;
+      }
+      if (request.kind === 'agent-entry' && (request.entry === 'prompt' || request.entry === 'handoff-sent' || request.entry === 'handoff-received') &&
+        typeof request.label === 'string' && typeof request.text === 'string' && request.text.length <= 8000) {
+        await agents.record(role, { kind: request.entry, label: request.label, text: request.text });
+        return true;
       }
       if (request.kind === 'agent-boundary' && (request.next === 'tool' || request.next === 'model')) {
         return agents.boundary(role, request.next, AbortSignal.any([signal, deadline]));
@@ -129,8 +144,12 @@ async function main() {
       Array.isArray(request.messages) && request.messages.length <= 100) {
       const allow = ['read', 'write', 'edit', 'bash', ...(policy && (role === 'builder' || role === 'tester') ? ['esf_http', 'esf_connect', 'esf_env_check'] : [])];
       const tools = Array.isArray(request.tools) ? request.tools.filter((tool) => tool && allow.includes(tool.name)).slice(0, allow.length) : undefined;
-      const response = await model.complete({ messages: request.messages, tools,
-        systemPrompt: typeof request.systemPrompt === 'string' ? request.systemPrompt.slice(0, 30_000) : undefined },
+      const systemPrompt = typeof request.systemPrompt === 'string' ? request.systemPrompt.slice(0, 30_000) : undefined;
+      if (agents && isAgentRole(role) && systemPrompt && lastSystemPrompt.get(role) !== systemPrompt) {
+        lastSystemPrompt.set(role, systemPrompt);
+        await agents.record(role, { kind: 'prompt', label: 'System prompt supplied to this agent', text: systemPrompt });
+      }
+      const response = await model.complete({ messages: request.messages, tools, systemPrompt },
       AbortSignal.any([signal, AbortSignal.timeout(180_000), deadline]));
       if (agents && isAgentRole(role)) {
         const text = response.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n');
@@ -143,13 +162,15 @@ async function main() {
       (!nativeRunId || request.nativeRunId === nativeRunId)) {
       nativeRunId = request.nativeRunId;
       if (!permitted) {
+        approvalEndsAt ??= Math.min(runEndsAt, Date.now() + approvalMs);
         await status('waiting-for-check');
-        const wait = AbortSignal.any([signal, deadline, AbortSignal.timeout(10 * 60_000)]);
-        while (!wait.aborted) {
+        const wait = AbortSignal.any([signal, deadline, AbortSignal.timeout(Math.max(0, approvalEndsAt - Date.now()))]);
+        while (!wait.aborted && Date.now() < approvalEndsAt) {
           const choice = await readFile(join(dir, 'decision'), 'utf8').catch((error) => {
             if (error.code !== 'ENOENT') throw error;
             return '';
           });
+          if (wait.aborted || Date.now() >= approvalEndsAt) break;
           if (choice) {
             permitted = choice === 'approve';
             if (!permitted) denied = 'check';
@@ -160,6 +181,16 @@ async function main() {
       }
       if (permitted) await status('checking');
       return permitted;
+    }
+    if (request.kind === 'incomplete-review' && spec.project && spec.workflow.endsWith('r') && !permitted && !checkedCommit && nativeRunId && request.nativeRunId === nativeRunId) {
+      failed = request.missingIssues === true
+        ? 'The Reviewer reported a failure without actionable findings. No checks or landing ran; inspect the Reviewer conversation.'
+        : 'The Reviewer did not provide acceptance-criteria or Git diff evidence. No checks or landing ran; inspect the Reviewer conversation.';
+      return true;
+    }
+    if (request.kind === 'no-changes' && spec.project && !denied && !checkedCommit && nativeRunId && request.nativeRunId === nativeRunId) {
+      failed = 'The workflow produced no changes to commit. Inspect the agent conversation and check that file paths are relative to the assigned repository.';
+      return true;
     }
     if (request.kind === 'result' && permitted && !checkedCommit && request.nativeRunId === nativeRunId && /^[a-f0-9]{40}$/.test(request.commit ?? '')) {
       checkedCommit = request.commit;
@@ -204,7 +235,7 @@ async function main() {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(endpoint, resolve));
     await status('build');
     const taskInput = join(brokerDir, 'task.json');
-    if (spec.project) await writeFile(taskInput, JSON.stringify({ ...spec.project, workflow: spec.workflow, resumeNative }), { flag: 'wx', mode: 0o600 });
+    if (spec.project) await writeFile(taskInput, JSON.stringify({ ...spec.project, workflow: spec.workflow, resumeNative, runEndsAt }), { flag: 'wx', mode: 0o600 });
     const args = sandboxArgs(spec.workspace.privateRepo, ['node', '/runtime/bin/esf/workflow.mjs'], [
       { host: runtime, guest: '/runtime', readonly: true },
       { host: nodeModules, guest: '/runtime/node_modules', readonly: true },
@@ -213,14 +244,20 @@ async function main() {
     ]);
     const child = spawn(bubblewrap, args, { stdio: ['ignore', 'ignore', 'pipe'], env: trustedEnv() });
     const stop = () => child.kill('SIGKILL');
+    const suspend = () => { suspended = true; stop(); };
     deadline.addEventListener('abort', stop, { once: true });
-    if (spec.project) process.once('SIGTERM', stop);
+    if (spec.project) process.once('SIGTERM', suspend);
     if (testProvider) child.stderr?.on('data', (chunk: Buffer) => { if (log.length < 20) log.push(chunk.toString().slice(0, 4000)); });
     else child.stderr?.resume();
     const code = await new Promise<number | null>((resolve, reject) => child.once('error', reject).once('close', resolve));
     deadline.removeEventListener('abort', stop);
-    process.removeListener('SIGTERM', stop);
-    if (spec.project && spec.workflow === 'b' && nativeRunId && !permitted && !denied) await status('waiting-for-check', undefined, true);
+    process.removeListener('SIGTERM', suspend);
+    if (suspended && spec.project && spec.workflow === 'b' && approvalEndsAt && nativeRunId && !permitted && !denied) await status('waiting-for-check', undefined, true);
+    else if (approvalEndsAt && !permitted && !denied) {
+      failed = Date.now() >= approvalEndsAt ? 'Check approval expired. No required checks were run and nothing landed.'
+        : 'The worker stopped while waiting for check approval. No required checks were run and nothing landed.';
+      throw new Error(failed);
+    }
     else if (denied) await status('rejected', denied === 'check' ? 'The required check was denied and was not run.' : 'The design was rejected and the build did not start.', true);
     else if (code === 0 && checkedCommit) await status('verified', undefined, true);
     else throw new Error(failed);

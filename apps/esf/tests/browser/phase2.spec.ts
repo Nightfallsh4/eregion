@@ -37,6 +37,8 @@ test('onboard_assign_and_land_one_repo', async ({ page, context }) => {
     await page.getByRole('link', { name: 'Open task' }).click();
     await page.getByRole('button', { name: 'Approve & start' }).click();
     await expect(page.getByRole('heading', { name: 'Run the required checks?' })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole('list', { name: 'Commands awaiting approval' })).toContainText('git rev-parse HEAD; test -s status.txt');
+    await expect(page.getByText('No checks run if approval expires.', { exact: false })).toBeVisible();
     const run = await page.getByTestId('run-id').textContent();
     const url = page.url();
     await page.getByRole('button', { name: 'Stop', exact: true }).click();

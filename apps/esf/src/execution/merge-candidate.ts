@@ -6,6 +6,7 @@ import { parseQuality, type RepoEnrollment } from '../bootstrap/onboard-repo.js'
 import { ActionConflict } from '../contracts.js';
 import { atomicWrite, canonicalOwnedDirectory, readJson } from '../project/config.js';
 import { canonicalRepo, checkRevision, git, oid, qualityPath, readRepoFile, seedRepo, targetOid, type Check } from './project-git.js';
+import { usesProjectPackages } from './npm-dependencies.js';
 import { probeIsolation } from './sandbox.js';
 
 export type RepoAssignment = { root: string; state: string; enrollment: RepoEnrollment; runId: string; featureCommit: string };
@@ -60,12 +61,31 @@ export async function prepareCandidate(assignment: RepoAssignment): Promise<Merg
   }
 }
 
-export async function verifyCandidate(candidate: MergeCandidate): Promise<QualityEvidence> {
+export async function verifyCandidate(candidate: MergeCandidate, options: { npmTest?: boolean } = {}): Promise<QualityEvidence> {
   const dir = await canonicalOwnedDirectory(candidateDir(candidate));
   const workspace = await canonicalOwnedDirectory(join(dir, 'candidate'));
   const prior = await readJson(join(dir, 'candidate.json')) as MergeCandidate | undefined;
   if (!prior || prior.commit !== candidate.commit || await git(workspace, 'rev-parse', candidateRef) !== candidate.commit) throw new Error('Candidate identity changed');
   const profile = parseQualityConfig(JSON.parse(await git(workspace, 'show', `${candidate.commit}:${qualityPath}`)));
+  if (options.npmTest || profile.required.some((name) => usesProjectPackages(profile.commands[name]))) {
+    for (const file of ['package.json', 'package-lock.json']) {
+      if (await git(workspace, 'ls-tree', candidate.base, '--', file) !== await git(workspace, 'ls-tree', candidate.commit, '--', file)) {
+        throw new ActionConflict('Dependency inputs changed in the candidate; ESF will not use host cache artifacts for a changed manifest or lockfile.');
+      }
+    }
+    if (options.npmTest) {
+      const manifest = await readRepoFile(workspace, 'package.json', 128 * 1024);
+      if (!manifest || typeof JSON.parse(manifest).scripts?.test !== 'string' || !await readRepoFile(workspace, 'package-lock.json', 4 * 1024 * 1024)) {
+        throw new ActionConflict('This candidate does not have a pinned npm test script and package-lock.json.');
+      }
+      if (!profile.required.some((name) => profile.commands[name] === 'npm test')) {
+        let name = 'operator-npm-test';
+        while (Object.hasOwn(profile.commands, name)) name += '-extra';
+        profile.commands[name] = 'npm test';
+        profile.required.push(name);
+      }
+    }
+  }
   // Each check starts from its own clean copy of the exact commit.
   const checks = await checkRevision(workspace, candidateRef, candidate.commit, dir, profile);
   const evidence = { candidate: candidate.commit, checks, passed: checks.every((check) => check.exitCode === 0) };

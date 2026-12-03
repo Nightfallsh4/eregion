@@ -11,7 +11,7 @@ import { pairing, validCsrf } from './http/pairing.js';
 import { streamEvents } from './http/events.js';
 import { startDemoTasks } from './tasks/demo-task.js';
 import { controlSocket, type InstanceRegistration } from './bootstrap/instance.js';
-import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetup, readEnrollments, type SetupTurn } from './bootstrap/onboard-repo.js';
+import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetup, readEnrollments, type SetupStep, type SetupTurn } from './bootstrap/onboard-repo.js';
 import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
 import { DirtyTarget, MovedTarget, RepoBusy } from './execution/project-git.js';
 import { isAgentRole } from './execution/agent-session.js';
@@ -107,6 +107,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     const demo = config.fixture ? startDemoTasks(db, config.fixture, { model: config.model, testProvider: config.testProvider }) : undefined;
     if (demo) tasks = demo;
     let settingUp = false;
+    let setupStep: SetupStep | undefined;
 
     async function route(req: IncomingMessage, res: ServerResponse) {
       res.setHeader('Cache-Control', 'no-store');
@@ -147,6 +148,8 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         const [enrollments, portable, repos, proposal] = await Promise.all([readEnrollments(project.root, root), readProjectConfig(project.root), discoverRepos(project.root), pendingRepoSetup(root)]);
         return send(res, 200, { enrollments, portable, repos, proposal });
       }
+      if (project && req.method === 'GET' && path === '/api/v1/setup/pending') return send(res, 200, { proposal: await pendingRepoSetup(root) });
+      if (project && req.method === 'GET' && path === '/api/v1/setup/progress') return send(res, 200, { step: setupStep });
       if (project && req.method === 'POST' && (path === '/api/v1/setup/propose' || path === '/api/v1/setup/enrol')) {
         const input = await json(req) as { path?: unknown; target?: unknown; reviewService?: unknown; proposalId?: unknown } | null;
         if (settingUp) throw new ActionConflict('Another setup action is in progress');
@@ -154,13 +157,14 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         try {
           if (path.endsWith('/propose') && relativeRepo(input?.path) && localTarget(input?.target)) {
             return send(res, 200, await proposeRepoSetup({ root: project.root, state: root, path: input.path, target: input.target,
-              reviewService: input.reviewService, setup: config.setup ?? modelSetup(config.model) }));
+              reviewService: input.reviewService, setup: config.setup ?? modelSetup(config.model), progress: (step) => { setupStep = step; } }));
           }
           if (path.endsWith('/enrol') && typeof input?.proposalId === 'string') {
+            setupStep = 'applying';
             return send(res, 200, await enrolRepo({ root: project.root, state: root, proposalId: input.proposalId }));
           }
           throw new TypeError('Choose a repo and local target or approve a setup proposal');
-        } finally { settingUp = false; }
+        } finally { settingUp = false; setupStep = undefined; }
       }
       if (path === '/api/v1/snapshot' && req.method === 'GET') {
         const snapshot = manager ? await manager.snapshot() : undefined;
@@ -185,7 +189,9 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           const context = input?.context;
           if (context !== undefined && (typeof context !== 'object' || context === null ||
             typeof (context as ResourceRef).id !== 'string' || !['task', 'run'].includes((context as ResourceRef).kind))) throw new TypeError('Invalid chat context');
-          return send(res, 202, await manager.submitChat({ requestId, text: action.input.text, context: context as ResourceRef | undefined }));
+          const answerTo = input?.answerTo;
+          if (answerTo !== undefined && typeof answerTo !== 'string') throw new TypeError('Invalid question reference');
+          return send(res, 202, await manager.submitChat({ requestId, text: action.input.text, context: context as ResourceRef | undefined, answerTo }));
         }
         if (action) return send(res, 202, await manager.decide({ requestId, kind: action.kind, ...action.input }));
         if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart')) {
@@ -196,6 +202,9 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'agent.control' && typeof input?.runId === 'string' && isAgentRole(input.role) &&
           (input.action === 'pause' || input.action === 'resume' || input.action === 'instruct')) {
           return send(res, 202, await manager.controlAgent(input.runId, input.role, input.action, requestId, typeof input.text === 'string' ? input.text : undefined));
+        }
+        if (kind === 'landing.npm-test' && typeof input?.id === 'string' && typeof input.runId === 'string') {
+          return send(res, 202, await manager.approveRepositoryTests(input.id, input.runId, requestId));
         }
         if (kind === 'merge.retry' && typeof input?.id === 'string') return send(res, 202, await manager.retryMerge(input.id, requestId));
         if (kind === 'route.revise' && typeof input?.id === 'string' && typeof input.feedback === 'string' && typeof input.expectedRevision === 'number') {
@@ -214,7 +223,9 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           await manager.revokeAccess(input.id);
           return send(res, 202, null);
         }
-        if (kind === 'brief.approve') return send(res, 202, await manager.approveDraft(requestId));
+        if (kind === 'brief.approve' && typeof input?.draft === 'string' && input.draft.length <= 5000) {
+          return send(res, 202, await manager.approveDraft(requestId, input.draft));
+        }
         throw new TypeError('Invalid project action');
       }
       if (demo && path === '/api/v1/actions' && req.method === 'POST') {

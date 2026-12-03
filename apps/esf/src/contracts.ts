@@ -34,7 +34,7 @@ export type RunSpec = {
   workflow: import('./tasks/routing.js').BuiltInWorkflow;
   workspace: import('./execution/workspace.js').Workspace;
   access?: { task: string; repo: string; repoRoot: string };
-  project?: { request: string; brief?: string; commands: Record<string, string>; required: string[]; envChecks?: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[] };
+  project?: { request: string; repo?: string; brief?: string; commands: Record<string, string>; required: string[]; envChecks?: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[] };
 };
 export type RunRef = { id: RunId };
 export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };
@@ -45,6 +45,7 @@ export type RunObservation = RunRef & {
   detail?: string;
   handoff?: string;
   nativeChecks?: import('./tasks/handoff.js').NativeCheck[];
+  checkApproval?: { expiresAt: number; checks: { name: string; command: string }[] };
   nativeHandoff?: import('./tasks/handoff.js').NativeRunReport['handoffs'][number];
   design?: { digest: string; source: string; summary: string };
   agents?: import('./execution/agent-session.js').AgentView[];

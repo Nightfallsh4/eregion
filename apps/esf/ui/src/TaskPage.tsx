@@ -1,6 +1,6 @@
 import type { ProjectMessage, ProjectTask } from '../../src/tasks/manager.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
-import { RouteApproval } from './ApprovalQueue.js';
+import { LandingAttention, RouteApproval, WorkflowApproval } from './ApprovalQueue.js';
 import { ReviewPage } from './ReviewPage.js';
 import type { Api } from './Setup.js';
 
@@ -66,7 +66,7 @@ function TaskControls({ task, send, disabled }: { task: ProjectTask; send: SendA
   return <div className="actions">
     {canStop && <button className="secondary" disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'stop' })}>Stop</button>}
     {canRestart && <button disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'restart' })}>Restart</button>}
-    {task.status === 'merge-blocked' && <button disabled={disabled} onClick={() => void send('merge.retry', { id: task.id })}>Retry merge</button>}
+    <LandingAttention task={task} send={send} disabled={disabled} />
   </div>;
 }
 
@@ -80,21 +80,7 @@ export function RunEvidence({ task, send, disabled }: { task: ProjectTask; send:
       {task.incoming?.map((handoff) => <details key={handoff.runId}><summary>Peer handoff · {handoff.repo} @ {handoff.commit.slice(0, 8)}</summary>
         <p>{handoff.question}</p><p>{handoff.answer}</p>
       </details>)}
-      {task.status === 'waiting-for-design' && run.design && !task.designDecision && <div className="decision">
-        <h3>Approve the proposed design?</h3><p>{run.design.summary}</p>
-        <details><summary>Inspect static mockup source</summary><pre>{run.design.source}</pre></details>
-        <p>Design fingerprint <code>{run.design.digest.slice(0, 12)}</code></p>
-        <div className="actions">{(['approve', 'reject'] as const).map((choice) => <button key={choice} disabled={disabled}
-          onClick={() => void send('design.resolve', { id: run.id, digest: run.design?.digest, choice })}>{choice === 'approve' ? 'Approve design' : 'Reject design'}</button>)}</div>
-      </div>}
-      {task.status === 'waiting-for-check' && !task.decision && <div className="decision">
-        <h3>Run the required checks?</h3>
-        <p>The workflow requested a pinned required check. These commands run inside the isolated workflow workspace.</p>
-        <div className="actions">
-          <button disabled={disabled} onClick={() => void send('decision.resolve', { id: run.id, choice: 'approve' })}>Approve checks</button>
-          <button className="secondary" disabled={disabled} onClick={() => void send('decision.resolve', { id: run.id, choice: 'reject' })}>Reject checks</button>
-        </div>
-      </div>}
+      <WorkflowApproval row={task} send={send} disabled={disabled} />
       {run.phase === 'feature-ready' && <div className="evidence">
         <h3>Feature ready</h3><p>{task.status === 'done' ? 'The workflow passed its required checks.' : 'Workflow checks passed. The local target is not yet confirmed landed.'}</p>
         <p>Feature revision <code data-testid="feature-commit">{run.commit}</code></p>

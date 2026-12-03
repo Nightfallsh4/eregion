@@ -38,7 +38,8 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
   }
   if (workflow !== 'b' && /Task: Review build iteration/.test(task)) {
     if (!turns.length) return [{ type: 'toolCall', id: 'fixture-review-diff', name: 'bash', arguments: { command: 'git diff --no-ext-diff --no-textconv' } }];
-    return report('review', { status: 'pass', reviewedAcceptanceCriteria: [criterion], gitDiffSummary: 'The status label changed from Ready to Available.' });
+    return report('review', { status: 'pass', reviewedAcceptanceCriteria: task.includes('fixture-missing-criteria') ? [] : [criterion],
+      gitDiffSummary: 'The status label changed from Ready to Available.' });
   }
   const inputs = workflow === 'b' ? context.messages.flatMap((message) => message.role === 'user' ? [JSON.stringify(message.content)] : []).join('\n') : '';
   const probe = /ESF fixture access (http:\/\/127\.0\.0\.1:\d+\/probe)/.exec(inputs);
@@ -50,7 +51,10 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
     return [{ type: 'text', text: 'Wrote the initial status label for integration review.' }];
   }
   const usedTool = turns.length || workflow === 'b' && context.messages.some((message) => message.role === 'toolResult');
-  if (!usedTool) return [write('status.txt', 'Available\n', 'change')];
+  const qualified = /Change only (api|web)\/status\.txt/.exec(task);
+  // Emulate a model following the manager's path unless the worker establishes the repo root.
+  if (!usedTool) return [write(qualified && !task.includes(`Repository ${JSON.stringify(qualified[1])} is already mounted at /workspace`)
+    ? `${qualified[1]}/status.txt` : 'status.txt', 'Available\n', 'change')];
   return workflow === 'b' ? [{ type: 'text', text: 'Changed status.txt from Ready to Available.' }]
     : report('build', { buildStage: 'completed', artifacts: [artifact('status.txt', 'modified')] });
 }

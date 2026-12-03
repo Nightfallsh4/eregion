@@ -446,7 +446,7 @@ export async function runSubagent(
 ): Promise<AgentResult> {
 	const events = esfWorkflow()?.agentEvent;
 	if (!events) return executeSubagent(options);
-	await events(options.agentName, options.phase, 'started');
+	await events(options.agentName, options.phase, 'started', `Task: ${options.task}`);
 	try {
 		return await executeSubagent({ ...options, permissionContext: undefined, tui: undefined });
 	} finally {

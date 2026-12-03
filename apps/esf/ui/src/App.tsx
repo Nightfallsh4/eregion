@@ -18,6 +18,8 @@ async function api<T>(path: string, body?: unknown, csrf?: string): Promise<T> {
 
 export function App() {
   const [state, setState] = useState<{ snapshot: Snapshot; csrf: string; mode: 'fixture' | 'project' }>();
+  const csrf = state?.csrf;
+  const projectApi = useCallback(<T,>(path: string, body?: unknown) => api<T>(path, body, csrf), [csrf]);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
@@ -70,8 +72,6 @@ export function App() {
     void sendAction(kind, { id, choice });
   }
 
-  const csrf = state?.csrf;
-  const projectApi = useCallback(<T,>(path: string, body?: unknown) => api<T>(path, body, csrf), [csrf]);
   if (state?.mode === 'project' && state.snapshot.project) return <Project state={state.snapshot.project}
     api={projectApi} send={sendAction} disabled={!connected || sending}
     connectionError={error || (!connected ? 'Reconnecting. No task actions can be accepted while offline.' : '')} />;

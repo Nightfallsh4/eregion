@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { trustedEnv } from '../bootstrap/fixture.js';
 import { canonicalOwnedDirectory, localTarget, relativeRepo, type Target } from '../project/config.js';
 import { executable, sandboxArgs } from './sandbox.js';
+import { prepareNpmDependencies, usesProjectPackages } from './npm-dependencies.js';
 
 const exec = promisify(execFile);
 export const oid = /^[a-f0-9]{40}$/;
@@ -141,6 +142,14 @@ export async function checkRevision(repo: string, ref: string, commit: string, p
     try {
       const copy = join(scratch, 'repo');
       await seedRepo(repo, ref, commit, copy);
+      const command = profile.commands[name];
+      if (usesProjectPackages(command)) {
+        try { await prepareNpmDependencies(copy, scratch); }
+        catch (error) {
+          checks.push({ name, command, exitCode: null, output: error instanceof Error ? error.message : 'Offline dependency preparation failed' });
+          continue;
+        }
+      }
       checks.push(...await requiredChecks(copy, { ...profile, required: [name] }));
     } finally { await rm(scratch, { recursive: true, force: true }); }
   }
