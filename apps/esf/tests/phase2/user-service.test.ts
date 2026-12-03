@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { registerInstance } from '../../src/bootstrap/instance.js';
@@ -31,13 +31,23 @@ async function fixture(t: TestContext) {
   process.env.XDG_CONFIG_HOME = config;
   const entry = await registerInstance(root, join(dir, 'state'));
   const file = join(config, 'systemd', 'user', `eregion-esf@${entry.id}.service`);
-  return { entry, file };
+  return { entry, file, bin };
 }
 
 test('generated_user_unit_passes_systemd_validation', async (t) => {
   const { entry, file } = await fixture(t);
   await enableUserService(entry, '');
   await exec('/usr/bin/systemd-analyze', ['--user', 'verify', file]);
+});
+
+test('user_unit_prefers_the_validated_runtime_even_when_path_contains_an_older_node', async (t) => {
+  const { entry, file, bin } = await fixture(t);
+  await writeFile(join(bin, 'node'), '#!/bin/sh\nprintf "v22.16.0\\n"\n', { mode: 0o700 });
+  await enableUserService(entry, '');
+  const unit = await readFile(file, 'utf8');
+  const environment = unit.split('\n').find((line) => line.startsWith('Environment="PATH='));
+  assert.ok(environment?.startsWith(`Environment="PATH=${dirname(process.execPath)}:`), environment);
+  assert.ok(unit.includes(`ExecStart=:"${process.execPath}"`));
 });
 
 test('setup_repairs_only_the_legacy_quoted_working_directory', async (t) => {

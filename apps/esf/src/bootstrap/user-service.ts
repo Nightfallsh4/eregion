@@ -23,7 +23,7 @@ export async function enableUserService(entry: InstanceRegistration, model: stri
   await mkdir(units, { recursive: true, mode: 0o700 });
   await canonicalOwnedDirectory(units);
   const file = join(units, unitName(entry.id));
-  const path = [...new Set(['node', 'git', 'wt', 'bwrap', 'pi'].map((name) => dirname(executable(name))))].join(':');
+  const path = [...new Set([dirname(process.execPath), ...['git', 'wt', 'bwrap', 'pi'].map((name) => dirname(executable(name)))])].join(':');
   const command = [process.execPath, '--import', import.meta.resolve('tsx'), join(app, 'src/bootstrap/instance-cli.ts'),
     '--serve', join(entry.state, 'registration.json'), '--model', model].map(quote).join(' ');
   // WorkingDirectory= consumes a path, not a quoted command-line argument.

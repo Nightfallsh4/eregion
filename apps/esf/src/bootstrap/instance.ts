@@ -6,6 +6,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { canonicalOwnedDirectory, readJson } from '../project/config.js';
 import { executable, probeIsolation } from '../execution/sandbox.js';
 import { enableUserService, readyPairingLink } from './user-service.js';
+import { requireEsfNode } from './node-runtime.js';
 
 export type InstanceRegistration = { id: string; root: string; state: string; port: number };
 export type InstanceAddress = { id: string; origin: string; pairingLink: string };
@@ -62,8 +63,7 @@ export async function readRegistration(file: string): Promise<InstanceRegistrati
 }
 
 export async function ensureInstance(root: string, model = ''): Promise<InstanceAddress> {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || major === 22 && minor < 19) throw new Error('ESF requires Node 22.19 or newer');
+  requireEsfNode(process.version, process.execPath);
   for (const command of ['git', 'wt', 'systemctl']) executable(command);
   await probeIsolation();
   for (const asset of ['index.html', 'worker/bin/esf/workflow.mjs']) {

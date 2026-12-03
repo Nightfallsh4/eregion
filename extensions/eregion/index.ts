@@ -7,6 +7,7 @@
  */
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { fileURLToPath } from "node:url";
+import { selectEsfNode } from "../../apps/esf/src/bootstrap/node-runtime.js";
 import oneForAll from "./one-for-all/index.js";
 import clarify from "./clarify/index.js";
 import openRouterDynamicModels from "./openrouter-dynamic-models/index.js";
@@ -39,7 +40,8 @@ export default function eregion(pi: ExtensionAPI): void {
 			}
 			const app = fileURLToPath(new URL("../../apps/esf/", import.meta.url));
 			try {
-				const result = await pi.exec("node", ["--import", "tsx", "src/bootstrap/instance-cli.ts", "--setup", ctx.cwd], {
+				const node = await selectEsfNode();
+				const result = await pi.exec(node, ["--import", "tsx", "src/bootstrap/instance-cli.ts", "--setup", ctx.cwd], {
 					cwd: app, timeout: 60_000,
 				});
 				ctx.ui.notify(result.code === 0 ? result.stdout.trim() : result.stderr.trim() || "ESF setup failed", result.code === 0 ? "info" : "error");
