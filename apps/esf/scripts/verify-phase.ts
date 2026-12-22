@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 
-if (process.argv.length !== 3 || !['1', '2', '3', '4', '5'].includes(process.argv[2])) {
-  throw new Error('Usage: bun run verify:phase <1|2|3|4|5>');
+if (process.argv.length !== 3 || !['1', '2', '3', '4', '5', '6'].includes(process.argv[2])) {
+  throw new Error('Usage: bun run verify:phase <1|2|3|4|5|6>');
 }
 const phases = Array.from({ length: Number(process.argv[2]) }, (_, index) => `phase${index + 1}`);
 const files = phases.flatMap((phase) => {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
-import { landBatch, reconcileLanding, verifyLandingBatch } from '../../src/execution/landing-batch.js';
+import { landBatch, observedBatchLandings, reconcileLanding, verifyLandingBatch } from '../../src/execution/landing-batch.js';
 
 async function fixture(t: TestContext, failing = false) {
   const root = await mkdtemp(join(tmpdir(), 'esf-batch-'));
@@ -64,6 +64,17 @@ test('crash_after_first_merge_recovers_only_pending_repo', async (t) => {
   const reconciled = await reconcileLanding(f.plan.state, f.plan.taskId);
   assert.equal(reconciled.status, 'done');
   assert.deepEqual(await f.refs(), f.plan.assignments.map((assignment) => assignment.featureCommit));
+});
+
+test('cancelled batch keeps the first landing and never moves the second target', async (t) => {
+  const f = await fixture(t);
+  const verified = await verifyLandingBatch(f.plan);
+  assert.equal(verified.kind, 'verified');
+  let cancelled = false;
+  const result = await landBatch(verified, { async mayLand() { return !cancelled; }, afterUpdate() { cancelled = true; } });
+  assert.equal(result.status, 'partial');
+  assert.deepEqual((await observedBatchLandings(f.plan.state, f.plan.taskId)).map(({ repo }) => repo), ['api']);
+  assert.deepEqual(await f.refs(), [f.plan.assignments[0].featureCommit, f.plan.assignments[1].enrollment.commit]);
 });
 
 test('target_move_before_any_intent_requires_fresh_candidates', async (t) => {

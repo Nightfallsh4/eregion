@@ -30,7 +30,8 @@ test('review_opens_real_preview_then_reopens_same_scenario', async ({ page, cont
       const proposal = await proposeRepoSetup({ root, state: project.state, path, target: 'dev' });
       await enrolRepo({ root, state: project.state, proposalId: proposal.id });
     }
-    const service = await startEsf({ project, testProvider: true, managerTurn: async () => ({
+    let clockAdvance = 0;
+    const service = await startEsf({ project, testProvider: true, now: () => Date.now() + clockAdvance, managerTurn: async () => ({
       kind: 'task', title: 'Update API and web labels', instruction: requirement, integrationRequired: true, scenario,
       assignments: routes.map((repo) => ({ repo, workflow: 'b', reason: 'One bounded change.',
         instruction: repo === 'web' ? `Change status.txt from Ready to Available. ESF fixture access ${fixtureOrigin}/probe` : 'Change status.txt from Ready to Available',
@@ -89,6 +90,11 @@ test('review_opens_real_preview_then_reopens_same_scenario', async ({ page, cont
         await expect(page.getByRole('heading', { name: 'Completion summary' })).toBeVisible();
         await expect(review.getByRole('heading', { name: 'Attempt 2 · Passed' })).toHaveCount(1);
       }
+      clockAdvance = 15 * 86_400_000;
+      await expect(passed.getByText(/Preview no longer available/)).toBeVisible({ timeout: 20_000 });
+      await expect(passed.getByRole('button', { name: 'Start preview' })).toHaveCount(0);
+      await expect(passed.getByRole('heading', { name: 'Attempt 2 · Passed' })).toBeVisible();
+      for (const commit of await refs()) await expect(passed.getByText(commit)).toBeVisible();
     } finally { await service.close(); }
   } finally {
     await new Promise<void>((resolve) => fixtureEndpoint.close(() => resolve()));

@@ -126,7 +126,7 @@ for (const scenario of ['checks', 'design', 'repository tests'] as const) {
           const approve = queue.getByRole('button', { name: 'Approve & run npm test', exact: true });
           await expect(approve).toBeVisible({ timeout: 20_000 });
           await approve.click();
-          await expect(page.getByText('Done', { exact: true })).toBeVisible({ timeout: 20_000 });
+          await expect(page.getByTestId('task-status')).toHaveText('Done', { timeout: 20_000 });
           await expect(queue).toHaveCount(0);
           expect(await git(repo, 'rev-parse', 'dev')).not.toBe(base);
           return;

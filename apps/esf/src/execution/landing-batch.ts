@@ -7,7 +7,7 @@ import { canonicalRepo, DirtyTarget, git, MovedTarget, RepoBusy, targetOid, with
 
 import { candidateRefs, verifyReviewTuple, type ReviewReceipt } from '../review/reviewer.js';
 
-export type LandingPlan = { taskId: string; state: string; assignments: RepoAssignment[]; integrationRequired: boolean; integration?: ReviewReceipt };
+export type LandingPlan = { taskId: string; state: string; assignments: RepoAssignment[]; integrationRequired: boolean; integration?: ReviewReceipt; mayContinue?: () => Promise<boolean> };
 export type VerifiedBatch = { kind: 'verified'; taskId: string; state: string; candidates: VerifiedCandidate[]; integrationRequired?: boolean; integration?: ReviewReceipt };
 export type Blocker = { kind: 'blocked'; blocker: string; failure?: { repo: string; evidence: QualityEvidence } };
 export type LandingProgress = {
@@ -53,7 +53,9 @@ export async function prepareLandingBatch(plan: LandingPlan): Promise<VerifiedBa
   const candidates: VerifiedCandidate[] = [];
   for (const assignment of plan.assignments) {
     try {
+      if (plan.mayContinue && !await plan.mayContinue()) return { kind: 'blocked', blocker: 'Task stopped before preparing another candidate.' };
       const candidate = await prepareCandidate(assignment);
+      if (plan.mayContinue && !await plan.mayContinue()) return { kind: 'blocked', blocker: 'Task stopped before checking the candidate.' };
       const evidence = await verifyCandidate(candidate);
       if (!evidence.passed) return { kind: 'blocked', blocker: `${assignment.enrollment.path}: a required candidate check failed. No target was updated.`,
         failure: { repo: assignment.enrollment.path, evidence } };

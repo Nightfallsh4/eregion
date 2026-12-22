@@ -3,16 +3,18 @@ import type { ProjectTask } from '../../src/tasks/manager.js';
 import type { ReviewReceipt } from '../../src/review/reviewer.js';
 import type { PreviewRef } from '../../src/review/preview.js';
 import type { Api } from './Setup.js';
+import type { Go } from './ProjectManagerDrawer.js';
 
-export function ReviewPage({ task, api, disabled }: { task: ProjectTask; api: Api; disabled: boolean }) {
+export function ReviewPage({ task, api, disabled, reviewId, go }: { task: ProjectTask; api: Api; disabled: boolean; reviewId?: string; go?: Go }) {
   if (!task.integrationRequired) return null;
   return <section aria-label="Integration review">
     <h2>Integration review</h2>
+    {task.expiresAt && !task.reviews?.every((review) => review.detailsExpired) && <p>Preview and captured output expire <time dateTime={new Date(task.expiresAt.large).toISOString()}>{new Date(task.expiresAt.large).toLocaleDateString()}</time>; written findings expire <time dateTime={new Date(task.expiresAt.standard).toISOString()}>{new Date(task.expiresAt.standard).toLocaleDateString()}</time>.</p>}
     {task.scenario && <><p>Scenario: {task.scenario.instructions}</p>
       <ul>{task.scenario.checks.map((check, index) => <li key={index}>{check.requirement} · {'kind' in check ? <><code>{check.repo}</code> approved integration command must pass</> : <><code>{check.repo}{check.path}</code> must contain <q>{check.contains}</q></>}</li>)}</ul></>}
     {task.activeReview ? <LiveReview id={task.activeReview.id} ready={task.activeReview.ready} api={api} /> : !task.reviews?.length &&
       <p>Combined review runs after the local merge candidates pass their required checks.</p>}
-    {task.reviews?.map((review, index) => <Attempt key={review.id} review={review} number={index + 1} api={api} disabled={disabled} />)}
+    {task.reviews?.map((review, index) => (!reviewId || review.id === reviewId) && <Attempt key={review.id} review={review} number={index + 1} api={api} disabled={disabled} go={go} />)}
   </section>;
 }
 
@@ -30,7 +32,7 @@ function LiveReview({ id, ready, api }: { id: string; ready: boolean; api: Api }
   </div>;
 }
 
-function Attempt({ review, number, api, disabled }: { review: ReviewReceipt; number: number; api: Api; disabled: boolean }) {
+function Attempt({ review, number, api, disabled, go }: { review: ReviewReceipt; number: number; api: Api; disabled: boolean; go?: Go }) {
   const [preview, setPreview] = useState<PreviewRef | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -52,6 +54,7 @@ function Attempt({ review, number, api, disabled }: { review: ReviewReceipt; num
   }
   return <div className="evidence" aria-label={`Review attempt ${number}`}>
     <h3>Attempt {number} · {review.verdict === 'passed' ? 'Passed' : 'Failed'}</h3>
+    {go && <a href={`/reviews/${review.id}`} onClick={(event) => go(event, `/reviews/${review.id}`)}>Open review details</a>}
     <p>Tested revisions:</p><ul>{review.refs.map(({ repo, commit }) => <li key={repo}>{repo} · <code>{commit}</code></li>)}</ul>
     {review.detailsExpired ? <p>Written findings and handoffs expired.</p> : <p>Scenario: {review.scenario.instructions}</p>}
     {review.error && <p className="error">{review.error}</p>}

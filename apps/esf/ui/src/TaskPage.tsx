@@ -20,9 +20,11 @@ export function TaskPage({ task, messages, send, disabled, go, api, capabilities
     return <article><p className="eyebrow">TASK #{task.number}</p><h1>{task.title}</h1>
       <p role="status"><strong>{task.status === 'cancelled' && task.partial ? 'Cancelled · partial merge retained' : task.partial && task.status !== 'cancelling' ? 'Partial merge' : taskStatus[task.status]}</strong>
         {awaiting > 0 && task.status !== 'needs-approval' && ` · ${awaiting} approval pending`}</p>
-      <p>{task.instruction}</p>{task.blocker && <p className="error">{task.blocker}</p>}
+      {task.status === 'done' && <a href="#completion">Open completion summary</a>}
+      {task.terminalAt !== undefined && <p>Finished <time dateTime={new Date(task.terminalAt).toISOString()}>{new Date(task.terminalAt).toLocaleString()}</time></p>}
+      {task.instruction && <p>{task.instruction}</p>}{task.blocker && <p className="error">{task.blocker}</p>}
       <TaskControls task={task} send={send} disabled={disabled} />
-      <ReviewPage task={task} api={api} disabled={disabled} />
+      <ReviewPage task={task} api={api} disabled={disabled} go={go} />
       <h2>Routing plan</h2>
       {task.assignments.map((row) => <section key={row.id} aria-label={`${row.route.repo} assignment`}>
         <h3><code>{row.route.repo} {workflowLabel(row.route)}</code> → <code>{row.route.target}</code></h3>
@@ -36,7 +38,9 @@ export function TaskPage({ task, messages, send, disabled, go, api, capabilities
         <RepairHistory task={row} go={go} />
         <LandingEvidence task={row} />
       </section>)}
-      {task.status === 'done' && <section><h2>Completion summary</h2><p>All verified revisions landed on their configured local targets.</p></section>}
+      {task.status === 'done' && <section id="completion"><h2>Completion summary</h2><p>All verified revisions landed on their configured local targets.</p>
+        <ul>{task.assignments.flatMap((row) => row.merge?.receipt ? [<li key={row.id}><code>{row.route.repo} → {row.merge.receipt.target} · {row.merge.receipt.commit}</code></li>] : [])}</ul>
+      </section>}
       <TaskConversation task={task} messages={messages} />
     </article>;
   }
@@ -45,7 +49,9 @@ export function TaskPage({ task, messages, send, disabled, go, api, capabilities
     <p className="eyebrow">TASK #{task.number} / {task.route.repo}</p>
     <h1>{task.title}</h1>
     <p role="status"><strong>{taskStatus[task.status]}</strong></p>
-    <p>{task.instruction}</p>
+    {task.status === 'done' && <a href="#completion">Open completion summary</a>}
+    {task.terminalAt !== undefined && <p>Finished <time dateTime={new Date(task.terminalAt).toISOString()}>{new Date(task.terminalAt).toLocaleString()}</time></p>}
+    {task.instruction && <p>{task.instruction}</p>}
     {task.blocker && <p className="error">{task.blocker}</p>}
     <TaskControls task={task} send={send} disabled={disabled} />
     <section aria-label="Routing plan">
@@ -116,8 +122,8 @@ export function RunEvidence({ task, send, disabled }: { task: ProjectTask; send:
 
 export function LandingEvidence({ task, standalone = false }: { task: ProjectTask; standalone?: boolean }) {
   if (!task.merge) return null;
-  return <section aria-label="Local landing evidence">
-      <h3>{task.merge.receipt ? standalone || task.taskInstruction === undefined ? 'Completion summary' : 'Local revision' : 'Local landing evidence'}</h3>
+  return <section aria-label="Local landing evidence" id={standalone && task.status === 'done' ? 'completion' : undefined}>
+      <h3>{task.merge.receipt ? standalone ? 'Completion summary' : 'Local revision' : 'Local landing evidence'}</h3>
       {task.merge.review && <p>{task.merge.review}</p>}
       {task.merge.receipt && <p>Landed on local <code>{task.merge.receipt.target}</code> at <code data-testid="landed-revision">{task.merge.receipt.commit}</code></p>}
       {task.merge.evidence && <>
@@ -144,6 +150,7 @@ function RepairHistory({ task, go }: { task: ProjectTask; go: Go }) {
 }
 
 function TaskConversation({ task, messages }: { task: ProjectTask; messages: ProjectMessage[] }) {
+  if (task.detailsExpired) return <section aria-label="Task conversation"><h2>Task conversation</h2><p>Transcript expired.</p></section>;
   return <section aria-label="Task conversation"><h2>Task conversation</h2><ol>
       {messages.filter((message) => message.id === task.messageId || message.taskId === task.id ||
         message.context?.kind === 'task' && message.context.id === task.id).map((message) => <li key={message.id}>{message.text}</li>)}

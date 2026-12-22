@@ -188,7 +188,7 @@ export async function preflightLocalTarget(repo: string, target: Target, base: s
       .split('\0').filter(Boolean);
     // The only exceptions are untracked files ESF installs in a root repo.
     // Tracked portable edits and every unrelated untracked file still block.
-    const dirty = status.some((entry) => !portableAtRoot || !['?? .esf/project.json', '?? .esf/project-brief.md'].includes(entry));
+    const dirty = status.some((entry) => !portableAtRoot || !['?? .esf/project.json', '?? .esf/project-brief.md', '?? .esf/appearance.json'].includes(entry));
     const markers = await readdir(join(repo, '.git'));
     if (dirty || markers.some((file) => /^(MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-apply|rebase-merge|sequencer|BISECT_LOG)$/.test(file))) {
       throw new DirtyTarget(`Target ${target} is dirty or has an operation in progress; operator files were untouched.`);

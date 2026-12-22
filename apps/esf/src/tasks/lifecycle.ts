@@ -13,6 +13,7 @@ export function settleCancellation(parent: ProjectTask, rows: ProjectTask[], now
   }
   if (!rows.every((row) => row.merge?.receipt)) {
     parent.partial = rows.some((row) => row.merge?.receipt);
+    parent.cancelledAt = now;
     parent.terminalAt = now;
   } else {
     // All targets had already landed when the in-flight operation settled.
@@ -23,8 +24,9 @@ export function settleCancellation(parent: ProjectTask, rows: ProjectTask[], now
 }
 
 export function terminalTime(parent: ProjectTask, rows: ProjectTask[]) {
+  if (parent.cancelRequestedAt !== undefined && !cancelled(parent)) return undefined;
   return parent.terminalAt ?? (rows.every((row) => row.status === 'done' && row.merge?.receipt)
     ? Math.max(...rows.map((row) => row.merge!.receipt!.landedAt)) : undefined);
 }
 
-export const cancelled = (task: ProjectTask) => task.cancelRequestedAt !== undefined && task.terminalAt !== undefined;
+export const cancelled = (task: ProjectTask) => task.cancelledAt !== undefined;

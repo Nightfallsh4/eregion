@@ -24,11 +24,12 @@ export function App() {
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [catchup, setCatchup] = useState(false);
   const retry = useRef<{ key: string; id: string }>(null);
 
   useEffect(() => {
     const stream = new AbortController();
-    const ticket = location.hash.slice(1);
+    const ticket = /^#[\w-]{43}$/.test(location.hash) ? location.hash.slice(1) : undefined;
     if (ticket) history.replaceState(null, '', location.pathname);
     void (async () => {
       let csrf = localStorage.getItem(pairingKey);
@@ -40,8 +41,13 @@ export function App() {
       const { snapshot, mode } = await api<{ snapshot: Snapshot; mode: 'fixture' | 'project' }>('snapshot', undefined, csrf);
       if (stream.signal.aborted) return;
       setState({ csrf, snapshot, mode });
-      await followEvents({ csrf, cursor: snapshot.cursor, signal: stream.signal, reportConnection: setConnected,
-        receive(next, reset) {
+      let reconnecting = false;
+      await followEvents({ csrf, cursor: snapshot.cursor, signal: stream.signal, reportConnection(connected) {
+        if (!connected) reconnecting = true;
+        setConnected(connected);
+      }, receive(next, reset) {
+          setCatchup(reconnecting);
+          reconnecting = false;
           setState((previous) => previous && (reset || next.cursor >= previous.snapshot.cursor) ? { ...previous, snapshot: next } : previous);
         },
       });
@@ -73,8 +79,10 @@ export function App() {
   }
 
   if (state?.mode === 'project' && state.snapshot.project) return <Project state={state.snapshot.project}
-    api={projectApi} send={sendAction} disabled={!connected || sending}
+    api={projectApi} send={sendAction} disabled={!connected || sending} catchup={catchup}
     connectionError={error || (!connected ? 'Reconnecting. No task actions can be accepted while offline.' : '')} />;
+
+  if (!state) return <main><h1>Eregion Software Factory</h1>{error ? <p role="alert" className="error">{error}</p> : <p role="status">Connecting to ESF…</p>}</main>;
 
   return <>
     <header className="top"><strong>Eregion Software Factory</strong><span className="badge">Phase 1 · Local only</span></header>
@@ -96,7 +104,7 @@ export function App() {
             <button disabled={!connected || sending || !draft.trim()}>Send</button>
           </form>}
         </section>
-      </> : !error && <p role="status">Connecting to the fixture service…</p>}
+      </> : !error && <p role="status">Connecting to ESF…</p>}
     </main>
   </>;
 }

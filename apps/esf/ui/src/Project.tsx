@@ -1,59 +1,151 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { ProjectSnapshot } from '../../src/tasks/manager.js';
+import { defaultAppearance, palettes } from '../../src/project/appearance.js';
 import { Setup, type Api } from './Setup.js';
-import { TaskPage, taskStatus } from './TaskPage.js';
+import { TaskPage } from './TaskPage.js';
 import { ApprovalQueue, BriefApproval, taskRows } from './ApprovalQueue.js';
 import { Workflows } from './Workflows.js';
 import { CapabilitySettings } from './CapabilitySettings.js';
 import { PermissionSheet } from './PermissionSheet.js';
+import { ReviewPage } from './ReviewPage.js';
 import { RunPage } from './RunPage.js';
 import { ProjectManagerDrawer, type Go, type SendAction } from './ProjectManagerDrawer.js';
-import { ConversationSidebar, useSidebarWidth } from './ConversationSidebar.js';
+import { ConversationSidebar } from './ConversationSidebar.js';
+import { useDrawerResize } from './useDrawerResize.js';
+import { FactoryFloor, type FloorFeedback } from './FactoryFloor.js';
+import { AppearanceSettings, paletteStyle } from './AppearanceSettings.js';
 
-export function Project({ state, api, send, disabled, connectionError }: { state: ProjectSnapshot; api: Api; send: SendAction; disabled: boolean; connectionError: string }) {
+const decisions: Record<string, [string, string, string]> = {
+  'route.resolve': ['Routing approved', 'Routing rejected', 'Routing updated'], 'route.revise': ['', '', 'Routing revision requested'],
+  'design.resolve': ['Design approved', 'Design rejected', 'Design decision saved'], 'decision.resolve': ['Checks approved', 'Checks rejected', 'Check decision saved'],
+  'access.resolve': ['Permission approved', 'Permission rejected', 'Permission decision saved'],
+  'capability.resolve': ['Capability approved', 'Capability rejected', 'Capability decision saved'],
+  'task.control': ['', '', 'Task control accepted'], 'landing.npm-test': ['Repository checks approved', '', 'Repository checks approved'],
+  'appearance.settings': ['', '', 'Project settings saved'],
+};
+
+export function Project({ state, api, send: sendAction, disabled, connectionError, catchup = false }: { state: ProjectSnapshot; api: Api; send: SendAction; disabled: boolean; connectionError: string; catchup?: boolean }) {
   const [path, setPath] = useState(location.pathname);
   const [open, setOpen] = useState(false);
+  const [feedback, setFeedback] = useState<FloorFeedback>();
+  const [effects, setEffects] = useState(new Map<string, number>());
+  const [navHeight, setNavHeight] = useState(64);
   const toggle = useRef<HTMLButtonElement>(null);
-  const sizing = useSidebarWidth();
+  const header = useRef<HTMLElement>(null);
+  const sizing = useDrawerResize();
+  const appearance = state.appearance ?? defaultAppearance;
+  const palette = appearance.theme === 'Custom' ? appearance.custom : palettes[appearance.theme];
   const runRoute = /^\/runs\/([\w-]+)(?:\/agents\/([\w-]+))?$/.exec(path);
+  const approvalId = /^\/approvals\/([\w-]+)$/.exec(path)?.[1];
+  const reviewId = /^\/reviews\/([\w-]+)$/.exec(path)?.[1];
   const assigned = state.tasks.flatMap(taskRows);
   const runRow = runRoute && assigned.find((row) => row.run?.id === runRoute[1] || row.earlierRuns?.some((run) => run.id === runRoute[1]));
   const earlier = Boolean(runRow && runRow.run?.id !== runRoute?.[1]);
   const run = runRow && (earlier ? { ...runRow, run: runRow.earlierRuns?.find((item) => item.id === runRoute?.[1]), agentControls: undefined } : runRow);
   const agent = run?.run?.agents?.find((item) => item.role === runRoute?.[2]);
-  const task = state.tasks.find((item) => path === `/tasks/${item.id}` || run && item.id === (run.parentId ?? run.id));
-  const setup = path === '/setup' || (!state.enrolled && path === '/');
-  const settings = path === '/settings' || path === '/settings/execution';
-  const active = assigned.filter((row) => row.agentControls?.slot !== false && ['running', 'waiting-for-design', 'waiting-for-check', 'stopping'].includes(row.status)).length;
+  const access = approvalId ? state.access?.requests.find((request) => request.id === approvalId) : undefined;
+  const capability = approvalId ? state.capabilities?.entries.find(({ id }) => id === approvalId) : undefined;
+  const approvalRow = approvalId ? assigned.find((row) => row.id === approvalId || row.run?.id === approvalId) : undefined;
+  const task = state.tasks.find((item) => path === `/tasks/${item.id}` || run && item.id === (run.parentId ?? run.id) ||
+    reviewId && (item.activeReview?.id === reviewId || item.reviews?.some(({ id }) => id === reviewId)) ||
+    approvalId && (item.id === (approvalRow?.parentId ?? approvalRow?.id) || item.id === access?.request.task));
+  const setup = path === '/setup' || (!state.enrolled && !state.tasks.length && path === '/');
+  const settings = path === '/settings' || path.startsWith('/settings/') || !!capability;
   const isRuns = path === '/workflows';
   const isEvidence = path === '/evidence';
-  const title = task?.title ?? (setup ? 'Setup' : settings ? 'Settings' : isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Overview');
+  const overview = path === '/';
+  const completionId = !run && !reviewId && !approvalId && task?.status === 'done' && task.completionViewedAt === undefined ? task.id : undefined;
+  const title = approvalId ? 'Approval' : reviewId ? 'Integration review' : run ? (agent ? `${agent.role} conversation` : `${run.route.repo} workflow`) :
+    task?.title ?? (setup ? 'Setup' : settings ? 'Settings' : isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Overview');
   useEffect(() => {
-    const update = () => setPath(location.pathname);
+    const update = () => { setPath(location.pathname); setFeedback(undefined); };
     addEventListener('popstate', update);
     return () => removeEventListener('popstate', update);
   }, []);
-  useEffect(() => { document.title = `Eregion Software Factory · ${title}`; }, [title]);
+  useEffect(() => { document.title = `${appearance.title} · ${title}`; }, [title, appearance.title]);
+  useEffect(() => {
+    const element = header.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => setNavHeight(element.getBoundingClientRect().height));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const previous = useRef(new Map<string, string>());
+  useEffect(() => {
+    const next = new Map(state.tasks.map((item) => [item.id, `${item.status}|${taskRows(item).map((row) => `${row.status}:${row.run?.phase}:${row.run?.activity?.phase}`).join('|')}`]));
+    const changed = [...next].filter(([id, value]) => previous.current.has(id) && previous.current.get(id) !== value);
+    previous.current = next;
+    if (catchup || connectionError || !changed.length) return;
+    setEffects((last) => new Map([...last, ...changed.map(([id]) => [id, state.cursor] as const)]));
+  }, [state.cursor, state.tasks, catchup, connectionError]);
+  useEffect(() => {
+    const summary = document.getElementById('completion');
+    if (summary && location.hash === '#completion') summary.scrollIntoView({ block: 'start' });
+  }, [path, task?.status]);
+  useEffect(() => {
+    if (!completionId || connectionError) return;
+    const summary = document.getElementById('completion');
+    if (!summary) return;
+    let seen = false;
+    let intersecting = false;
+    const viewed = () => {
+      if (!intersecting || seen || document.visibilityState !== 'visible') return;
+      seen = true;
+      void api('actions', { requestId: `completion-view-${completionId}`, kind: 'completion.viewed', input: { id: completionId } }).catch(() => { seen = false; });
+    };
+    const observer = new IntersectionObserver(([entry]) => { intersecting = entry.isIntersecting; viewed(); }, { threshold: 0.01 });
+    observer.observe(summary);
+    document.addEventListener('visibilitychange', viewed);
+    return () => { observer.disconnect(); document.removeEventListener('visibilitychange', viewed); };
+  }, [api, completionId, connectionError]);
   const go: Go = (event, page) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    if (location.pathname !== page) history.pushState(null, '', page);
+    if (location.pathname !== page) {
+      history.pushState(null, '', page); setFeedback(undefined);
+      window.scrollTo(0, 0);
+    }
     setPath(page);
   };
-  return <>
-    <header className="top project-top"><strong>Eregion Software Factory</strong>
-      <nav aria-label="Project pages">{[['/', 'Overview'], ['/workflows', 'Workflows'], ['/evidence', 'Evidence'], ['/settings', 'Settings']].map(([page, label]) =>
-        <a key={page} href={page} aria-current={path === page ? 'page' : undefined} onClick={(event) => go(event, page)}>{label}</a>)}</nav>
-      <button ref={toggle} aria-expanded={open} aria-controls="conversation-sidebar" onClick={() => setOpen(!open)}>Project Manager</button>
+  const send: SendAction = async (kind, input) => {
+    const ok = await sendAction(kind, input);
+    const labels = decisions[kind];
+    if (ok && labels) {
+      const action = input as { id?: string; choice?: string } | undefined;
+      const id = action?.id;
+      const row = id && assigned.find((item) => item.id === id || item.run?.id === id);
+      const choice = action?.choice;
+      const tone = choice === 'reject' ? 'rejected' : choice ? 'accepted' : 'changed';
+      setFeedback({ tone, text: labels[tone === 'rejected' ? 1 : tone === 'accepted' ? 0 : 2] || labels[2],
+        taskId: row ? row.parentId ?? row.id : state.access?.requests.find((item) => item.id === id)?.request.task });
+    }
+    return ok;
+  };
+  const closeDrawer = () => { toggle.current?.focus(); setOpen(false); };
+  return <div className="project-shell" style={{ ...paletteStyle(palette), '--nav-height': `${navHeight}px`, '--drawer-width': `${sizing.width}px` } as CSSProperties}>
+    <header ref={header} className="top project-top"><strong className="project-brand"><span aria-hidden="true">▣</span> {appearance.title}</strong>
+      <nav aria-label="Project pages">{[['/', 'Overview', overview || !!task && !run && !reviewId || !!approvalId && !settings], ['/workflows', 'Workflows', isRuns || !!run],
+        ['/evidence', 'Evidence', isEvidence || !!reviewId], ['/settings', 'Settings', settings || path === '/setup']].map(([page, label, current]) =>
+        <a key={`${page}`} href={`${page}`} aria-current={current ? 'page' : undefined} onClick={(event) => go(event, `${page}`)}>{label}</a>)}</nav>
+      <button ref={toggle} aria-expanded={open} aria-controls="conversation-sidebar" onKeyDown={(event) => { if (event.key === 'Escape' && open) closeDrawer(); }}
+        onClick={() => setOpen(!open)}>Project Manager</button>
     </header>
-    <div className={`project-layout${open ? ' with-drawer' : ''}`} style={{ '--drawer-width': `${sizing.width}px` } as CSSProperties}>
+    <div className={`project-layout${open ? ' with-drawer' : ''}${sizing.dragging ? ' resizing' : ''}`}>
       <main>
-        {connectionError && <p className="error" role="alert">{connectionError}</p>}
-        {!settings && !setup && <PermissionSheet access={state.access} tasks={task ? [task] : state.tasks} send={send} disabled={disabled} />}
-        {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} agentId={runRoute?.[2]} earlier={earlier} go={go} send={send} disabled={disabled} />
-          : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} api={api} capabilities={state.capabilities?.entries} /> : settings ? <>
+        {connectionError && <p className="error reconnecting" role="alert">{connectionError}</p>}
+        <div role={overview || approvalId ? 'status' : undefined} aria-live="polite" className={feedback ? 'decision-feedback' : 'sr-only'} data-tone={feedback?.tone}>{feedback?.text}</div>
+        {!settings && !setup && <PermissionSheet access={approvalId && state.access ? { ...state.access, requests: access ? [access] : [] } : state.access}
+          tasks={task ? [task] : state.tasks} send={send} disabled={disabled} />}
+        {setup ? <><Setup api={api} onEnrolled={() => {}} />
+          <AppearanceSettings key={JSON.stringify(appearance)} appearance={appearance} send={send} disabled={disabled} /></>
+          : run ? <RunPage row={run} agentId={runRoute?.[2]} earlier={earlier} go={go} send={send} disabled={disabled} />
+          : reviewId && task ? <article><p className="eyebrow"><a href={`/tasks/${task.id}`} onClick={(event) => go(event, `/tasks/${task.id}`)}>Task #{task.number} · {task.title}</a></p>
+            <ReviewPage task={task} api={api} disabled={disabled} reviewId={reviewId} /></article>
+          : task && !approvalId ? <TaskPage key={task.id} task={task} messages={state.messages} send={send} disabled={disabled} go={go} api={api} capabilities={state.capabilities?.entries} />
+          : settings ? <>
           <p className="eyebrow">SETTINGS / PROJECT</p><h1>Settings</h1>
-          <section><h2>Execution and repos</h2>
+          <AppearanceSettings key={JSON.stringify(appearance)} appearance={appearance} send={send} disabled={disabled} />
+          <section id="execution"><h2>Execution and repos</h2>
             <form key={`${state.limit}-${state.routingMode}`} onSubmit={(event) => {
               event.preventDefault(); const data = new FormData(event.currentTarget);
               void send('execution.settings', { limit: Number(data.get('limit')), routingMode: data.get('routingMode') });
@@ -74,31 +166,25 @@ export function Project({ state, api, send, disabled, connectionError }: { state
             <BriefApproval brief={state.brief} briefDraft={state.briefDraft} send={send} disabled={disabled} />
             {!state.briefDraft && !state.brief && <p>Enrol a repository to draft a brief.</p>}
           </section>
-        </> : (path === '/' || isRuns || isEvidence) ? <>
-          <p className="eyebrow">LOCAL ONLY / {state.routingMode === 'automatic' ? 'AUTOMATIC' : 'REVIEW FIRST'}</p>
-          <h1>{isRuns ? 'Workflows' : isEvidence ? 'Evidence' : 'Factory floor'}</h1>
-          {isRuns || isEvidence ? <Workflows tasks={state.tasks} evidence={isEvidence} go={go} send={send} disabled={disabled} /> : <>
-            <ApprovalQueue state={state} api={api} go={go} send={send} disabled={disabled} />
-            <section><h2>Project execution</h2>
-              <p>Active workflows: {active} / {state.limit ?? 3} · <a href="/settings/execution" onClick={(event) => go(event, '/settings/execution')}>Change project limit</a> · <a href="/workflows" onClick={(event) => go(event, '/workflows')}>Open launch queue</a></p>
-              <p>{state.enrollments?.length ?? 0} enrolled repos · Assign work in Project Manager chat.</p>
-            </section>
-            <section><h2>Project tasks</h2>
-              {state.tasks.map((item) => <div key={item.id} className="task-row">
-                <a href={`/tasks/${item.id}`} onClick={(event) => go(event, `/tasks/${item.id}`)}>#{item.number} · {item.title}</a>
-                <span>{item.partial && item.status !== 'done' ? 'Partial merge' : taskStatus[item.status]}</span>
-              </div>)}
-              {!state.tasks.length && <p>No tasks yet.</p>}
-            </section>
-          </>}
-        </> : <><h1>Task not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
+        </> : approvalId ? <>
+          <h1>Operator approval</h1>
+          {task && <p><a href={`/tasks/${task.id}`} onClick={(event) => go(event, `/tasks/${task.id}`)}>Task #{task.number} · {task.title}</a></p>}
+          {!access && <ApprovalQueue state={state} api={api} go={go} send={send} disabled={disabled} focusApproval={approvalId} />}
+          <p>Resolved requests do not require another response. <a href="/" onClick={(event) => go(event, '/')}>Back to Factory Floor</a></p>
+        </> : overview ? <FactoryFloor {...{ state, api, send, go, disabled, feedback, effects }} catchup={catchup || !!connectionError} />
+          : isRuns || isEvidence ? <><p className="eyebrow">PROJECT OPERATIONS / LOCAL ONLY</p><h1>{isRuns ? 'Workflows' : 'Evidence'}</h1>
+            <Workflows tasks={state.tasks} evidence={isEvidence} go={go} send={send} disabled={disabled} />
+            {isEvidence && <section><h2>Integration reviews</h2>{state.tasks.flatMap((item) => (item.reviews ?? []).map((review) =>
+              <div className="task-row" key={review.id}><a href={`/reviews/${review.id}`} onClick={(event) => go(event, `/reviews/${review.id}`)}>Task #{item.number} · {item.title}</a>
+                <span>{review.verdict}{review.previewExpired ? ' · Preview no longer available' : ''}</span></div>))}</section>}
+          </> : <><h1>Resource not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
       </main>
-      <ConversationSidebar open={open} label="Project Manager" sizing={sizing} close={() => { toggle.current?.focus(); setOpen(false); }}>
-        <ProjectManagerDrawer open={open} messages={state.messages} registry={state.capabilities}
+      <ConversationSidebar open={open} label="Project Manager" sizing={sizing} close={closeDrawer}>
+        <ProjectManagerDrawer open={open} messages={state.conversation ?? state.messages} registry={state.capabilities}
           context={run?.run ? { kind: 'run', id: run.run.id, agent: agent?.role } : task ? { kind: 'task', id: task.id } : undefined}
-          contextLabel={agent && run ? `${run.route.repo} workflow · ${agent.role} conversation` : task ? `Task #${task.number} · ${task.title}` : undefined}
+          contextLabel={run ? `${run.route.repo} workflow${agent ? ` · ${agent.role} conversation` : ''} · Task #${run.number}` : task ? `Task #${task.number} · ${task.title}` : undefined}
           send={send} disabled={disabled || !state.enrolled} go={go} />
       </ConversationSidebar>
     </div>
-  </>;
+  </div>;
 }

@@ -53,7 +53,7 @@ test('onboard_assign_and_land_one_repo', async ({ page, context }) => {
     await writeFile(join(repo, 'README.md'), 'Unsaved operator edit\n');
     await reopened.getByRole('button', { name: 'Approve checks' }).click();
     await expect(reopened.getByRole('status')).toHaveText('Merge blocked', { timeout: 25_000 });
-    await expect(reopened.getByText(/operator files were untouched/i)).toBeVisible();
+    await expect(reopened.locator('article > p').filter({ hasText: /operator files were untouched/i })).toBeVisible();
     expect(await git(repo, 'rev-parse', 'dev')).toBe(base);
     expect(await readFile(join(repo, 'README.md'), 'utf8')).toBe('Unsaved operator edit\n');
     await writeFile(join(repo, 'README.md'), 'Project guidance\n');

@@ -15,10 +15,11 @@ import { discoverRepos, enrolRepo, modelSetup, pendingRepoSetup, proposeRepoSetu
 import { localTarget, readProjectConfig, relativeRepo } from './project/config.js';
 import { DirtyTarget, MovedTarget, RepoBusy } from './execution/project-git.js';
 import { isAgentRole } from './execution/agent-session.js';
+import { notifyLinux } from './tasks/notifications.js';
 import { startProjectManager, type FeatureReviewer, type ManagerTurn, type ResourceRef } from './tasks/manager.js';
 
 export type InstanceConfig = { port?: number; model?: string; testProvider?: boolean } & (
-  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn; managerTurn?: ManagerTurn; reviewFeature?: FeatureReviewer }
+  { fixture: DemoFixture; project?: never } | { project: InstanceRegistration; fixture?: never; setup?: SetupTurn; managerTurn?: ManagerTurn; reviewFeature?: FeatureReviewer; now?: () => number }
 );
 export interface EsfService {
   origin: string;
@@ -99,7 +100,8 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
     if (project) await rm(pairingSocket, { force: true });
     const auth = pairing(secret, origin, id);
     const manager = project ? await startProjectManager({ root: project.root, state: root, model: config.model,
-      testProvider: config.testProvider, turn: config.managerTurn, review: config.reviewFeature }) : undefined;
+      testProvider: config.testProvider, turn: config.managerTurn, review: config.reviewFeature, now: config.now,
+      notify: config.testProvider ? undefined : (request) => notifyLinux(origin, request) }) : undefined;
     tasks = manager;
     mint = createLocalServer((socket) => { socket.on('error', () => socket.destroy()); socket.end(auth.mint()); });
     await listen(mint, { path: pairingSocket });
@@ -116,12 +118,13 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       const host = req.headers.host;
       const suppliedOrigin = req.headers.origin;
+      const path = req.url;
+      const appPath = path === '/' || !!project && /^\/(?:setup|tasks\/[\w-]+|runs\/[\w-]+(?:\/agents\/[\w-]+)?|approvals\/[\w-]+|reviews\/[\w-]+|settings(?:\/[\w-]+)?|workflows|evidence)$/.test(path ?? '');
+      const navigation = req.method === 'GET' && appPath && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
       if (host !== expectedHost || (suppliedOrigin !== undefined && suppliedOrigin !== origin) ||
-        req.headers['sec-fetch-site'] === 'cross-site' && req.url !== '/') {
+        req.headers['sec-fetch-site'] === 'cross-site' && path !== '/' && !navigation) {
         return send(res, 403, { error: 'Not a same-origin request' });
       }
-      const path = req.url;
-      const appPath = path === '/' || !!project && /^\/(?:setup|tasks\/[\w-]+|runs\/[\w-]+(?:\/agents\/[\w-]+)?|settings(?:\/execution)?|workflows|evidence)$/.test(path ?? '');
       if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
         const name = appPath ? 'index.html' : path!.slice(1);
         const contents = await readFile(join(assets, name)).catch(() => null);
@@ -198,6 +201,8 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart' || input.action === 'cancel')) {
           return send(res, 202, await manager.applyTaskControl(input.id, input.action, requestId));
         }
+        if (kind === 'completion.viewed' && typeof input?.id === 'string') return send(res, 202, await manager.markCompletionViewed(input.id, requestId));
+        if (kind === 'appearance.settings') return send(res, 202, await manager.saveAppearance(requestId, input));
         if (kind === 'design.resolve' && typeof input?.id === 'string' && typeof input.digest === 'string' && /^[a-f0-9]{64}$/.test(input.digest) &&
           (input.choice === 'approve' || input.choice === 'reject')) return send(res, 202, await manager.decideDesign(input.id, input.digest, input.choice, requestId));
         if (kind === 'agent.control' && typeof input?.runId === 'string' && isAgentRole(input.role) &&

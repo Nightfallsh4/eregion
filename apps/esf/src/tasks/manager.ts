@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { approveCapability, assignRole, emptyRegistry, enabled, importProjectCapability, installCapability, listCapabilities, pinCapabilities,
   type Capability, type CapabilityDecision, type CapabilityRegistry, type CapabilityScope, type PinnedCapabilities, type RoleAssignment } from '../project/capabilities.js';
 import { guidance, projectProposal } from '../project/proposal.js';
@@ -9,7 +9,7 @@ import { BACKGROUND_CONTEXT as background } from '@earendil-works/chord/context'
 import { createModels } from '@earendil-works/pi-ai/models';
 import { createRegistry, defineDoc, Harness } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { readEnrollments, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
+import { pendingRepoSetup, readEnrollments, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
 import { landBatch, observedBatchLandings, observeLandedCandidate, prepareLandingBatch, type VerifiedBatch } from '../execution/landing-batch.js';
 import { candidateRefs, startIntegrationReview, validScenario, verifyReviewTuple, type IntegrationSpec, type ReviewReceipt, type Scenario } from '../review/reviewer.js';
 import { previews } from '../review/preview.js';
@@ -30,10 +30,14 @@ import { finishFreshRepair, recordFreshRepair, repairEscalated, type RepairAttem
 import { cancelled, requestCancellation, settleCancellation, terminalTime } from './lifecycle.js';
 import { expireArtifacts as expireFiles, expiryDates, expireReview, type Artifact, type ExpiryReport } from '../review/retention.js';
 import { removeMergedWorkspace, workspacePresence } from '../execution/worktree-cleanup.js';
+import { pendingNotifications, prepareNotifications, dueNotifications as selectDue, type NotificationLedger, type NotificationRequest } from './notifications.js';
+import { selectConversationUpdate, type ConversationUpdate } from '../project/conversation-policy.js';
+import { defaultAppearance, parseAppearance, type Appearance } from '../project/appearance.js';
+import { canonicalOwnedDirectory, readAppearance, readJson, writeAppearance } from '../project/config.js';
 
 export type ResourceRef = { kind: 'task' | 'run'; id: string; agent?: AgentRole };
 export type ProjectChat = { requestId: string; text: string; context?: ResourceRef; answerTo?: string };
-export type ProjectMessage = { id: string; role: 'operator' | 'manager'; text: string; context?: ResourceRef; taskId?: string; awaitingAnswer?: boolean; answerTo?: string; revisionRequest?: { assignmentId: string; revision: number }; capabilityId?: string };
+export type ProjectMessage = { id: string; role: 'operator' | 'manager'; text: string; context?: ResourceRef; taskId?: string; awaitingAnswer?: boolean; answerTo?: string; revisionRequest?: { assignmentId: string; revision: number }; capabilityId?: string; update?: ConversationUpdate };
 export type RouteProposal = { repo: string; target: 'dev' | 'main'; workflow: BuiltInWorkflow; reason: string; choice: Choice | null; revision?: number; feedback?: string; revising?: boolean;
   customWorkflow?: { id: string; name: string; version: number }; specialists?: Partial<Record<AgentRole, string>> };
 type ProposedAssignment = { repo: string; workflow: string; reason: string; instruction: string; dependsOn?: string[]; requirements?: string[] };
@@ -42,8 +46,8 @@ export type ProjectTask = {
   route: RouteProposal; manualStop: boolean; decision: Choice | null; blocker?: string;
   parentId?: string; assignments?: ProjectTask[]; dependsOn?: string[]; integrationRequired?: boolean; incoming?: HandoffRef[];
   priority?: number; taskInstruction?: string; partial?: boolean; queueReason?: string;
-  cancelRequestedAt?: number; terminalAt?: number; completionViewedAt?: number;
-  logsExpired?: boolean; detailsExpired?: boolean;
+  cancelRequestedAt?: number; cancelledAt?: number; terminalAt?: number; completionViewedAt?: number;
+  logsExpired?: boolean; detailsExpired?: boolean; expiresAt?: { large: number; standard: number };
   scenario?: Scenario; reviews?: ReviewReceipt[]; activeReview?: { id: string; ready: boolean };
   designDecision?: { digest: string; choice: Choice }; agentControls?: AgentControls;
   requirements?: string[]; repair?: { requirement: string; finding: string; base?: { runId: string; commit: string } };
@@ -53,7 +57,8 @@ export type ProjectTask = {
   run?: RunObservation & { briefRevision: number; completedPhases: string[]; workspaceStatus?: 'present' | 'retained' | 'missing' | 'removed'; files?: string[]; evidence?: RequirementEvidence[]; specialists?: Partial<Record<AgentRole, string>> };
 };
 export type ProjectSnapshot = {
-  cursor: number; messages: ProjectMessage[]; questions?: ProjectMessage[]; tasks: ProjectTask[]; brief?: BriefRevision; briefDraft?: string; enrolled?: RepoEnrollment;
+  cursor: number; messages: ProjectMessage[]; conversation?: ProjectMessage[]; questions?: ProjectMessage[]; tasks: ProjectTask[]; brief?: BriefRevision; briefDraft?: string; enrolled?: RepoEnrollment;
+  appearance?: Appearance; pendingSince?: Record<string, number>; pendingSetupId?: string;
   enrollments?: RepoEnrollment[]; limit?: number; routingMode?: RoutingMode; access?: AccessSnapshot; capabilities?: CapabilityRegistry; globalCapabilities?: Capability[];
 };
 export type ManagerOutcome = { kind: 'clarify' | 'reply' | 'unsupported'; reply: string }
@@ -73,6 +78,9 @@ type State = ProjectSnapshot & {
   batches?: Record<string, VerifiedBatch>;
   batchMoves?: Record<string, number>;
   reviewSpecs?: Record<string, IntegrationSpec>;
+  notifications?: NotificationLedger;
+  appearanceWritten?: string;
+  retentionRetry?: Record<string, Artifact[]>;
 };
 const stateDoc = defineDoc<State>({ kind: 'esf.project', version: 1, scope: 'conversation', history: 'latest', fork: 'initial',
   initial: () => ({ cursor: 0, messages: [], tasks: [], turns: [], admissions: {}, runs: {}, landings: {} }), checkpointWhen: () => true });
@@ -80,6 +88,7 @@ const uuid = /^[a-f0-9-]{36}$/;
 const requestKey = /^[\w-]{1,100}$/;
 const messageText = (text: unknown, max = 2000): text is string => typeof text === 'string' && !!text.trim() && text.length <= max;
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const fingerprint = (action: string) => `sha256:${createHash('sha256').update(action).digest('hex')}`;
 
 export function modelManagerTurn(root: string, model = ''): ManagerTurn {
   return async (input) => {
@@ -135,12 +144,13 @@ function pendingHandoffs(state: State, row: ProjectTask) {
   });
 }
 function projectView(state: State): ProjectSnapshot {
-  const { cursor, messages, brief, briefDraft, enrolled, enrollments, limit, routingMode, access, capabilities } = state;
+  const { cursor, messages, brief, briefDraft, enrolled, enrollments, limit, routingMode, access, capabilities, appearance } = state;
   const tasks = state.tasks.filter((row) => !row.parentId).map((parent) => {
     const rows = group(state, parent.id);
     const finished = terminalTime(parent, rows);
     const cancellation = parent.cancelRequestedAt !== undefined ? (cancelled(parent) ? 'cancelled' : 'cancelling') : undefined;
-    if (rows.length === 1) return { ...parent, status: cancellation ?? parent.status, terminalAt: finished } satisfies ProjectTask;
+    const expiresAt = finished === undefined ? undefined : expiryDates(finished);
+    if (rows.length === 1) return { ...parent, status: cancellation ?? parent.status, terminalAt: finished, expiresAt } satisfies ProjectTask;
     const status = cancellation ?? (rows.every((row) => row.status === 'done') ? 'done'
       : rows.some((row) => row.status === 'merge-blocked') ? 'merge-blocked'
       : rows.some((row) => row.status === 'stopping') ? 'stopping'
@@ -155,12 +165,15 @@ function projectView(state: State): ProjectSnapshot {
       const pending = pendingHandoffs(state, row);
       return pending.length ? { ...row, queueReason: `Waiting for handoff: ${pending.map(({ repo, blocked }) => `${repo}${blocked ? ' (blocked)' : ''}`).join(', ')}` } : row;
     });
-    return { ...parent, status, terminalAt: finished, instruction: parent.taskInstruction ?? parent.instruction, assignments } satisfies ProjectTask;
+    return { ...parent, status, terminalAt: finished, expiresAt, instruction: parent.taskInstruction ?? parent.instruction, assignments } satisfies ProjectTask;
   });
-  return copy({ cursor, tasks, messages: messages.slice(-50), questions: messages.filter((message) => message.awaitingAnswer), brief, briefDraft, enrolled, enrollments, limit, routingMode, access, capabilities, globalCapabilities: listCapabilities(emptyRegistry(), 'global') });
+  const filtered = messages.filter(({ update }) => !update || selectConversationUpdate(update, appearance?.conversation ?? 'Focused'));
+  const pendingSince = Object.fromEntries(Object.entries(state.notifications ?? {}).map(([key, { since }]) => [key, since]));
+  return copy({ cursor, tasks, messages: messages.slice(-100), conversation: filtered.slice(-50), questions: messages.filter((message) => message.awaitingAnswer), brief, briefDraft,
+    enrolled, enrollments, limit, routingMode, access, capabilities, appearance, pendingSince, pendingSetupId: state.pendingSetupId, globalCapabilities: listCapabilities(emptyRegistry(), 'global') });
 }
 
-export async function startProjectManager(options: RunnerOptions & { turn?: ManagerTurn; review?: FeatureReviewer; now?: () => number }) {
+export async function startProjectManager(options: RunnerOptions & { turn?: ManagerTurn; review?: FeatureReviewer; now?: () => number; notify?: (request: NotificationRequest) => void }) {
   const storage = await openNodeSqliteStorage(join(options.state, 'project.sqlite'));
   const harness = await Harness.open(storage, { registry: createRegistry(), models: createModels() }, background);
   const root = await harness.root(background);
@@ -176,16 +189,19 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     if (!state) throw new Error('Missing Project Manager state');
     return state;
   };
+  const portable = await readAppearance(options.root).catch(() => defaultAppearance);
   await mutate((state) => {
+    state.appearance ??= portable;
     state.landings ??= {};
     state.capabilities ??= emptyRegistry();
+    for (const admission of Object.values(state.admissions)) if (!admission.action.startsWith('sha256:')) admission.action = fingerprint(admission.action);
     for (const task of state.tasks) if (task.activeReview) { delete task.activeReview; state.cursor++; }
   });
 
   function admit(requestId: string, action: unknown, apply: (state: State, id: string) => void) {
     if (!requestKey.test(requestId)) throw new TypeError('Invalid request ID');
     const key = `request:${requestId}`;
-    const encoded = JSON.stringify(action);
+    const encoded = fingerprint(JSON.stringify(action));
     return mutate((state) => {
       const found = state.admissions[key];
       if (found) {
@@ -194,6 +210,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       }
       const id = randomUUID();
       apply(state, id);
+      trackNotifications(state);
       const receipt = { id, cursor: ++state.cursor };
       state.admissions[key] = { action: encoded, receipt };
       return copy(receipt);
@@ -201,6 +218,26 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
   }
   function reply(state: State, text: string, context?: ResourceRef, taskId?: string, awaitingAnswer?: boolean, capabilityId?: string) {
     state.messages.push(copy({ id: randomUUID(), role: 'manager' as const, text, context, taskId, awaitingAnswer, capabilityId }));
+  }
+  function conversationUpdate(state: State, row: ProjectTask, kind: ConversationUpdate['kind'], text: string) {
+    const taskId = row.parentId ?? row.id;
+    state.messages.push({ id: randomUUID(), role: 'manager', text, taskId, context: { kind: 'task', id: taskId }, update: { kind, text, taskId } });
+  }
+  function trackNotifications(doc: State) {
+    doc.notifications = prepareNotifications(doc.notifications ?? {}, pendingNotifications(projectView(doc)), now());
+  }
+  async function dueNotifications(at: Date) {
+    await refreshAccess();
+    const setup = await pendingRepoSetup(options.state).catch(() => undefined);
+    return mutate((doc) => {
+      if (doc.pendingSetupId !== setup?.id) { doc.pendingSetupId = setup?.id; doc.cursor++; }
+      const pending = pendingNotifications(projectView(doc));
+      const ledger = prepareNotifications(doc.notifications ?? {}, pending, now());
+      const due = selectDue(ledger, pending, at);
+      for (const { key } of due) ledger[key].sent = true;
+      doc.notifications = ledger;
+      return copy(due);
+    });
   }
   function saveBrief(state: State, text: string) {
     if (!messageText(text, 5000)) throw new TypeError('Invalid project brief');
@@ -243,7 +280,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       };
       if (revision) {
         const row = current.tasks.find((item) => item.id === revision.assignmentId && item.route.revision === revision.revision);
-        if (row) {
+        if (row && !row.manualStop && row.status === 'needs-approval') {
           row.route.revising = false;
           const revised = outcome.kind === 'task' && parseAssignments(outcome, available, [], registry.entries)?.[0];
           if (revised && (!('integrationRequired' in outcome) || !outcome.integrationRequired)) {
@@ -260,6 +297,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
             reply(current, 'reply' in outcome ? outcome.reply : row.blocker, context);
           }
         }
+        trackNotifications(current);
         current.cursor++;
         return;
       }
@@ -308,9 +346,10 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
             dependsOn: proposal.dependsOn?.map((dep) => ids.get(dep)!), manualStop: false, decision: null,
             status: automatic ? 'approved' : 'needs-approval' }));
         }
-        reply(current, parent ? `Added ${proposals.map((row) => row.repo).join(', ')} to Task #${number}. Existing approvals are unchanged.`
-          : automatic ? `Task #${number} was routed automatically.` : `Task #${number} needs routing approval.`, { kind: 'task', id: taskId }, taskId);
+        if (parent) conversationUpdate(current, parent, 'scope', `Added ${proposals.map((row) => row.repo).join(', ')} to Task #${number}. Existing approvals are unchanged.`);
+        else reply(current, automatic ? `Task #${number} was routed automatically.` : `Task #${number} needs routing approval.`, { kind: 'task', id: taskId }, taskId);
       } else reply(current, outcome.reply, context, undefined, outcome.kind === 'clarify' || undefined);
+      trackNotifications(current);
       current.cursor++;
     });
   }
@@ -319,15 +358,26 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     const task = state.tasks.find((item) => item.id === id);
     if (!task) return;
     const before = JSON.stringify(task);
+    const phase = task.run?.phase;
+    const activity = task.run?.activity?.phase;
+    const status = task.status;
     fn(task, state);
-    if (JSON.stringify(task) !== before) state.cursor++;
+    if (JSON.stringify(task) !== before) {
+      if (!task.manualStop && status !== task.status && ['waiting-for-design', 'waiting-for-check', 'blocked', 'merge-blocked'].includes(task.status)) {
+        conversationUpdate(state, task, task.status.includes('blocked') ? 'blocker' : 'decision', `Task #${task.number} · ${task.route.repo}: ${task.blocker ?? (task.status === 'waiting-for-design' ? 'design approval needed' : 'check approval needed')}.`);
+      } else if (!task.manualStop && task.run && (activity !== task.run.activity?.phase || phase !== task.run.phase) && task.run.phase !== 'feature-ready') {
+        conversationUpdate(state, task, phase ? 'phase' : 'workflow', `Task #${task.number} · ${task.route.repo}: ${task.run.activity?.phase ?? task.run.phase}.`);
+      }
+      trackNotifications(state);
+      state.cursor++;
+    }
   });
 
   async function refreshAccess(state?: State) {
     const latest = await accessPolicy.snapshot();
     if (state && JSON.stringify(state.access) === JSON.stringify(latest)) return;
     await mutate((doc) => {
-      if (!doc.access || (doc.access.revision < latest.revision)) { doc.access = latest; doc.cursor++; }
+      if (!doc.access || (doc.access.revision < latest.revision)) { doc.access = latest; trackNotifications(doc); doc.cursor++; }
     });
   }
 
@@ -352,22 +402,34 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     });
   }
 
-  let maintenance: Promise<ExpiryReport> | undefined;
+  let maintenance: { at: number; result: Promise<ExpiryReport> } | undefined;
   function expireArtifacts(at: Date): Promise<ExpiryReport> {
-    if (maintenance) return maintenance;
-    maintenance = maintain(at).finally(() => { maintenance = undefined; });
-    return maintenance;
+    if (maintenance) return +at <= maintenance.at ? maintenance.result : maintenance.result.then(() => expireArtifacts(at));
+    const result = maintain(at).finally(() => { maintenance = undefined; });
+    maintenance = { at: +at, result };
+    return result;
   }
   async function maintain(at: Date): Promise<ExpiryReport> {
     const state = await get();
     const total: ExpiryReport = { expired: [], retained: [] };
+    const retiredCandidates = new Map<string, string[]>();
+    const terminalRows = state.tasks.filter((row) => !row.parentId && terminalTime(row, group(state, row.id)) !== undefined);
+    if (terminalRows.some((row) => +at >= expiryDates(terminalTime(row, group(state, row.id))!).large)) {
+      for (const entry of await readdir(options.state)) {
+        if (!/^merge-[a-f0-9-]{36}$/.test(entry)) continue;
+        const candidate = await canonicalOwnedDirectory(join(options.state, entry)).then((dir) => readJson(join(dir, 'candidate.json')) as Promise<MergeCandidate | undefined>).catch(() => undefined);
+        if (candidate?.state === options.state && `merge-${candidate.id}` === entry) {
+          retiredCandidates.set(candidate.runId, [...retiredCandidates.get(candidate.runId) ?? [], entry]);
+        }
+      }
+    }
     for (const parent of state.tasks.filter((row) => !row.parentId)) {
       const rows = group(state, parent.id);
       const finished = terminalTime(parent, rows);
       if (finished === undefined || jobs.has(`cancel:${parent.id}`) || jobs.has(`batch:${parent.id}`) || rows.some((row) => jobs.has(row.id))) continue;
       const ages = expiryDates(finished);
       const workspaces = new Map<string, NonNullable<NonNullable<ProjectTask['run']>['workspaceStatus']>>();
-      const files: Artifact[] = [];
+      const files: Artifact[] = [...state.retentionRetry?.[parent.id] ?? []];
       for (const row of rows) for (const run of [...row.earlierRuns ?? [], ...row.run ? [row.run] : []]) {
         const workspace = state.runs[run.id]?.spec?.workspace;
         if (workspace) {
@@ -378,9 +440,20 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
             : presence;
           workspaces.set(run.id, value === 'missing' && run.workspaceStatus === 'removed' ? 'removed' : value);
         }
-        if (!/^[a-f0-9-]{36}$/.test(run.id)) continue;
-        for (const [tier, names] of [['large', ['diagnostic.log']], ['standard', ['agents.json', 'agent-controls.json', 'status.json', 'activity.json', 'intent.json', 'decision', 'design-decision', 'custom-sequence.json', 'custom-check-started.json']]] as const) {
-          for (const name of names) files.push({ tier, path: `runs/${run.id}/${name}` });
+        if (!uuid.test(run.id)) continue;
+        const dir = `runs/${run.id}`;
+        if (!workspace) workspaces.set(run.id, await workspacePresence(join(options.state, dir, 'checkout')));
+        if (+at >= ages.large) for (const entry of retiredCandidates.get(run.id) ?? []) files.push({ tier: 'large', path: entry, directory: true });
+        for (const [tier, names] of [['large', ['diagnostic.log', 'activity.json']], ['standard', ['agents.json', 'agent-control.json', 'status.json', 'intent.json', 'decision', 'design-decision', 'custom-sequence.json', 'custom-check-started.json']]] as const) {
+          for (const name of names) files.push({ tier, path: `${dir}/${name}` });
+        }
+        if (+at >= ages.large && workspace && run.nativeRunId && /^run-[a-z0-9]+-[a-f0-9]{8}$/.test(run.nativeRunId)) {
+          const native = `acache/workflow-runs/${run.nativeRunId}`;
+          const mirror = await canonicalOwnedDirectory(join(options.state, dir, 'checkout-source')).catch(() => undefined);
+          if (mirror && await git(mirror, 'ls-tree', 'HEAD', '--', native).catch(() => 'unknown') === '') {
+            files.push({ tier: 'large', path: `${dir}/private-repo/${native}/activity.jsonl` },
+              { tier: 'standard', path: `${dir}/private-repo/${native}`, directory: true });
+          }
         }
       }
       const candidates = [...(state.batches?.[parent.id]?.candidates ?? []), ...rows.flatMap((row) => state.landings[row.id]?.candidate ?? []),
@@ -389,8 +462,9 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         if (candidate.state === options.state && /^[a-f0-9-]{36}$/.test(candidate.id)) files.push({ tier: 'large', path: `merge-${candidate.id}`, directory: true });
       }
       files.push({ tier: 'large', path: `landing-${parent.id}.json` });
-      if (+at >= ages.large) for (const review of parent.reviews ?? []) await preview.stopPreview(review.id);
-      const report = await expireFiles(options.state, files, finished, at);
+      if (+at >= ages.large) for (const review of parent.reviews ?? []) await preview.stopPreview(review.id).catch(() => {});
+      const manifest = new Map(files.map((file) => [file.path, file]));
+      const report = await expireFiles(options.state, [...manifest.values()], finished, at);
       total.expired.push(...report.expired); total.retained.push(...report.retained);
       if (+at >= ages.standard && !parent.detailsExpired) await accessPolicy.expireTask(parent.id);
       await mutate((doc) => {
@@ -398,6 +472,9 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         const task = current[0];
         if (!task) return;
         const before = JSON.stringify(current);
+        const archiveHistory = +at >= ages.standard && !task.detailsExpired;
+        if (report.retained.length) (doc.retentionRetry ??= {})[parent.id] = report.retained.map((path) => manifest.get(path)!);
+        else if (doc.retentionRetry) delete doc.retentionRetry[parent.id];
         task.terminalAt = finished;
         if (+at >= ages.large) {
           task.reviews = task.reviews?.map((review) => expireReview(review, finished, at));
@@ -415,6 +492,11 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
           }
           if (+at >= ages.large && !row.logsExpired) {
             row.logsExpired = true;
+            for (const run of [...row.earlierRuns ?? [], ...row.run ? [row.run] : []]) {
+              for (const agent of run.agents ?? []) for (const entry of agent.transcript) {
+                if (entry.kind === 'tool' && entry.text.includes('\n')) entry.text = `${entry.text.split('\n')[0]}\nLog expired`;
+              }
+            }
             for (const check of row.merge?.evidence?.checks ?? []) check.output = '';
             if (doc.landings[row.id]?.evidence) for (const check of doc.landings[row.id].evidence!.checks) check.output = '';
           }
@@ -427,10 +509,11 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
             delete doc.landings[row.id];
           }
         }
-        if (+at >= ages.standard) {
+        if (archiveHistory) {
           const ids = new Set(current.flatMap((row) => [row.messageId, row.id, row.run?.id, ...(row.earlierRuns ?? []).map((run) => run.id)]));
-          doc.messages = doc.messages.filter((message) => !ids.has(message.id) && !ids.has(message.taskId ?? '') &&
-            !ids.has(message.context?.id ?? '') && !ids.has(message.revisionRequest?.assignmentId ?? ''));
+          const activeTurns = new Set(doc.turns);
+          doc.messages = doc.messages.filter((message) => activeTurns.has(message.id) ||
+            (!ids.has(message.id) && !ids.has(message.taskId ?? '') && !ids.has(message.context?.id ?? '') && !ids.has(message.revisionRequest?.assignmentId ?? '')));
         }
         if (JSON.stringify(current) !== before) doc.cursor++;
       });
@@ -440,6 +523,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
 
   let nextEnrollmentScan = 0;
   let nextMaintenance = 0;
+  let nextNotificationScan = 0;
   const jobs = new Map<string, Promise<unknown>>();
   function startJob(id: string, job: () => Promise<unknown>) {
     if (!jobs.has(id)) jobs.set(id, job().catch(() => { console.error('ESF could not persist the workflow update'); }).finally(() => { jobs.delete(id); }));
@@ -477,6 +561,15 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         });
         state = await get();
       }
+    }
+    if (state.appearance && state.appearanceWritten !== undefined && state.appearanceWritten !== JSON.stringify(state.appearance)) {
+      const appearance = state.appearance;
+      await writeAppearance(options.root, appearance);
+      await mutate((doc) => { doc.appearanceWritten = JSON.stringify(appearance); });
+    }
+    if (options.notify && Date.now() >= nextNotificationScan) {
+      nextNotificationScan = Date.now() + 2000;
+      for (const reminder of await dueNotifications(new Date(now()))) options.notify(reminder);
     }
     if (state.brief && state.briefWritten !== state.brief.revision) {
       const brief = state.brief;
@@ -662,8 +755,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         state === 'paused' && current.agentControls?.roles[role]?.pause)) current.agentControls.slot = false;
       if (published) {
         current.status = current.manualStop ? 'stopped' : 'feature-ready';
-        const parentId = current.parentId ?? current.id;
-        reply(doc, `${current.route.repo} has a feature commit for Task #${current.number}. Its local target is unchanged.`, { kind: 'task', id: parentId }, parentId);
+        conversationUpdate(doc, current, 'handoff', `${current.route.repo} has a feature commit for Task #${current.number}. Its local target is unchanged.`);
       } else if (run.phase === 'blocked' || run.phase === 'rejected') {
         current.status = 'blocked'; current.blocker = run.detail ?? 'The workflow did not complete.';
         if (run.sequence?.blocked) {
@@ -771,7 +863,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     const admitted = await mutate((doc) => {
       const row = doc.tasks.find((item) => item.id === taskId)!;
       const intent = doc.landings[taskId];
-      if (row.manualStop && !intent.intended) return false;
+      if (row.cancelRequestedAt !== undefined || row.manualStop && !intent.intended) return false;
       intent.intended = true;
       return true;
     });
@@ -782,7 +874,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         row.status = 'done';
         row.merge = { ...row.merge, receipt };
         delete row.blocker;
-        reply(doc, `Task #${row.number} is done. Verified revision ${receipt.commit} landed on local ${receipt.target}.`, { kind: 'task', id: taskId }, taskId);
+        row.terminalAt = now();
+        conversationUpdate(doc, row, 'outcome', `Task #${row.number} is done. Verified revision ${receipt.commit} landed on local ${receipt.target}.`);
       });
     } catch (error) {
       if (!(error instanceof MovedTarget)) throw error;
@@ -807,8 +900,10 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       if (!enrollment) throw new ActionConflict(`${row.route.repo} is no longer validly enrolled`);
       return { root: options.root, state: options.state, enrollment, runId: row.run!.id, featureCommit: row.run!.commit! };
     });
+    const mayContinue = async () => group(await get(), taskId).every((row) => !row.manualStop);
     if (!prior) {
       for (const [index, row] of rows.entries()) {
+        if (!await mayContinue()) return;
         if (row.merge?.review) continue;
         const report = await inspectFeature(row, await featureDiff(assignments[index]));
         await updateTask(row.id, (item, doc) => {
@@ -821,7 +916,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         });
         return;
       }
-      const verified = await prepareLandingBatch({ state: options.state, taskId, assignments, integrationRequired: rows.some((row) => row.integrationRequired) });
+      if (!await mayContinue()) return;
+      const verified = await prepareLandingBatch({ state: options.state, taskId, assignments, integrationRequired: rows.some((row) => row.integrationRequired), mayContinue });
       await updateTask(taskId, (item, doc) => {
         if (group(doc, taskId).some((row) => row.manualStop)) return;
         if (verified.kind === 'blocked') {
@@ -841,6 +937,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     if (prior.integrationRequired && (!prior.integration || !verifyReviewTuple(prior.integration, candidateRefs(prior.candidates)))) {
       const scenario = rows[0].scenario;
       if (!scenario) throw new ActionConflict('No integration review scenario is available.');
+      if (!await mayContinue()) return;
       const spec = { taskId, candidates: prior.candidates, scenario };
       // The existing batch job reserves one project execution slot.
       const reviewId = randomUUID();
@@ -877,13 +974,14 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       });
       return;
     }
+    if (!await mayContinue()) return;
     applyingBatches.add(taskId);
     try {
       if (group(await get(), taskId).some((row) => row.manualStop)) return;
       const progress = await landBatch(prior, { mayLand: async () =>
         group(await get(), taskId).find((row) => row.id === taskId)?.cancelRequestedAt === undefined });
       const moveCount = state.batchMoves?.[taskId] ?? 0;
-      const replacements = progress.staleRepos?.length && moveCount < 2 ? await prepareLandingBatch({ state: options.state, taskId,
+      const replacements = progress.staleRepos?.length && moveCount < 2 && await mayContinue() ? await prepareLandingBatch({ state: options.state, taskId, mayContinue,
         assignments: assignments.filter(({ enrollment }) => progress.staleRepos!.includes(enrollment.path)),
         integrationRequired: rows.some((row) => row.integrationRequired) }) : undefined;
       await updateTask(taskId, (parent, doc) => {
@@ -909,7 +1007,10 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         parent.partial = progress.status !== 'done' && currentRows.some((row) => row.merge?.receipt);
         if (replacements?.kind === 'blocked') parent.blocker = replacements.blocker;
         else if (progress.blocker && replacements?.kind !== 'verified') parent.blocker = progress.blocker;
-        if (progress.status === 'done') reply(doc, `Task #${parent.number} is done. All verified revisions landed locally.`, { kind: 'task', id: taskId }, taskId);
+        if (progress.status === 'done') {
+          parent.terminalAt = now();
+          conversationUpdate(doc, parent, 'outcome', `Task #${parent.number} is done. All verified revisions landed locally.`);
+        }
         doc.cursor++;
       });
     } finally { applyingBatches.delete(taskId); }
@@ -976,7 +1077,11 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     async revokeAccess(id: string) { await accessPolicy.revoke(id); await refreshAccess(); },
     async startPreview(id: string) {
       const state = await get();
-      const expired = state.tasks.some((task) => task.reviews?.some((review) => review.id === id && review.previewExpired));
+      const expired = state.tasks.some((task) => task.reviews?.some((review) => {
+        if (review.id !== id) return false;
+        const finished = terminalTime(task, group(state, task.id));
+        return review.previewExpired || (finished !== undefined && now() >= expiryDates(finished).large);
+      }));
       if (expired) throw new ActionConflict('Preview no longer available');
       const spec = state.reviewSpecs?.[id];
       const review = spec && state.tasks.find((row) => row.id === spec.taskId)?.reviews?.find((row) => row.id === id);
@@ -1181,12 +1286,27 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       });
     },
     expireArtifacts,
+    dueNotifications,
+    markCompletionViewed(id: string, requestId = randomUUID() as string) {
+      return admit(requestId, { kind: 'completion.viewed', id }, (doc) => {
+        const parent = doc.tasks.find((row) => row.id === id && !row.parentId);
+        if (!parent || !group(doc, id).every((row) => row.status === 'done' && row.merge?.receipt)) throw new ActionConflict('No completed task summary');
+        parent.completionViewedAt ??= now();
+      });
+    },
+    saveAppearance(requestId: string, input: unknown) {
+      const appearance = parseAppearance(input);
+      return admit(requestId, { kind: 'appearance.settings', appearance }, (doc) => {
+        doc.appearance = appearance;
+        doc.appearanceWritten = '';
+      });
+    },
     async close() {
       closed = true;
       clearInterval(timer);
       await Promise.all([worker, chatting]);
       await Promise.all(jobs.values());
-      await maintenance;
+      await maintenance?.result;
       await preview.close();
       await harness.close(background);
     },

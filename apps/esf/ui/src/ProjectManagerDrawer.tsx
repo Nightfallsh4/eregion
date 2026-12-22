@@ -35,7 +35,7 @@ export function ProjectManagerDrawer({ open, messages, context, contextLabel, se
     const list = history.current;
     if (open && following && list) list.scrollTop = list.scrollHeight;
   }, [open, following, lastId, view.boundary]);
-  return <div className="conversation-pane" hidden={!open}>
+  return <div className="conversation-pane">
     <div className="actions conversation-history-tools">
       <button className="secondary" disabled={!visible.length} onClick={() => view.clear(messages.at(-1)!.id)}>Clear conversation</button>
       {view.boundary && <button className="secondary" onClick={view.restore}>Restore history</button>}

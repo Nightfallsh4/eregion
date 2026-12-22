@@ -1,5 +1,33 @@
 # Eregion Software Factory — pilot runbook
 
+## Phase 6: standalone Factory Floor
+
+From the Eregion checkout:
+
+```sh
+bun install --frozen-lockfile
+(cd apps/esf && bun install --frozen-lockfile && bun run build)
+```
+
+From a disposable multi-repo project in Pi, run `/esf-setup` and open the printed pairing link. Enrol the web and API repos on clean local targets using the Phase 4 profile and integration scenario below. Keep **Review first** enabled for the first pass.
+
+1. Assign one cross-repo change through **Project Manager**. On **Overview → Waiting for you**, open **See other requests** and act on a later request first. Check the parent task links on the launch queue and Workflows page. Approve any necessary scoped permission and the required checks separately.
+2. Watch both runs, inspect the pinned integration verdict, and open and restart the preview. Verify both local target revisions before relying on **Done**. Reopen the completion summary from its task link. Repeat with a project-local workflow as described in Phase 5. Restart the user unit while a decision is pending and confirm the same run and decision remain available.
+3. Drag the Project Manager drawer from its left edge. Test keyboard resizing (Left/Right; Shift for larger steps; Home/End for bounds), **Reset width**, and Escape. Navigate while drafting and verify the draft stays put while the context changes. Enable your system's reduced-motion preference and confirm that approval feedback remains readable without movement. In **Settings**, choose a project title, a dark preset or accessible custom palette, and Quiet, Focused, or Verbose chat updates.
+4. Cancel another disposable task with work in progress. Cancellation is permanent: already-landed changes remain, no new landings start, and the unmerged checkout is retained. A manually removed checkout is shown as missing rather than recreated. ESF removes eligible clean merged Worktrunk checkouts without forcing removal or deleting branch refs; it retains private working copies for inspection. It never cleans an operator target checkout.
+5. On a Linux desktop with `notify-send` (libnotify), a running notification daemon, and `xdg-open`, leave a workflow approval pending for three minutes. Confirm one notification; if desktop actions are supported, **Open ESF** opens its approval in a paired browser. Repeat with an unopened completion summary, and confirm that opening the summary before three minutes suppresses its reminder. Notifications are independent of the browser and chat mode; a missing desktop daemon does not block work or cause repeat attempts.
+
+Captured diagnostic output and pinned preview material expire after 14 days; run and task details expire after three UTC calendar months, measured from Done or Cancelled. Active, stopped, and paused work are not aged out. Expired details are labelled; the task title, terminal date and outcome, review verdict and tested revisions, and any local landing revisions remain. This is application-level retention, not secure erasure of backups or SQLite free pages. The next background maintenance pass reconciles expired artifacts and retained checkout presence.
+
+```sh
+(cd apps/esf && bun run verify:phase 6)
+bun run verify:workflow-regression
+```
+
+The Phase 6 gate passed 95 Node tests and 13 browser tests; the root workflow regression passed 77 tests.
+
+**Phase 6 sign-off: pending operator pilot.** The automated suites use real disposable Git/Worktrunk checkouts, isolated Pi workers, and local app/API services with a deterministic model. They are not a substitute for normal Pi sign-in, `/esf-setup` under the user's systemd session, native desktop notifications, or a keyboard and reduced-motion pass on the actual laptop. Record the tested commit, project/scenario, issues, and operator feedback here. HQ, remote operations, and extra infrastructure orchestration remain out of scope.
+
 ## Phase 5: project capabilities and custom sequences
 
 Build and enrol a disposable project using the `/esf-setup` steps below. Keep **Review first** on so the routing row can accept a one-run specialist before launch. Use a second ESF instance if you want to verify that capabilities, role defaults and access grants are independent.

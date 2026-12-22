@@ -12,7 +12,7 @@ export const taskLink = (task: ProjectTask) => `/tasks/${task.parentId ?? task.i
 export function RouteApproval({ row, send, disabled }: { row: ProjectTask; send: SendAction; disabled: boolean }) {
   const [editing, setEditing] = useState(false);
   const [feedback, setFeedback] = useState('');
-  if (row.status !== 'needs-approval') return null;
+  if (row.status !== 'needs-approval' || row.manualStop) return null;
   const input = { id: row.id, expectedRevision: row.route.revision };
   return <>
     <div className="actions">
@@ -97,7 +97,7 @@ function Question({ message, send, disabled }: { message: ProjectMessage; send: 
   </form>;
 }
 
-export function ApprovalQueue({ state, go, send, api, disabled }: { state: ProjectSnapshot; go: Go; send: SendAction; api: Api; disabled: boolean }) {
+export function ApprovalQueue({ state, go, send, api, disabled, focusApproval }: { state: ProjectSnapshot; go: Go; send: SendAction; api: Api; disabled: boolean; focusApproval?: string }) {
   const [showAll, setShowAll] = useState(false);
   const [setup, setSetup] = useState<SetupProposal>();
   const [enrolling, setEnrolling] = useState(false);
@@ -127,32 +127,23 @@ export function ApprovalQueue({ state, go, send, api, disabled }: { state: Proje
     finally { setEnrolling(false); }
   }
   const pending = state.tasks.flatMap((task) => taskRows(task).flatMap((row) => {
-    const kind = pendingWorkflowApproval(row) ?? (row.status === 'needs-approval' ? 'route' : undefined);
-    return kind ? [{ row, kind } as const] : [];
-  }));
+    const kind = pendingWorkflowApproval(row) ?? (row.status === 'needs-approval' && !row.manualStop && !row.route.revising ? 'route' : undefined);
+    if (!kind) return [];
+    const key = kind === 'route' ? `route:${row.id}:${row.route.revision ?? 0}` : kind === 'design'
+      ? `design:${row.run?.id}:${row.run?.design?.digest}` : `check:${row.run?.id}`;
+    return [{ row, kind, key, since: state.pendingSince?.[key] ?? Number.MAX_SAFE_INTEGER }] as const;
+  })).sort((a, b) => a.since - b.since);
   const landings = state.tasks.filter((task) => needsRepositoryTests(task) || task.status === 'merge-blocked');
-  const questions = state.questions ?? [];
-  const count = pending.length + landings.length + questions.length + Number(!!state.briefDraft) + Number(!!setup);
-  if (!count) return null;
+  const questions = (state.questions ?? []).filter(({ id }) => !focusApproval || focusApproval === id);
   const labels = { route: 'routing', design: 'design', check: 'check' } as const;
-  return <section aria-label="Waiting for you" className="decision">
-    <h2>Waiting for you · {count}</h2>
-    {landings.map((task) => <div className="task-row" key={task.id}><div>
-      <a href={taskLink(task)} onClick={(event) => go(event, taskLink(task))}>#{task.number} · {task.title}</a>
-      {task.blocker && <p>{task.blocker}</p>}
-      <LandingAttention task={task} send={send} disabled={disabled} />
-    </div></div>)}
-    {questions.map((message) => <Question key={message.id} message={message} send={send} disabled={disabled} />)}
-    {setupError && <p className="error" role="alert">{setupError}</p>}
-    {setup && <SetupApproval proposal={setup} disabled={disabled || enrolling} enrol={() => void approveSetup()} />}
-    <BriefApproval brief={state.brief} briefDraft={state.briefDraft} send={send} disabled={disabled} />
-    {pending.length > 1 && <p>{(['route', 'design', 'check'] as const).flatMap((kind) => {
-      const count = pending.filter((item) => item.kind === kind).length;
-      return count ? [`${count} ${labels[kind]}`] : [];
-    }).join(' · ')}</p>}
-    {(showAll ? pending : pending.slice(0, 1)).map(({ row, kind }) => {
+  const since = (key: string) => state.pendingSince?.[key] ?? Number.MAX_SAFE_INTEGER;
+  const approvals = [
+    ...questions.map((message) => ({ since: since(`question:${message.id}`), element: <Question key={message.id} message={message} send={send} disabled={disabled} /> })),
+    ...setup && (!focusApproval || focusApproval === setup.id) ? [{ since: since(`setup:${setup.id}`), element:
+      <SetupApproval key={setup.id} proposal={setup} disabled={disabled || enrolling} enrol={() => void approveSetup()} /> }] : [],
+    ...(focusApproval ? pending.filter(({ row }) => row.id === focusApproval || row.run?.id === focusApproval) : pending).map(({ row, kind, key, since }) => {
       const runPath = kind !== 'route' && row.run && `/runs/${row.run.id}`;
-      return <div className="task-row" key={row.id}>
+      return { since, element: <div className="task-row" key={key}>
         <div><a href={taskLink(row)} onClick={(event) => go(event, taskLink(row))}>#{row.number} · {row.title}</a>
           <p><code>{row.route.repo} {workflowLabel(row.route)}</code> → <code>{row.route.target}</code> · {kind === 'route' ? row.route.reason : `${labels[kind]} approval`}</p>
           {kind === 'route' ? <RouteApproval row={row} send={send} disabled={disabled} /> : <>
@@ -160,8 +151,22 @@ export function ApprovalQueue({ state, go, send, api, disabled }: { state: Proje
             {runPath && <a href={runPath} onClick={(event) => go(event, runPath)}>Open run details</a>}
           </>}
         </div>
-      </div>;
-    })}
-    {pending.length > 1 && <button className="secondary" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? 'Show oldest request' : 'See other requests'}</button>}
+      </div> };
+    }),
+  ].sort((a, b) => a.since - b.since);
+  const blockers = focusApproval ? [] : landings;
+  const count = approvals.length + blockers.length;
+  if (!count && (focusApproval || !state.briefDraft)) return null;
+  return <section aria-label="Waiting for you" className="decision">
+    <h2>Waiting for you · {count}</h2>
+    {setupError && <p className="error" role="alert">{setupError}</p>}
+    {(focusApproval || showAll ? approvals : approvals.slice(0, 1)).map(({ element }) => element)}
+    {!focusApproval && approvals.length > 1 && <button className="secondary" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? 'Show oldest request' : 'See other requests'}</button>}
+    {blockers.map((task) => <div className="task-row" key={task.id}><div>
+      <a href={taskLink(task)} onClick={(event) => go(event, taskLink(task))}>#{task.number} · {task.title}</a>
+      {task.blocker && <p>{task.blocker}</p>}
+      <LandingAttention task={task} send={send} disabled={disabled} />
+    </div></div>)}
+    {!focusApproval && state.briefDraft && <div className="brief-notice"><BriefApproval brief={state.brief} briefDraft={state.briefDraft} send={send} disabled={disabled} /></div>}
   </section>;
 }

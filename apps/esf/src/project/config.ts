@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
+import { defaultAppearance, parseAppearance, type Appearance } from './appearance.js';
 
 export type Target = 'dev' | 'main';
 export type RepoSelection = { path: string; target: Target };
@@ -49,6 +50,19 @@ export async function readProjectConfig(root: string): Promise<ProjectConfig> {
     new Set(rows.map((row) => row?.path)).size !== rows.length) throw new Error('Invalid portable repo selection');
   const repos = (rows as RepoSelection[]).map(({ path, target }) => ({ path, target }));
   return repos.length === 1 ? { repo: repos[0] } : { repos };
+}
+
+export async function readAppearance(root: string): Promise<Appearance> {
+  const dir = await portableDir(root).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  const value = dir ? await readJson(join(dir, 'appearance.json')) : undefined;
+  return value === undefined ? defaultAppearance : parseAppearance(value);
+}
+
+export async function writeAppearance(root: string, appearance: Appearance) {
+  const path = join(await portableDir(root, true), 'appearance.json');
+  await atomicWrite(path, `${JSON.stringify(appearance, null, 2)}\n`);
 }
 
 export async function saveRepoSelection(root: string, repo: RepoSelection) {

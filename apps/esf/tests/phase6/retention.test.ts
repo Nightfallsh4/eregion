@@ -10,7 +10,8 @@ import { enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js
 import { createPinnedWorktree, seedRepo } from '../../src/execution/project-git.js';
 import { removeMergedWorkspace } from '../../src/execution/worktree-cleanup.js';
 import { expireArtifacts, expiryDates, expireReview } from '../../src/review/retention.js';
-import { startProjectManager } from '../../src/tasks/manager.js';
+import { startProjectManager, type ProjectTask } from '../../src/tasks/manager.js';
+import { cancelled, requestCancellation, settleCancellation, terminalTime } from '../../src/tasks/lifecycle.js';
 import { createServiceRepos } from '../phase4/fixture.js';
 
 async function fixture(t: TestContext) {
@@ -92,13 +93,25 @@ test('cancel_retains_unmerged_checkout_when_files_expire', { timeout: 35_000 }, 
   const [{ id }] = task.tasks;
   await manager.decide({ requestId: 'approve', kind: 'route.resolve', choice: 'approve', id });
   const running = await until(() => manager.snapshot(), (view) => view.tasks[0].run?.phase === 'waiting-for-check');
-  const runId = running.tasks[0].run!.id;
-  const checkout = join(state, 'runs', runId, 'checkout');
+  const { id: runId, nativeRunId } = running.tasks[0].run!;
+  const dir = join(state, 'runs', runId);
+  const checkout = join(dir, 'checkout');
+  const activity = join(dir, 'private-repo', 'acache', 'workflow-runs', nativeRunId!, 'activity.jsonl');
+  const nativeState = join(dir, 'private-repo', 'acache', 'workflow-runs', nativeRunId!, 'state.json');
+  await writeFile(activity, 'fixture native log');
+  await manager.applyTaskControl(id, 'stop', 'stop');
+  await until(() => manager.snapshot(), (view) => view.tasks[0].status === 'stopped');
+  await manager.expireArtifacts(allDue);
+  assert.equal(await readFile(activity, 'utf8'), 'fixture native log');
   const initialTarget = await git(join(root, 'api'), 'rev-parse', 'dev');
   await manager.applyTaskControl(id, 'cancel', 'cancel');
   await until(() => manager.snapshot(), (view) => view.tasks[0].status === 'cancelled');
   await assert.rejects(manager.applyTaskControl(id, 'restart', 'restart'));
+  await manager.expireArtifacts(largeDue);
+  await assert.rejects(readFile(activity), { code: 'ENOENT' });
+  assert.ok(await readFile(nativeState, 'utf8'));
   await manager.expireArtifacts(allDue);
+  await assert.rejects(readFile(nativeState), { code: 'ENOENT' });
   assert.equal(await readFile(join(checkout, 'status.txt'), 'utf8'), 'Ready\n');
   assert.equal((await manager.snapshot()).tasks[0].title, 'Update label');
   assert.equal(await git(join(root, 'api'), 'rev-parse', 'dev'), initialTarget);
@@ -108,6 +121,21 @@ test('cancel_retains_unmerged_checkout_when_files_expire', { timeout: 35_000 }, 
   await manager.expireArtifacts(allDue);
   assert.equal((await manager.snapshot()).tasks[0].run?.workspaceStatus, 'missing');
   await assert.rejects(readFile(join(checkout, 'status.txt')), { code: 'ENOENT' });
+});
+
+test('a landing already in flight remains Done if it lands every required revision', () => {
+  const row: ProjectTask = { id: 'task', number: 1, title: 'Label', messageId: 'message', instruction: 'Change label',
+    route: { repo: 'api', target: 'dev', workflow: 'b', reason: 'Small edit', choice: 'approve' }, manualStop: false, decision: 'approve', status: 'verifying' };
+  requestCancellation(row, [row], terminal);
+  row.status = 'done';
+  row.merge = { receipt: { base: 'base', commit: 'last', target: 'dev', landedAt: terminal + 1 } };
+  row.terminalAt = terminal + 1;
+  assert.equal(terminalTime(row, [row]), undefined, 'an in-flight landing receipt does not settle cancellation on its own');
+  settleCancellation(row, [row], terminal + 2);
+  assert.equal(row.status, 'done');
+  assert.equal(cancelled(row), false);
+  assert.equal(row.cancelRequestedAt, undefined);
+  assert.equal(terminalTime(row, [row]), terminal + 1);
 });
 
 async function until<T>(load: () => Promise<T>, predicate: (value: T) => boolean) {
