@@ -12,6 +12,7 @@ import { atomicWrite } from '../project/config.js';
 import type { RunObservation, RunSpec } from '../contracts.js';
 import { processIdentity, type WorkerStatus } from './pi-adapter.js';
 import { operatorModel } from './provider-access.js';
+import { ModelRequestFailure } from './model-request.js';
 import { sandboxArgs } from './sandbox.js';
 import { maxFrame, workerSocket } from './worker-wire.js';
 import { displayText, isAgentRole, openAgentSession } from './agent-session.js';
@@ -71,6 +72,7 @@ async function main() {
   let accessInFlight = false;
   let accessCalls = 0;
   const lastSystemPrompt = new Map<string, string>();
+  let modelFailure: { role: string; detail: string } | undefined;
   const brokerDir = await mkdtemp(join(tmpdir(), 'esf-broker-'));
   const endpoint = join(brokerDir, 'worker.sock');
   async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string; phase?: string;
@@ -151,8 +153,19 @@ async function main() {
         lastSystemPrompt.set(role, systemPrompt);
         await agents.record(role, { kind: 'prompt', label: 'System prompt supplied to this agent', text: systemPrompt });
       }
+      const limit = AbortSignal.timeout(180_000);
       const response = await model.complete({ messages: request.messages, tools, systemPrompt },
-      AbortSignal.any([signal, AbortSignal.timeout(180_000), deadline]));
+        AbortSignal.any([signal, limit, deadline])).catch((error: unknown) => {
+          if (!signal.aborted && isAgentRole(role)) {
+            const detail = error instanceof ModelRequestFailure ? error.message
+              : limit.aborted ? 'The model did not respond in time. Try again shortly.'
+              : deadline.aborted ? 'The workflow reached its time limit while waiting for the model.'
+              : 'The model request did not complete. Check the selected model and provider in Pi before retrying.';
+            modelFailure = { role, detail };
+          }
+          throw error;
+        });
+      if (modelFailure?.role === role) modelFailure = undefined;
       if (agents && isAgentRole(role)) {
         const text = response.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n');
         if (text) await agents.record(role, { kind: 'message', text });
@@ -262,7 +275,10 @@ async function main() {
     }
     else if (denied) await status('rejected', denied === 'check' ? 'The required check was denied and was not run.' : 'The design was rejected and the build did not start.', true);
     else if (code === 0 && checkedCommit) await status('verified', undefined, true);
-    else throw new Error(failed);
+    else {
+      if (modelFailure) failed = `The ${modelFailure.role} model request failed. ${modelFailure.detail}`;
+      throw new Error(failed);
+    }
   } finally {
     for (const socket of sockets) socket.destroy();
     server.close();

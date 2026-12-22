@@ -1,6 +1,7 @@
 import { ModelRuntime, SettingsManager, getAgentDir } from '@earendil-works/pi-coding-agent';
 import type { AssistantMessage, Context, Model } from '@earendil-works/pi-ai';
 import { join } from 'node:path';
+import { providerCompletion } from './model-request.js';
 
 export type BrokerModel = Pick<Model<string>, 'reasoning' | 'contextWindow' | 'maxTokens'>;
 export type DemoModel = { capabilities: BrokerModel; complete(context: Context, signal: AbortSignal): Promise<AssistantMessage> };
@@ -17,9 +18,7 @@ export async function operatorModel(selection: string, cwd: string): Promise<Dem
   return {
     capabilities: { reasoning: model.reasoning, contextWindow: model.contextWindow, maxTokens: Math.min(4096, model.maxTokens) },
     async complete(context, signal) {
-      const response = await runtime.completeSimple(model, context, { signal, maxTokens: Math.min(4096, model.maxTokens) });
-      if (response.stopReason === 'error' || response.stopReason === 'aborted') throw new Error('Pi provider request did not complete');
-      return response;
+      return providerCompletion(() => runtime.completeSimple(model, context, { signal, maxTokens: Math.min(4096, model.maxTokens) }), signal);
     },
   };
 }
