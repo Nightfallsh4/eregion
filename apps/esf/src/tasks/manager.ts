@@ -926,6 +926,10 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
           const pending = rows.filter((row) => row.status === 'merge-blocked');
           if (!pending.length) throw new ActionConflict('No local merge is waiting for retry');
           for (const row of pending) { row.status = 'verifying'; row.manualStop = false; }
+          const batch = state.batches?.[id];
+          // A batch that never passed required integration could not have
+          // written a landing intent. Repin it to the current targets.
+          if (batch?.integrationRequired && !batch.integration && rows.every((row) => !row.merge?.receipt)) delete state.batches![id];
           if (state.batchMoves) delete state.batchMoves[id];
           delete task.blocker;
           return;

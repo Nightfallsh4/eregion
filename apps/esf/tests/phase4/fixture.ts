@@ -8,7 +8,7 @@ export const requirement = 'Render the updated API label alongside the web label
 export const scenario: Scenario = { entry: 'web', instructions: 'Open / and compare the API and web labels.',
   checks: [{ repo: 'web', path: '/', contains: 'web=Available, API=Available', requirement }] };
 
-export async function createServiceRepos(root: string, readinessFailure = false, reviewDelayMs = 0) {
+export async function createServiceRepos(root: string, readinessFailure = false, reviewDelayMs = 0, offlineScratch = false) {
   for (const repo of routes) {
     const path = join(root, repo);
     const peerUrls = repo === 'web' ? { API_URL: 'api' } : undefined;
@@ -16,12 +16,18 @@ export async function createServiceRepos(root: string, readinessFailure = false,
     await git(path, 'init', '--initial-branch=dev', '--template=');
     await writeFile(join(path, '.pi/quality.json'), JSON.stringify({ commands: { unit: 'test -s status.txt', start: 'node server.cjs' },
       required: ['unit'], mergeTarget: 'dev', reviewService: { startCommand: 'start', portEnv: 'PORT',
-        ready: { kind: 'http', path: readinessFailure && repo === 'api' ? '/missing' : '/ready', timeoutMs: 2000 }, peerUrls } }));
+        ready: { kind: 'http', path: readinessFailure && repo === 'api' ? '/missing' : '/ready', timeoutMs: 2000 }, peerUrls,
+        ...(offlineScratch ? { offlineNpm: true, scratchDirs: ['data'] } : {}) } }));
+    if (offlineScratch) {
+      await writeFile(join(path, 'package.json'), JSON.stringify({ name: 'review-fixture', version: '1.0.0' }));
+      await writeFile(join(path, 'package-lock.json'), JSON.stringify({ name: 'review-fixture', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'review-fixture', version: '1.0.0' } } }));
+    }
     await writeFile(join(path, 'status.txt'), 'Ready\n');
     await writeFile(join(path, 'server.cjs'), `
 const {readFileSync,writeFileSync} = require('node:fs');
 const http = require('node:http');
 const status = readFileSync('status.txt','utf8').trim();
+if (${offlineScratch}) writeFileSync('data/ready', 'scratch');
 http.createServer(async (req,res) => {
   if (req.url === '/ready') return res.end('Ready');
   if (req.url === '/missing') return res.writeHead(404).end();

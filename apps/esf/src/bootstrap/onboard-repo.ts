@@ -32,7 +32,11 @@ function reviewMetadata(value: unknown, profile: Quality) {
     (value.envKeys !== undefined && (!Array.isArray(value.envKeys) || !value.envKeys.every(envName) || new Set(value.envKeys).size !== value.envKeys.length)) ||
     (value.peerUrls !== undefined && (!record(value.peerUrls) || !Object.entries(value.peerUrls).every(([key, repo]) =>
       envName(key) && typeof repo === 'string' && /^[\w-]+$/.test(repo)))) ||
-    Object.keys(value).some((key) => !['startCommand', 'portEnv', 'ready', 'envKeys', 'peerUrls'].includes(key)) ||
+    (value.offlineNpm !== undefined && typeof value.offlineNpm !== 'boolean') ||
+    (value.scratchDirs !== undefined && (!Array.isArray(value.scratchDirs) || value.scratchDirs.length > 8 ||
+      new Set(value.scratchDirs).size !== value.scratchDirs.length || value.scratchDirs.some((name) =>
+        typeof name !== 'string' || !/^[a-zA-Z][\w-]{0,63}$/.test(name) || name === 'node_modules'))) ||
+    Object.keys(value).some((key) => !['startCommand', 'portEnv', 'ready', 'envKeys', 'peerUrls', 'offlineNpm', 'scratchDirs'].includes(key)) ||
     Object.keys(value.ready).some((key) => !['kind', 'path', 'timeoutMs'].includes(key))) throw new TypeError('Invalid review-service metadata');
   return value;
 }

@@ -24,12 +24,12 @@ test('readiness_failure_cannot_authorize_landing', () => {
   assert.equal(verifyReviewTuple({ ...passing, findings: [] }, refs), false);
 });
 
-async function fixture(t: TestContext, readinessFailure = false) {
+async function fixture(t: TestContext, readinessFailure = false, offlineScratch = false) {
   const root = await mkdtemp(join(tmpdir(), 'esf-review-unit-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const state = join(root, '.state');
   await mkdir(state, { mode: 0o700 });
-  await createServiceRepos(root, readinessFailure);
+  await createServiceRepos(root, readinessFailure, 0, offlineScratch);
   const assignments = await Promise.all(routes.map(async (path, i) => {
     const repo = join(root, path);
     const commit = await git(repo, 'rev-parse', 'dev');
@@ -69,7 +69,7 @@ test('failed_service_readiness_blocks_both_targets', async (t) => {
 });
 
 test('reopen_preview_recreates_documented_scenario', async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, false, true);
   const review = await startIntegrationReview(f.spec);
   assert.equal(review.verdict, 'passed', JSON.stringify(review));
   const preview = previews();

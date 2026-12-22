@@ -62,7 +62,11 @@ export function previews() {
       throw new ActionConflict('The reviewed revisions are no longer available');
     }
     try { return await expose(await launchReview(input.candidates, review.scenario, false), true); }
-    catch { throw new ActionConflict('Preview could not start. Check that the pinned review services are available and ready.'); }
+    catch (error) {
+      const detail = error instanceof Error && /^(?:No approved review service|Review service |Service readiness failed:)/.test(error.message)
+        ? ` ${error.message}` : ' Check that the pinned review services are available and ready.';
+      throw new ActionConflict(`Preview could not start.${detail}`);
+    }
   }
   async function stopPreview(id: string) {
     const current = active.get(id);

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -10,10 +10,11 @@ import { parseQuality } from '../bootstrap/onboard-repo.js';
 import { trustedEnv } from '../bootstrap/fixture.js';
 import { candidateDir, candidateRef, type VerifiedCandidate } from '../execution/merge-candidate.js';
 import { git, qualityPath, seedRepo } from '../execution/project-git.js';
+import { prepareNpmDependencies } from '../execution/npm-dependencies.js';
 import { probeIsolation, sandboxArgs } from '../execution/sandbox.js';
 import type { Finding, Scenario } from './reviewer.js';
 
-type Metadata = { startCommand: string; portEnv: string; ready: { kind: 'tcp' | 'http'; path?: string; timeoutMs?: number }; peerUrls?: Record<string, string>; envKeys?: string[] };
+type Metadata = { startCommand: string; portEnv: string; ready: { kind: 'tcp' | 'http'; path?: string; timeoutMs?: number }; peerUrls?: Record<string, string>; envKeys?: string[]; offlineNpm?: boolean; scratchDirs?: string[] };
 const runtime = fileURLToPath(new URL('./runtime.cjs', import.meta.url));
 
 export async function launchReview(candidates: VerifiedCandidate[], scenario: Scenario, inspect: boolean) {
@@ -33,8 +34,24 @@ export async function launchReview(candidates: VerifiedCandidate[], scenario: Sc
       if (Object.values(peerUrls).some((peer) => !candidates.some((row) => row.enrollment.path === peer))) throw new Error(`A peer for ${repo} is outside the reviewed tuple`);
       const checkout = join(dir, `repo-${index}`);
       await seedRepo(privateRepo, candidateRef, candidate.commit, checkout);
+      if (metadata.offlineNpm) {
+        for (const file of ['package.json', 'package-lock.json']) {
+          if (await git(privateRepo, 'ls-tree', candidate.base, '--', file) !== await git(privateRepo, 'ls-tree', candidate.commit, '--', file)) {
+            throw new Error(`Review service for ${repo} changes pinned npm dependency inputs`);
+          }
+        }
+        try {
+          if (!await prepareNpmDependencies(checkout, dir)) throw new Error('No lockfile');
+        } catch { throw new Error(`Review service offline dependency setup failed for ${repo}; populate the host npm cache from the pinned package-lock.json.`); }
+      }
       await rm(join(checkout, '.git'), { recursive: true });
       mounts.push({ host: checkout, guest: `/review/${index}`, readonly: true });
+      for (const name of metadata.scratchDirs ?? []) {
+        const path = join(checkout, name);
+        try { await mkdir(path, { mode: 0o700 }); }
+        catch { throw new Error(`Review service scratch directory ${name} conflicts with pinned files in ${repo}`); }
+        mounts.push({ host: path, guest: `/review/${index}/${name}`, readonly: false });
+      }
       services.push({ index, repo, command: profile.commands[metadata.startCommand], portEnv: metadata.portEnv, ready: metadata.ready, peerUrls });
     }
     const config = join(dir, 'config.json');
