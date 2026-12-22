@@ -59,11 +59,35 @@ async function inspect(check) {
   } catch { return { repo, path, requirement, expected, observed: 'Request failed or response exceeded the evidence limit', passed: false }; }
 }
 
+function serviceEnv(row) {
+  const peers = Object.fromEntries(Object.entries(row.peerUrls).map(([key, repo]) => [key, base(repo)]));
+  return { ...process.env, ...peers, [row.portEnv]: String(ports.get(row.repo)) };
+}
+
+async function inspectCommand(check) {
+  const { repo, path, requirement } = check;
+  const row = services.find((service) => service.repo === repo);
+  const expected = 'Approved review command exits with code 0';
+  if (!row?.integration) return { repo, path, requirement, expected, observed: 'No approved review command', passed: false };
+  return new Promise((resolve) => {
+    const child = spawn('/bin/sh', ['-c', row.integration], { cwd: `/review/${row.index}`,
+      stdio: ['ignore', 'pipe', 'pipe'], env: serviceEnv(row) });
+    let output = '';
+    const capture = (value) => { output = (output + value.toString()).slice(-4096); };
+    child.stdout.on('data', capture);
+    child.stderr.on('data', capture);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
+    child.once('error', () => { clearTimeout(timer); resolve({ repo, path, requirement, expected, observed: 'Review command did not start', passed: false }); });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ repo, path, requirement, expected, observed: code === null ? `Review command stopped (${signal})` : `Review command exited with code ${code}`, passed: code === 0, output });
+    });
+  });
+}
+
 async function main() {
   for (const row of services) {
-    const peers = Object.fromEntries(Object.entries(row.peerUrls).map(([key, repo]) => [key, base(repo)]));
-    const child = spawn('/bin/sh', ['-c', row.command], { cwd: `/review/${row.index}`, stdio: 'ignore',
-      env: { ...process.env, ...peers, [row.portEnv]: String(ports.get(row.repo)) } });
+    const child = spawn('/bin/sh', ['-c', row.command], { cwd: `/review/${row.index}`, stdio: 'ignore', env: serviceEnv(row) });
     child.on('error', serviceStopped);
     child.on('exit', serviceStopped);
   }
@@ -91,6 +115,9 @@ async function main() {
   });
   serving = true;
   send({ ready: true });
-  if (checks.length) send({ findings: await Promise.all(checks.map(inspect)) });
+  if (checks.length) {
+    const findings = await Promise.all(checks.map((check) => check.kind === 'command' ? inspectCommand(check) : inspect(check)));
+    send({ findings });
+  }
 }
 main().catch(() => { send({ failed: 'The isolated service runner could not start' }); process.exit(1); });

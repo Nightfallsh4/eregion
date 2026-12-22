@@ -14,10 +14,10 @@ export async function createServiceRepos(root: string, readinessFailure = false,
     const peerUrls = repo === 'web' ? { API_URL: 'api' } : undefined;
     await mkdir(join(path, '.pi'), { recursive: true });
     await git(path, 'init', '--initial-branch=dev', '--template=');
-    await writeFile(join(path, '.pi/quality.json'), JSON.stringify({ commands: { unit: 'test -s status.txt', start: 'node server.cjs' },
+    await writeFile(join(path, '.pi/quality.json'), JSON.stringify({ commands: { unit: 'test -s status.txt', start: 'node server.cjs', ...(offlineScratch ? { combine: 'test -s data/ready' } : {}) },
       required: ['unit'], mergeTarget: 'dev', reviewService: { startCommand: 'start', portEnv: 'PORT',
         ready: { kind: 'http', path: readinessFailure && repo === 'api' ? '/missing' : '/ready', timeoutMs: 2000 }, peerUrls,
-        ...(offlineScratch ? { offlineNpm: true, scratchDirs: ['data'] } : {}) } }));
+        ...(offlineScratch ? { offlineNpm: true, scratchDirs: ['data'], integrationCommand: 'combine' } : {}) } }));
     if (offlineScratch) {
       await writeFile(join(path, 'package.json'), JSON.stringify({ name: 'review-fixture', version: '1.0.0' }));
       await writeFile(join(path, 'package-lock.json'), JSON.stringify({ name: 'review-fixture', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'review-fixture', version: '1.0.0' } } }));

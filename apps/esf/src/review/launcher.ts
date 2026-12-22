@@ -14,7 +14,7 @@ import { prepareNpmDependencies } from '../execution/npm-dependencies.js';
 import { probeIsolation, sandboxArgs } from '../execution/sandbox.js';
 import type { Finding, Scenario } from './reviewer.js';
 
-type Metadata = { startCommand: string; portEnv: string; ready: { kind: 'tcp' | 'http'; path?: string; timeoutMs?: number }; peerUrls?: Record<string, string>; envKeys?: string[]; offlineNpm?: boolean; scratchDirs?: string[] };
+type Metadata = { startCommand: string; portEnv: string; ready: { kind: 'tcp' | 'http'; path?: string; timeoutMs?: number }; peerUrls?: Record<string, string>; envKeys?: string[]; offlineNpm?: boolean; scratchDirs?: string[]; integrationCommand?: string };
 const runtime = fileURLToPath(new URL('./runtime.cjs', import.meta.url));
 
 export async function launchReview(candidates: VerifiedCandidate[], scenario: Scenario, inspect: boolean) {
@@ -52,7 +52,11 @@ export async function launchReview(candidates: VerifiedCandidate[], scenario: Sc
         catch { throw new Error(`Review service scratch directory ${name} conflicts with pinned files in ${repo}`); }
         mounts.push({ host: path, guest: `/review/${index}/${name}`, readonly: false });
       }
-      services.push({ index, repo, command: profile.commands[metadata.startCommand], portEnv: metadata.portEnv, ready: metadata.ready, peerUrls });
+      const integration = metadata.integrationCommand && profile.commands[metadata.integrationCommand];
+      if (inspect && !integration && scenario.checks.some((check) => check.repo === repo && 'kind' in check)) {
+        throw new Error(`Review service for ${repo} has no approved integration command`);
+      }
+      services.push({ index, repo, command: profile.commands[metadata.startCommand], integration, portEnv: metadata.portEnv, ready: metadata.ready, peerUrls });
     }
     const config = join(dir, 'config.json');
     await writeFile(config, JSON.stringify({ services, entry: scenario.entry, checks: inspect ? scenario.checks : [] }), { mode: 0o600 });
@@ -96,7 +100,7 @@ export async function launchReview(candidates: VerifiedCandidate[], scenario: Sc
       fail('Isolated services stopped before completing the review');
     });
     const timer = setTimeout(() => { fail('Review service readiness or checks timed out'); void stop().catch(() => {}); },
-      Math.max(...services.map((row) => row.ready.timeoutMs ?? 10000)) + 8000).unref();
+      Math.max(...services.map((row) => row.ready.timeoutMs ?? 10000)) + (scenario.checks.some((check) => 'kind' in check) ? 65_000 : 8000)).unref();
     createInterface({ input: child.stdout }).on('line', (line) => {
       try {
         const data = JSON.parse(line);

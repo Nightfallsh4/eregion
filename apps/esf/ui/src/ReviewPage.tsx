@@ -9,7 +9,7 @@ export function ReviewPage({ task, api, disabled }: { task: ProjectTask; api: Ap
   return <section aria-label="Integration review">
     <h2>Integration review</h2>
     {task.scenario && <><p>Scenario: {task.scenario.instructions}</p>
-      <ul>{task.scenario.checks.map((check, index) => <li key={index}>{check.requirement} · <code>{check.repo}{check.path}</code> must contain <q>{check.contains}</q></li>)}</ul></>}
+      <ul>{task.scenario.checks.map((check, index) => <li key={index}>{check.requirement} · {'kind' in check ? <><code>{check.repo}</code> approved integration command must pass</> : <><code>{check.repo}{check.path}</code> must contain <q>{check.contains}</q></>}</li>)}</ul></>}
     {task.activeReview ? <LiveReview id={task.activeReview.id} ready={task.activeReview.ready} api={api} /> : !task.reviews?.length &&
       <p>Combined review runs after the local merge candidates pass their required checks.</p>}
     {task.reviews?.map((review, index) => <Attempt key={review.id} review={review} number={index + 1} api={api} disabled={disabled} />)}

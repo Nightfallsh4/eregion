@@ -4,7 +4,8 @@ import type { VerifiedCandidate } from '../execution/merge-candidate.js';
 import { launchReview } from './launcher.js';
 
 export type CandidateRef = { repo: string; commit: string };
-export type Scenario = { entry: string; instructions: string; checks: { repo: string; path: string; contains: string; requirement: string }[] };
+type ScenarioCheck = { repo: string; path: string; requirement: string } & ({ contains: string } | { kind: 'command' });
+export type Scenario = { entry: string; instructions: string; checks: ScenarioCheck[] };
 export type Finding = { repo: string; path: string; requirement: string; expected: string; observed: string; passed: boolean; output?: string };
 export type ReviewReceipt = { id: string; taskId: string; refs: CandidateRef[]; scenario: Scenario;
   verdict: 'passed' | 'failed'; findings: Finding[]; error?: string };
@@ -17,7 +18,7 @@ export function validScenario(input: unknown, repos: string[]): input is Scenari
   const scenario = input as Scenario;
   return repos.includes(scenario.entry) && text(scenario.instructions, 2500) && Array.isArray(scenario.checks) &&
     scenario.checks.length > 0 && scenario.checks.length <= 10 && scenario.checks.every((check) => check && repos.includes(check.repo) &&
-      text(check.path, 500) && /^\/(?!\/)[^\s\\#]*$/.test(check.path) && text(check.contains, 1000) && text(check.requirement, 1000));
+      text(check.path, 500) && /^\/(?!\/)[^\s\\#]*$/.test(check.path) && ('kind' in check ? check.kind === 'command' && check.path === '/' && !('contains' in check) : text(check.contains, 1000)) && text(check.requirement, 1000));
 }
 export function matchesTuple(review: ReviewReceipt, refs: CandidateRef[]): boolean {
   const tuple = new Map(review.refs.map(({ repo, commit }) => [repo, commit]));
@@ -27,8 +28,10 @@ export function matchesTuple(review: ReviewReceipt, refs: CandidateRef[]): boole
 export function verifyReviewTuple(review: ReviewReceipt, refs: CandidateRef[]): boolean {
   return review.verdict === 'passed' && !review.error && matchesTuple(review, refs) && validScenario(review.scenario, refs.map(({ repo }) => repo)) &&
     review.findings.length === review.scenario.checks.length && review.findings.every((finding, i) => {
-      const { repo, path, requirement } = review.scenario.checks[i];
-      return finding.passed === true && finding.repo === repo && finding.path === path && finding.requirement === requirement;
+      const check = review.scenario.checks[i];
+      const { repo, path, requirement } = check;
+      return finding.passed === true && finding.repo === repo && finding.path === path && finding.requirement === requirement &&
+        (!('kind' in check) || finding.observed === 'Review command exited with code 0');
     });
 }
 

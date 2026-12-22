@@ -257,8 +257,11 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
           reply(current, 'Combined review needs at least two affected repos and a reproducible HTTP scenario with expected output. Please describe the interaction to check.', context);
           current.cursor++; return;
         }
-        const pinnedScenario = integrationRequired && scenario ? { entry: scenario.entry, instructions: scenario.instructions,
-          checks: scenario.checks.map(({ repo, path, contains, requirement }) => ({ repo, path, contains, requirement })) } : undefined;
+        const pinnedScenario: Scenario | undefined = integrationRequired && scenario ? { entry: scenario.entry, instructions: scenario.instructions,
+          checks: scenario.checks.map<Scenario['checks'][number]>((check) => {
+            const { repo, path, requirement } = check;
+            return 'kind' in check ? { repo, path, requirement, kind: check.kind } : { repo, path, requirement, contains: check.contains };
+          }) } : undefined;
         if (parent) { parent.taskInstruction = outcome.instruction; parent.integrationRequired = integrationRequired; parent.scenario = pinnedScenario; }
         const automatic = current.routingMode === 'automatic';
         for (const proposal of proposals) {
@@ -917,16 +920,22 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         state.cursor++;
       });
     },
-    retryMerge(id: string, requestId = randomUUID() as string) {
-      return admit(requestId, { kind: 'merge.retry', id }, (state) => {
+    retryMerge(id: string, requestId = randomUUID() as string, scenario?: unknown) {
+      return admit(requestId, { kind: 'merge.retry', id, ...(scenario !== undefined ? { scenario } : {}) }, (state) => {
         const task = state.tasks.find((item) => item.id === id);
         if (!task || task.parentId) throw new ActionConflict('No local merge is waiting for retry');
         const rows = group(state, id);
         if (rows.length > 1) {
           const pending = rows.filter((row) => row.status === 'merge-blocked');
           if (!pending.length) throw new ActionConflict('No local merge is waiting for retry');
-          for (const row of pending) { row.status = 'verifying'; row.manualStop = false; }
           const batch = state.batches?.[id];
+          if (scenario !== undefined) {
+            if (!task.integrationRequired || batch?.integration || rows.some((row) => row.merge?.receipt) || !validScenario(scenario, rows.map((row) => row.route.repo))) {
+              throw new ActionConflict('A replacement scenario requires valid checks and no existing integration proof or landing receipt');
+            }
+            task.scenario = copy(scenario);
+          }
+          for (const row of pending) { row.status = 'verifying'; row.manualStop = false; }
           // A batch that never passed required integration could not have
           // written a landing intent. Repin it to the current targets.
           if (batch?.integrationRequired && !batch.integration && rows.every((row) => !row.merge?.receipt)) delete state.batches![id];
@@ -934,7 +943,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
           delete task.blocker;
           return;
         }
-        if (task.status !== 'merge-blocked' || task.run?.phase !== 'feature-ready') throw new ActionConflict('No local merge is waiting for retry');
+        if (scenario !== undefined || task.status !== 'merge-blocked' || task.run?.phase !== 'feature-ready') throw new ActionConflict('No local merge is waiting for retry');
         const landing = state.landings[id];
         if (landing && !landing.evidence?.passed) {
           state.landings[id] = { reviewed: landing.reviewed && !landing.npmTest, npmTest: landing.npmTest, moved: 0 };

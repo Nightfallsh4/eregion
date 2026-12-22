@@ -68,6 +68,19 @@ test('failed_service_readiness_blocks_both_targets', async (t) => {
   assert.deepEqual(await f.refs(), initial);
 });
 
+test('only a pinned integration command can authorize a command check', async (t) => {
+  const command = { entry: 'web', instructions: 'Run the pinned check after readiness.',
+    checks: [{ repo: 'web', path: '/', kind: 'command' as const, requirement: 'Scratch service initialized' }] };
+  const unconfigured = await fixture(t);
+  const rejected = await startIntegrationReview({ ...unconfigured.spec, scenario: command });
+  assert.match(rejected.error ?? '', /no approved integration command/);
+  assert.equal((await landBatch({ ...unconfigured.batch, integration: rejected })).status, 'blocked');
+  const configured = await fixture(t, false, true);
+  const review = await startIntegrationReview({ ...configured.spec, scenario: command });
+  assert.equal(review.findings[0]?.observed, 'Review command exited with code 0', JSON.stringify(review));
+  assert.equal((await landBatch({ ...configured.batch, integration: review })).status, 'done');
+});
+
 test('reopen_preview_recreates_documented_scenario', async (t) => {
   const f = await fixture(t, false, true);
   const review = await startIntegrationReview(f.spec);

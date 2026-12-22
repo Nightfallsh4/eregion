@@ -209,7 +209,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'workflow.retry' && typeof input?.id === 'string' && typeof input.runId === 'string') {
           return send(res, 202, await manager.retryWorkflow(input.id, input.runId, requestId));
         }
-        if (kind === 'merge.retry' && typeof input?.id === 'string') return send(res, 202, await manager.retryMerge(input.id, requestId));
+        if (kind === 'merge.retry' && typeof input?.id === 'string') return send(res, 202, await manager.retryMerge(input.id, requestId, input.scenario));
         if (kind === 'route.revise' && typeof input?.id === 'string' && typeof input.feedback === 'string' && typeof input.expectedRevision === 'number') {
           return send(res, 202, await manager.reviseAssignment(input.id, input.expectedRevision, input.feedback, requestId));
         }
