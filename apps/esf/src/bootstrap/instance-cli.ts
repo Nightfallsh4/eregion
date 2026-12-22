@@ -4,13 +4,13 @@ import { startEsf } from '../service.js';
 import { probeIsolation } from '../execution/sandbox.js';
 
 async function main() {
-  const { values } = parseArgs({ options: { setup: { type: 'string' }, serve: { type: 'string' }, model: { type: 'string' } } });
+  const { values } = parseArgs({ options: { setup: { type: 'string' }, serve: { type: 'string' }, model: { type: 'string' }, reconfigure: { type: 'boolean' } } });
   if (values.setup && !values.serve) {
-    const instance = await ensureInstance(values.setup, values.model);
-    console.log(`Dashboard: ${instance.origin}/\nPair this browser once: ${instance.pairingLink}\nInstance: ${instance.id}`);
+    const instance = await ensureInstance(values.setup, values.model, { reconfigure: values.reconfigure });
+    console.log(`Dashboard: ${instance.origin}/\nPair this browser once: ${instance.pairingLink}\nInstance: ${instance.id}${instance.notice ? `\n${instance.notice}` : ''}`);
     return;
   }
-  if (!values.serve || values.setup) throw new Error('Expected --setup <project> or --serve <host registration>');
+  if (!values.serve || values.setup || values.reconfigure) throw new Error('Expected --setup <project> [--reconfigure] or --serve <host registration>');
   const project = await readRegistration(values.serve);
   await probeIsolation();
   const service = await startEsf({ project, model: values.model });

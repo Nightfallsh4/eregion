@@ -9,7 +9,7 @@ import { enableUserService, readyPairingLink } from './user-service.js';
 import { requireEsfNode } from './node-runtime.js';
 
 export type InstanceRegistration = { id: string; root: string; state: string; port: number };
-export type InstanceAddress = { id: string; origin: string; pairingLink: string };
+export type InstanceAddress = { id: string; origin: string; pairingLink: string; notice?: string };
 export const controlSocket = (instance: InstanceRegistration) => join(instance.state, 'mint.sock');
 
 export function stateHome() {
@@ -62,7 +62,7 @@ export async function readRegistration(file: string): Promise<InstanceRegistrati
   return entry;
 }
 
-export async function ensureInstance(root: string, model = ''): Promise<InstanceAddress> {
+export async function ensureInstance(root: string, model = '', options: { reconfigure?: boolean } = {}): Promise<InstanceAddress> {
   requireEsfNode(process.version, process.execPath);
   for (const command of ['git', 'wt', 'systemctl']) executable(command);
   await probeIsolation();
@@ -71,6 +71,12 @@ export async function ensureInstance(root: string, model = ''): Promise<Instance
   }
   const entry = await registerInstance(root);
   const origin = `http://127.0.0.1:${entry.port}`;
-  await enableUserService(entry, model);
-  return { id: entry.id, origin, pairingLink: await readyPairingLink(entry) };
+  const runtime = await enableUserService(entry, model, options);
+  const notice = runtime.usingPreviousRuntime
+    ? `This project uses ESF from ${runtime.app}. To switch to this checkout, run /esf-setup --reconfigure once when work has settled.` : undefined;
+  const pairingLink = await readyPairingLink(entry).catch((error: Error) => {
+    if (notice) throw new Error(`${error.message}\n${notice}`);
+    throw error;
+  });
+  return { id: entry.id, origin, pairingLink, notice };
 }

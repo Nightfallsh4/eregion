@@ -34,15 +34,18 @@ export default function eregion(pi: ExtensionAPI): void {
 	pi.registerCommand("esf-setup", {
 		description: "Start this project's local Eregion Software Factory and print its pairing link",
 		handler: async (args, ctx) => {
-			if (args.trim()) {
-				ctx.ui.notify("Usage: /esf-setup (run from the project root)", "warning");
+			const option = args.trim();
+			if (option && option !== "--reconfigure") {
+				ctx.ui.notify("Usage: /esf-setup [--reconfigure] (run from the project root)", "warning");
 				return;
 			}
 			const app = fileURLToPath(new URL("../../apps/esf/", import.meta.url));
 			try {
 				const node = await selectEsfNode();
-				const result = await pi.exec(node, ["--import", "tsx", "src/bootstrap/instance-cli.ts", "--setup", ctx.cwd], {
-					cwd: app, timeout: 60_000,
+				const command = ["--import", "tsx", "src/bootstrap/instance-cli.ts", "--setup", ctx.cwd];
+				if (option) command.push(option);
+				const result = await pi.exec(node, command, {
+					cwd: app, timeout: 120_000,
 				});
 				ctx.ui.notify(result.code === 0 ? result.stdout.trim() : result.stderr.trim() || "ESF setup failed", result.code === 0 ? "info" : "error");
 			} catch (error) {

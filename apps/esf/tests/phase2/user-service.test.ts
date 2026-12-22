@@ -50,6 +50,32 @@ test('user_unit_prefers_the_validated_runtime_even_when_path_contains_an_older_n
   assert.ok(unit.includes(`ExecStart=:"${process.execPath}"`));
 });
 
+test('setup_reuses_an_esf_unit_from_another_checkout_until_explicit_reconfigure', async (t) => {
+  const { entry, file, bin } = await fixture(t);
+  await enableUserService(entry, 'operator/first');
+  const current = await readFile(file, 'utf8');
+  const app = /^WorkingDirectory=(.*)$/m.exec(current)![1];
+  const priorApp = '/home/operator/previous-checkout/apps/esf/';
+  const previous = current.replaceAll(app, priorApp);
+  assert.notEqual(previous, current);
+  await writeFile(file, previous);
+  const calls = join(bin, 'systemctl.calls');
+  await rm(join(bin, 'systemctl'));
+  await writeFile(join(bin, 'systemctl'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\n`, { mode: 0o700 });
+
+  const reused = await enableUserService(entry, 'operator/second');
+  assert.equal(reused.app, priorApp);
+  assert.equal(await readFile(file, 'utf8'), previous);
+  assert.doesNotMatch(await readFile(calls, 'utf8'), /--user stop/);
+
+  const configured = await enableUserService(entry, 'operator/second', { reconfigure: true });
+  assert.equal(configured.app, app);
+  assert.equal(await readFile(`${file}.previous`, 'utf8'), previous);
+  assert.equal(await readFile(file, 'utf8'), current.replace('operator/first', 'operator/second'));
+  assert.match(await readFile(calls, 'utf8'), /--user stop [^\n]+\n--user daemon-reload\n--user enable --now/);
+  assert.deepEqual(await registerInstance(entry.root, join(entry.state, '..')), entry);
+});
+
 test('setup_repairs_only_the_legacy_quoted_working_directory', async (t) => {
   const { entry, file } = await fixture(t);
   await enableUserService(entry, '');
@@ -64,5 +90,6 @@ test('setup_repairs_only_the_legacy_quoted_working_directory', async (t) => {
   const custom = legacy.replace('RestartSec=2', 'RestartSec=5');
   await writeFile(file, custom);
   await assert.rejects(enableUserService(entry, ''), /unit settings changed/);
+  await assert.rejects(enableUserService(entry, '', { reconfigure: true }), /unit settings changed/);
   assert.equal(await readFile(file, 'utf8'), custom);
 });
