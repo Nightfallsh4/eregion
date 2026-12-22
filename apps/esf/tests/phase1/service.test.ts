@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { request } from 'node:http';
+import { createServer, request } from 'node:http';
+import { once } from 'node:events';
+import { streamEvents } from '../../src/http/events.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -106,6 +108,30 @@ test('cookie_alone_does_not_grant_api_reads_and_sse_replays_committed_events', a
     assert.match(frame, new RegExp(`^id: ${receipt.cursor}\\nevent: snapshot\\n`));
     assert.deepEqual(JSON.parse(frame.split('\n')[2].slice('data: '.length)), await esf.store.snapshot());
   } finally { await stream.cancel(); }
+});
+
+test('a large SSE snapshot does not close the connection or drop later updates', async (t) => {
+  const first = { cursor: 1, task: null, messages: [{ id: 'large', text: 'x'.repeat(400_000) }] };
+  const second = { cursor: 2, task: null, messages: [{ id: 'next', text: 'next' }] };
+  const server = createServer((req, res) => streamEvents(req, res, {
+    async eventsSince(cursor) { return { reset: false, snapshots: [first, second].filter((row) => row.cursor > cursor) }; },
+  }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const response = await fetch(`http://127.0.0.1:${address.port}`, { headers: { 'Last-Event-ID': '0' }, signal: AbortSignal.timeout(3000) });
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    let text = '';
+    while (text.split('\n\n').length < 3) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false, 'backpressure must not end the stream');
+      text += chunk.value;
+    }
+    assert.deepEqual(text.split('\n\n').slice(0, 2).map((frame) => JSON.parse(frame.split('\n')[2].slice(6))), [first, second]);
+  } finally { await reader.cancel(); }
 });
 
 test('pairing ticket cannot be redeemed twice', async (t) => {
