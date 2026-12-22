@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,18 @@ import { probeIsolation, sandboxArgs } from '../../src/execution/sandbox.js';
 import { prepareWorkspace, publishFeature } from '../../src/execution/workspace.js';
 
 const exec = promisify(execFile);
+
+test('isolation uses the pinned worker Pi rather than global Pi on PATH', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'esf-global-pi-'));
+  const previous = process.env.PATH;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  await symlink('/usr/bin/true', join(dir, 'pi'));
+  process.env.PATH = `${dir}:${previous ?? ''}`;
+  assert.ok((await probeIsolation()).bubblewrap);
+});
 async function fixture(t: TestContext) {
   const temp = await mkdtemp(join(tmpdir(), 'esf-exec-'));
   t.after(() => rm(temp, { recursive: true, force: true }));

@@ -3,6 +3,7 @@ import { existsSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { trustedEnv } from '../bootstrap/fixture.js';
 
 const exec = promisify(execFile);
@@ -68,8 +69,12 @@ export async function probeIsolation(options: { bwrap?: string; pi?: string } = 
   } catch (error) {
     throw new Error('Bubblewrap isolation unavailable; refusing to run', { cause: error });
   }
-  const pi = options.pi ?? executable('pi');
-  const { stdout } = await exec(pi, ['--version'], { timeout: 5_000, env: trustedEnv() });
-  if (stdout.trim() !== '1.5.0') throw new Error(`Phase 1 requires Pi 1.5.0; found ${stdout.trim() || 'unknown version'}`);
+  // Match the CLI mounted in the worker, not the independently installed host Pi.
+  const cli = fileURLToPath(new URL('../../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js', import.meta.url));
+  const { stdout } = await exec(options.pi ?? process.execPath, options.pi ? ['--version'] : [cli, '--version'],
+    { timeout: 5_000, env: trustedEnv() }).catch((error) => {
+    throw new Error('Could not check the pinned Pi 1.5.0 worker. Install apps/esf dependencies with bun install --frozen-lockfile.', { cause: error });
+  });
+  if (stdout.trim() !== '1.5.0') throw new Error(`ESF requires the pinned worker Pi 1.5.0; found ${stdout.trim() || 'unknown version'}`);
   return { bubblewrap };
 }
