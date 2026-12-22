@@ -29,6 +29,7 @@ const bundledSkills = [
 	"polish",
 	"quieter",
 	"teach-impeccable",
+	"unslop",
 	"using-eregion",
 	"using-worktrunk",
 ].sort();
