@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { ProjectMessage, ProjectTask } from '../../src/tasks/manager.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
 import { LandingAttention, RouteApproval, WorkflowApproval } from './ApprovalQueue.js';
@@ -10,14 +11,14 @@ import type { Api } from './Setup.js';
 export const taskStatus: Record<ProjectTask['status'], string> = {
   'needs-approval': 'Needs approval', approved: 'Approved · waiting to start', running: 'Running',
   'waiting-for-design': 'Needs design approval', 'waiting-for-check': 'Needs check approval', stopping: 'Stop requested', stopped: 'Stopped', blocked: 'Blocked', 'feature-ready': 'Feature ready',
-  verifying: 'Verifying local merge', 'merge-blocked': 'Merge blocked', done: 'Done',
+  verifying: 'Verifying local merge', 'merge-blocked': 'Merge blocked', done: 'Done', cancelling: 'Cancellation requested', cancelled: 'Cancelled',
 };
 
 export function TaskPage({ task, messages, send, disabled, go, api, capabilities = [] }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean; go: Go; api: Api; capabilities?: Capability[] }) {
   if (task.assignments) {
     const awaiting = task.assignments.filter((row) => row.status === 'needs-approval').length;
     return <article><p className="eyebrow">TASK #{task.number}</p><h1>{task.title}</h1>
-      <p role="status"><strong>{task.partial && task.status !== 'done' ? 'Partial merge' : taskStatus[task.status]}</strong>
+      <p role="status"><strong>{task.status === 'cancelled' && task.partial ? 'Cancelled · partial merge retained' : task.partial && task.status !== 'cancelling' ? 'Partial merge' : taskStatus[task.status]}</strong>
         {awaiting > 0 && task.status !== 'needs-approval' && ` · ${awaiting} approval pending`}</p>
       <p>{task.instruction}</p>{task.blocker && <p className="error">{task.blocker}</p>}
       <TaskControls task={task} send={send} disabled={disabled} />
@@ -65,12 +66,20 @@ export function TaskPage({ task, messages, send, disabled, go, api, capabilities
 
 function TaskControls({ task, send, disabled }: { task: ProjectTask; send: SendAction; disabled: boolean }) {
   const rows = task.assignments ?? [task];
-  const canStop = rows.some((row) => !row.manualStop && ['needs-approval', 'approved', 'running', 'waiting-for-design', 'waiting-for-check', 'feature-ready', 'verifying'].includes(row.status));
-  const canRestart = rows.some((row) => row.status === 'stopped') && rows.every((row) => row.status !== 'stopping');
+  const [confirm, setConfirm] = useState(false);
+  const terminal = ['done', 'cancelled', 'cancelling'].includes(task.status);
+  const canStop = !terminal && rows.some((row) => !row.manualStop && ['needs-approval', 'approved', 'running', 'waiting-for-design', 'waiting-for-check', 'feature-ready', 'verifying'].includes(row.status));
+  const canRestart = !terminal && rows.some((row) => row.status === 'stopped') && rows.every((row) => row.status !== 'stopping');
   return <div className="actions">
     {canStop && <button className="secondary" disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'stop' })}>Stop</button>}
     {canRestart && <button disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'restart' })}>Restart</button>}
-    <LandingAttention task={task} send={send} disabled={disabled} />
+    {!terminal && !confirm && <button className="secondary" disabled={disabled} onClick={() => setConfirm(true)}>Cancel task</button>}
+    {!terminal && confirm && <section aria-label="Confirm task cancellation">
+      <p>Cancel pending work permanently? Already-landed revisions stay landed. ESF keeps unmerged worktrees and does not undo or delete your work.</p>
+      <button autoFocus disabled={disabled} onClick={() => void send('task.control', { id: task.id, action: 'cancel' })}>Confirm cancellation</button>
+      <button className="secondary" onClick={() => setConfirm(false)}>Keep task</button>
+    </section>}
+    {!terminal && <LandingAttention task={task} send={send} disabled={disabled} />}
   </div>;
 }
 
@@ -80,6 +89,8 @@ export function RunEvidence({ task, send, disabled }: { task: ProjectTask; send:
   return <>
       <p>Run <code data-testid="run-id">{run.id}</code> · phase <strong>{run.phase}</strong></p>
       {run.activity && <p><strong>Last reported:</strong> {run.activity.phase} · <time dateTime={new Date(run.activity.at).toISOString()}>{new Date(run.activity.at).toLocaleTimeString()}</time></p>}
+      {run.workspaceStatus && <p>{({ present: 'Worktree retained', retained: 'Worktree retained for inspection', missing: 'Retained worktree is no longer present', removed: 'Verified merged worktree cleaned up' })[run.workspaceStatus]}</p>}
+      {task.detailsExpired && <p>Transcript, handoff and decision history expired.</p>}
       <p>Brief: {run.briefRevision ? `revision ${run.briefRevision}` : 'No approved brief at launch'}</p>
       {Object.entries(run.specialists ?? {}).map(([role, name]) => <p key={role}>Pinned {role}: {name}</p>)}
       {task.incoming?.map((handoff) => <details key={handoff.runId}><summary>Peer handoff · {handoff.repo} @ {handoff.commit.slice(0, 8)}</summary>
@@ -113,7 +124,7 @@ export function LandingEvidence({ task, standalone = false }: { task: ProjectTas
         <p>{task.merge.evidence.passed ? 'Required candidate checks passed' : 'Required candidate checks failed'} · <code>{task.merge.evidence.candidate}</code></p>
         {task.merge.evidence.checks.map((check) => <details key={check.name}>
           <summary>{check.name} · {check.exitCode === 0 ? 'Passed' : 'Failed'}</summary>
-          <pre>{check.command}{'\n'}{check.output || 'No output'}</pre>
+          <pre>{check.command}{'\n'}{task.logsExpired ? 'Log expired' : check.output || 'No output'}</pre>
         </details>)}
       </>}
     </section>;

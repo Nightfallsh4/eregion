@@ -371,7 +371,15 @@ const leaseHeld = await new Promise<boolean>((resolve) => {
   lease.once('error', () => resolve(false));
   lease.listen({ path: `\0eregion-esf-run-${id}` }, () => resolve(true));
 });
-try { if (leaseHeld) await main(); }
+try {
+  if (leaseHeld) {
+    const cancelled = await lstat(join(dir, 'cancelled')).then(() => true).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
+    if (!cancelled) await main();
+  }
+}
 catch (error) {
   if (testProvider) await writeFile(join(dir, 'diagnostic.log'), `${String(error)}\n${log.join('')}`, { mode: 0o600 }).catch(() => {});
   await status('blocked', failed, true).catch(() => {});

@@ -1,9 +1,9 @@
 import { ActionConflict } from '../contracts.js';
 import type { ProjectTask } from './manager.js';
 
-export type TaskControl = 'stop' | 'restart';
+export type TaskControl = 'stop' | 'restart' | 'cancel';
 
-export function changeTaskControl(task: ProjectTask, action: TaskControl) {
+export function changeTaskControl(task: ProjectTask, action: Exclude<TaskControl, 'cancel'>) {
   if (action === 'stop') {
     if (task.manualStop || !['needs-approval', 'approved', 'running', 'waiting-for-design', 'waiting-for-check', 'feature-ready', 'verifying'].includes(task.status)) {
       throw new ActionConflict('Only pending work can be stopped');

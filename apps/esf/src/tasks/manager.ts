@@ -10,7 +10,7 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { createRegistry, defineDoc, Harness } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { readEnrollments, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
-import { landBatch, prepareLandingBatch, type VerifiedBatch } from '../execution/landing-batch.js';
+import { landBatch, observedBatchLandings, observeLandedCandidate, prepareLandingBatch, type VerifiedBatch } from '../execution/landing-batch.js';
 import { candidateRefs, startIntegrationReview, validScenario, verifyReviewTuple, type IntegrationSpec, type ReviewReceipt, type Scenario } from '../review/reviewer.js';
 import { previews } from '../review/preview.js';
 import { openAccessPolicy, type AccessSnapshot, type Choice as AccessChoice } from '../execution/access-policy.js';
@@ -18,7 +18,7 @@ import { selectReadyRuns } from '../execution/scheduler.js';
 import { builtInWorkflows, requireRoutingRevision, validDependencies, type BuiltInWorkflow, type RoutingMode } from './routing.js';
 import { ActionConflict, type ActionReceipt, type Choice, type DecisionAction, type RunObservation } from '../contracts.js';
 import { operatorModel } from '../execution/provider-access.js';
-import { launchProjectRun, observeProjectRun, prepareProjectRun, publishProjectFeature, relayAgentControls, relayDesignChoice, relayProjectChoice, suspendProjectRun, type ProjectRunSpec, type RunnerOptions } from '../execution/project-runner.js';
+import { cancelProjectRun, launchProjectRun, observeProjectRun, prepareProjectRun, publishProjectFeature, relayAgentControls, relayDesignChoice, relayProjectChoice, suspendProjectRun, type ProjectRunSpec, type RunnerOptions } from '../execution/project-runner.js';
 import { canonicalRepo, DirtyTarget, git, MovedTarget, RepoBusy, targetOid } from '../execution/project-git.js';
 import { prepareCandidate, verifyCandidate, type MergeCandidate, type QualityEvidence } from '../execution/merge-candidate.js';
 import { landCandidate, type MergeReceipt } from '../execution/local-landing.js';
@@ -27,6 +27,9 @@ import { changeTaskControl, type TaskControl } from './task-controls.js';
 import { modelSummariser, normaliseHandoff, requestRepoSummary, type HandoffRef, type RequirementEvidence } from './handoff.js';
 import { isAgentRole, type AgentControls, type AgentRole } from '../execution/agent-session.js';
 import { finishFreshRepair, recordFreshRepair, repairEscalated, type RepairAttempt } from './repairs.js';
+import { cancelled, requestCancellation, settleCancellation, terminalTime } from './lifecycle.js';
+import { expireArtifacts as expireFiles, expiryDates, expireReview, type Artifact, type ExpiryReport } from '../review/retention.js';
+import { removeMergedWorkspace, workspacePresence } from '../execution/worktree-cleanup.js';
 
 export type ResourceRef = { kind: 'task' | 'run'; id: string; agent?: AgentRole };
 export type ProjectChat = { requestId: string; text: string; context?: ResourceRef; answerTo?: string };
@@ -39,13 +42,15 @@ export type ProjectTask = {
   route: RouteProposal; manualStop: boolean; decision: Choice | null; blocker?: string;
   parentId?: string; assignments?: ProjectTask[]; dependsOn?: string[]; integrationRequired?: boolean; incoming?: HandoffRef[];
   priority?: number; taskInstruction?: string; partial?: boolean; queueReason?: string;
+  cancelRequestedAt?: number; terminalAt?: number; completionViewedAt?: number;
+  logsExpired?: boolean; detailsExpired?: boolean;
   scenario?: Scenario; reviews?: ReviewReceipt[]; activeReview?: { id: string; ready: boolean };
   designDecision?: { digest: string; choice: Choice }; agentControls?: AgentControls;
   requirements?: string[]; repair?: { requirement: string; finding: string; base?: { runId: string; commit: string } };
   repairs?: RepairAttempt[]; earlierRuns?: NonNullable<ProjectTask['run']>[];
-  status: 'needs-approval' | 'approved' | 'running' | 'waiting-for-design' | 'waiting-for-check' | 'stopping' | 'stopped' | 'blocked' | 'feature-ready' | 'verifying' | 'merge-blocked' | 'done';
+  status: 'needs-approval' | 'approved' | 'running' | 'waiting-for-design' | 'waiting-for-check' | 'stopping' | 'stopped' | 'blocked' | 'feature-ready' | 'verifying' | 'merge-blocked' | 'done' | 'cancelling' | 'cancelled';
   merge?: { review?: string; evidence?: QualityEvidence; receipt?: MergeReceipt };
-  run?: RunObservation & { briefRevision: number; completedPhases: string[]; files?: string[]; evidence?: RequirementEvidence[]; specialists?: Partial<Record<AgentRole, string>> };
+  run?: RunObservation & { briefRevision: number; completedPhases: string[]; workspaceStatus?: 'present' | 'retained' | 'missing' | 'removed'; files?: string[]; evidence?: RequirementEvidence[]; specialists?: Partial<Record<AgentRole, string>> };
 };
 export type ProjectSnapshot = {
   cursor: number; messages: ProjectMessage[]; questions?: ProjectMessage[]; tasks: ProjectTask[]; brief?: BriefRevision; briefDraft?: string; enrolled?: RepoEnrollment;
@@ -133,8 +138,10 @@ function projectView(state: State): ProjectSnapshot {
   const { cursor, messages, brief, briefDraft, enrolled, enrollments, limit, routingMode, access, capabilities } = state;
   const tasks = state.tasks.filter((row) => !row.parentId).map((parent) => {
     const rows = group(state, parent.id);
-    if (rows.length === 1) return parent;
-    const status = rows.every((row) => row.status === 'done') ? 'done'
+    const finished = terminalTime(parent, rows);
+    const cancellation = parent.cancelRequestedAt !== undefined ? (cancelled(parent) ? 'cancelled' : 'cancelling') : undefined;
+    if (rows.length === 1) return { ...parent, status: cancellation ?? parent.status, terminalAt: finished } satisfies ProjectTask;
+    const status = cancellation ?? (rows.every((row) => row.status === 'done') ? 'done'
       : rows.some((row) => row.status === 'merge-blocked') ? 'merge-blocked'
       : rows.some((row) => row.status === 'stopping') ? 'stopping'
       : rows.some((row) => row.status === 'verifying') ? 'verifying'
@@ -142,22 +149,23 @@ function projectView(state: State): ProjectSnapshot {
       : rows.some((row) => row.status === 'blocked') ? 'blocked'
       : rows.some((row) => row.status === 'needs-approval') ? 'needs-approval'
       : rows.some((row) => row.status === 'approved') ? 'approved'
-      : rows.some((row) => row.status === 'stopped') ? 'stopped' : 'feature-ready';
+      : rows.some((row) => row.status === 'stopped') ? 'stopped' : 'feature-ready');
     const assignments = rows.map((row) => {
       if (row.status !== 'approved') return row;
       const pending = pendingHandoffs(state, row);
       return pending.length ? { ...row, queueReason: `Waiting for handoff: ${pending.map(({ repo, blocked }) => `${repo}${blocked ? ' (blocked)' : ''}`).join(', ')}` } : row;
     });
-    return { ...parent, status, instruction: parent.taskInstruction ?? parent.instruction, assignments } satisfies ProjectTask;
+    return { ...parent, status, terminalAt: finished, instruction: parent.taskInstruction ?? parent.instruction, assignments } satisfies ProjectTask;
   });
   return copy({ cursor, tasks, messages: messages.slice(-50), questions: messages.filter((message) => message.awaitingAnswer), brief, briefDraft, enrolled, enrollments, limit, routingMode, access, capabilities, globalCapabilities: listCapabilities(emptyRegistry(), 'global') });
 }
 
-export async function startProjectManager(options: RunnerOptions & { turn?: ManagerTurn; review?: FeatureReviewer }) {
+export async function startProjectManager(options: RunnerOptions & { turn?: ManagerTurn; review?: FeatureReviewer; now?: () => number }) {
   const storage = await openNodeSqliteStorage(join(options.state, 'project.sqlite'));
   const harness = await Harness.open(storage, { registry: createRegistry(), models: createModels() }, background);
   const root = await harness.root(background);
   const turn = options.turn ?? modelManagerTurn(options.root, options.model);
+  const now = options.now ?? Date.now;
   const preview = previews();
   const accessPolicy = await openAccessPolicy(options.state);
   const inspectFeature: FeatureReviewer = options.review ?? (options.testProvider
@@ -323,7 +331,115 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     });
   }
 
+  async function finishCancellation(id: string) {
+    const state = await get();
+    const rows = group(state, id);
+    for (const row of rows) {
+      const intent = row.run && state.runs[row.run.id];
+      if (intent?.launchAt && !await cancelProjectRun(options.state, row.run!.id, intent.resumeAt ?? intent.launchAt)) return;
+    }
+    const landing = state.landings[id];
+    const observed = rows.length > 1 ? await observedBatchLandings(options.state, id)
+      : landing?.intended && landing.candidate ? [{ repo: rows[0].route.repo, receipt: await observeLandedCandidate(landing.candidate) }] : [];
+    await updateTask(id, (parent, doc) => {
+      const current = group(doc, id);
+      for (const { repo, receipt } of observed) {
+        const row = current.find((entry) => entry.route.repo === repo);
+        if (row && receipt) { row.merge = { ...row.merge, receipt: row.merge?.receipt ?? receipt }; row.status = 'done'; }
+      }
+      settleCancellation(parent, current, now());
+      reply(doc, `Task #${parent.number} ${cancelled(parent) ? 'was cancelled. Already-landed revisions and unmerged work were kept.' : 'had already landed when cancellation settled.'}`, { kind: 'task', id }, id);
+    });
+  }
+
+  let maintenance: Promise<ExpiryReport> | undefined;
+  function expireArtifacts(at: Date): Promise<ExpiryReport> {
+    if (maintenance) return maintenance;
+    maintenance = maintain(at).finally(() => { maintenance = undefined; });
+    return maintenance;
+  }
+  async function maintain(at: Date): Promise<ExpiryReport> {
+    const state = await get();
+    const total: ExpiryReport = { expired: [], retained: [] };
+    for (const parent of state.tasks.filter((row) => !row.parentId)) {
+      const rows = group(state, parent.id);
+      const finished = terminalTime(parent, rows);
+      if (finished === undefined || jobs.has(`cancel:${parent.id}`) || jobs.has(`batch:${parent.id}`) || rows.some((row) => jobs.has(row.id))) continue;
+      const ages = expiryDates(finished);
+      const workspaces = new Map<string, NonNullable<NonNullable<ProjectTask['run']>['workspaceStatus']>>();
+      const files: Artifact[] = [];
+      for (const row of rows) for (const run of [...row.earlierRuns ?? [], ...row.run ? [row.run] : []]) {
+        const workspace = state.runs[run.id]?.spec?.workspace;
+        if (workspace) {
+          const presence = await workspacePresence(workspace.worktree);
+          const receipt = row.run?.id === run.id && row.merge?.receipt;
+          const value = presence === 'present' && !cancelled(parent) && run.commit && receipt
+            ? await removeMergedWorkspace({ root: options.root, state: options.state, id: run.id, repo: row.route.repo, feature: run.commit, receipt, workspace })
+            : presence;
+          workspaces.set(run.id, value === 'missing' && run.workspaceStatus === 'removed' ? 'removed' : value);
+        }
+        if (!/^[a-f0-9-]{36}$/.test(run.id)) continue;
+        for (const [tier, names] of [['large', ['diagnostic.log']], ['standard', ['agents.json', 'agent-controls.json', 'status.json', 'activity.json', 'intent.json', 'decision', 'design-decision', 'custom-sequence.json', 'custom-check-started.json']]] as const) {
+          for (const name of names) files.push({ tier, path: `runs/${run.id}/${name}` });
+        }
+      }
+      const candidates = [...(state.batches?.[parent.id]?.candidates ?? []), ...rows.flatMap((row) => state.landings[row.id]?.candidate ?? []),
+        ...(parent.reviews ?? []).flatMap((review) => state.reviewSpecs?.[review.id]?.candidates ?? [])];
+      for (const candidate of new Map(candidates.map((entry) => [entry.id, entry])).values()) {
+        if (candidate.state === options.state && /^[a-f0-9-]{36}$/.test(candidate.id)) files.push({ tier: 'large', path: `merge-${candidate.id}`, directory: true });
+      }
+      files.push({ tier: 'large', path: `landing-${parent.id}.json` });
+      if (+at >= ages.large) for (const review of parent.reviews ?? []) await preview.stopPreview(review.id);
+      const report = await expireFiles(options.state, files, finished, at);
+      total.expired.push(...report.expired); total.retained.push(...report.retained);
+      if (+at >= ages.standard && !parent.detailsExpired) await accessPolicy.expireTask(parent.id);
+      await mutate((doc) => {
+        const current = group(doc, parent.id);
+        const task = current[0];
+        if (!task) return;
+        const before = JSON.stringify(current);
+        task.terminalAt = finished;
+        if (+at >= ages.large) {
+          task.reviews = task.reviews?.map((review) => expireReview(review, finished, at));
+          if (doc.batches) delete doc.batches[parent.id];
+          for (const review of task.reviews ?? []) if (doc.reviewSpecs) delete doc.reviewSpecs[review.id];
+        }
+        for (const row of current) {
+          for (const run of [...row.earlierRuns ?? [], ...row.run ? [row.run] : []]) {
+            run.workspaceStatus = workspaces.get(run.id) ?? run.workspaceStatus;
+            if (+at < ages.standard) continue;
+            delete run.agents; delete run.handoff; delete run.nativeHandoff; delete run.design; delete run.evidence;
+            delete run.sequence; delete run.detail; delete run.files; delete run.checkApproval; delete run.nativeChecks;
+            const spec = doc.runs[run.id]?.spec;
+            if (doc.runs[run.id]) doc.runs[run.id] = spec ? { spec: { ...spec, project: { request: '', commands: {}, required: [] } } } : {};
+          }
+          if (+at >= ages.large && !row.logsExpired) {
+            row.logsExpired = true;
+            for (const check of row.merge?.evidence?.checks ?? []) check.output = '';
+            if (doc.landings[row.id]?.evidence) for (const check of doc.landings[row.id].evidence!.checks) check.output = '';
+          }
+          if (+at >= ages.standard && !row.detailsExpired) {
+            row.detailsExpired = true;
+            delete row.incoming; delete row.agentControls; delete row.designDecision; delete row.repairs; delete row.repair;
+            delete row.scenario; delete row.requirements; delete row.taskInstruction; delete row.blocker;
+            row.instruction = ''; row.route.reason = ''; delete row.route.feedback; row.decision = null;
+            if (row.merge) { delete row.merge.evidence; delete row.merge.review; }
+            delete doc.landings[row.id];
+          }
+        }
+        if (+at >= ages.standard) {
+          const ids = new Set(current.flatMap((row) => [row.messageId, row.id, row.run?.id, ...(row.earlierRuns ?? []).map((run) => run.id)]));
+          doc.messages = doc.messages.filter((message) => !ids.has(message.id) && !ids.has(message.taskId ?? '') &&
+            !ids.has(message.context?.id ?? '') && !ids.has(message.revisionRequest?.assignmentId ?? ''));
+        }
+        if (JSON.stringify(current) !== before) doc.cursor++;
+      });
+    }
+    return total;
+  }
+
   let nextEnrollmentScan = 0;
+  let nextMaintenance = 0;
   const jobs = new Map<string, Promise<unknown>>();
   function startJob(id: string, job: () => Promise<unknown>) {
     if (!jobs.has(id)) jobs.set(id, job().catch(() => { console.error('ESF could not persist the workflow update'); }).finally(() => { jobs.delete(id); }));
@@ -367,6 +483,15 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       await writeBrief(options.root, brief);
       await mutate((current) => { current.briefWritten = brief.revision; });
     }
+    for (const parent of state.tasks.filter((row) => !row.parentId && row.cancelRequestedAt !== undefined && !cancelled(row))) {
+      if (!jobs.has(`batch:${parent.id}`) && group(state, parent.id).every((row) => !jobs.has(row.id))) {
+        startJob(`cancel:${parent.id}`, () => finishCancellation(parent.id));
+      }
+    }
+    if (Date.now() >= nextMaintenance) {
+      nextMaintenance = Date.now() + 15_000;
+      void expireArtifacts(new Date(now())).catch(() => console.error('ESF could not reconcile expired artifacts'));
+    }
     const batches = state.tasks.filter((row) => !row.parentId).filter((row) => {
       const rows = group(state, row.id);
       return rows.length > 1 && rows.every((item) => !item.manualStop && ['feature-ready', 'verifying', 'done'].includes(item.status));
@@ -396,7 +521,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     const batch = reserved < limit ? batches.find((row) => !jobs.has(`batch:${row.id}`)) : undefined;
     const selected = selectReadyRuns(ready.map((task) => ({ id: task.id,
       eligible: pendingHandoffs(state, task).length === 0 })), reserved + Number(!!batch), limit);
-    const items = [...active, ...idle, ...ready.filter((row) => selected.includes(row.id))];
+    const items = [...active, ...idle, ...ready.filter((row) => selected.includes(row.id))].filter((row) =>
+      state.tasks.find((parent) => parent.id === (row.parentId ?? row.id))?.cancelRequestedAt === undefined);
     for (const item of items) startJob(item.id, async () => {
       const landing = item.run?.phase === 'feature-ready';
       try { if (landing) await advanceLanding(item.id); else await advance(item.id); }
@@ -754,7 +880,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     applyingBatches.add(taskId);
     try {
       if (group(await get(), taskId).some((row) => row.manualStop)) return;
-      const progress = await landBatch(prior);
+      const progress = await landBatch(prior, { mayLand: async () =>
+        group(await get(), taskId).find((row) => row.id === taskId)?.cancelRequestedAt === undefined });
       const moveCount = state.batchMoves?.[taskId] ?? 0;
       const replacements = progress.staleRepos?.length && moveCount < 2 ? await prepareLandingBatch({ state: options.state, taskId,
         assignments: assignments.filter(({ enrollment }) => progress.staleRepos!.includes(enrollment.path)),
@@ -849,6 +976,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     async revokeAccess(id: string) { await accessPolicy.revoke(id); await refreshAccess(); },
     async startPreview(id: string) {
       const state = await get();
+      const expired = state.tasks.some((task) => task.reviews?.some((review) => review.id === id && review.previewExpired));
+      if (expired) throw new ActionConflict('Preview no longer available');
       const spec = state.reviewSpecs?.[id];
       const review = spec && state.tasks.find((row) => row.id === spec.taskId)?.reviews?.find((row) => row.id === id);
       if (!spec || !review) throw new ActionConflict('No matching integration review');
@@ -954,8 +1083,10 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
       return admit(requestId, { kind: 'task.control', id, action }, (state) => {
         const task = state.tasks.find((item) => item.id === id);
         if (!task) throw new ActionConflict('Unknown project task');
-        if (task.parentId || applyingBatches.has(id)) throw new ActionConflict('The landing is settling; retry the task control after it finishes');
+        if (task.parentId) throw new ActionConflict('Control the parent task instead');
         const rows = group(state, id);
+        if (action === 'cancel') { requestCancellation(task, rows, now()); return; }
+        if (task.cancelRequestedAt !== undefined || applyingBatches.has(id)) throw new ActionConflict('Task control is not available while cancellation or landing settles');
         const pending = rows.filter((row) => action === 'stop' ? ['needs-approval', 'approved', 'running', 'waiting-for-design', 'waiting-for-check', 'feature-ready', 'verifying'].includes(row.status)
           : row.status === 'stopped');
         if (action === 'restart' && rows.some((row) => row.status === 'stopping')) throw new ActionConflict('Wait for the task to stop before restarting');
@@ -997,7 +1128,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     retryMerge(id: string, requestId = randomUUID() as string, scenario?: unknown) {
       return admit(requestId, { kind: 'merge.retry', id, ...(scenario !== undefined ? { scenario } : {}) }, (state) => {
         const task = state.tasks.find((item) => item.id === id);
-        if (!task || task.parentId) throw new ActionConflict('No local merge is waiting for retry');
+        if (!task || task.parentId || task.cancelRequestedAt !== undefined) throw new ActionConflict('No local merge is waiting for retry');
         const rows = group(state, id);
         if (rows.length > 1) {
           const pending = rows.filter((row) => row.status === 'merge-blocked');
@@ -1049,11 +1180,13 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         saveBrief(state, state.briefDraft);
       });
     },
+    expireArtifacts,
     async close() {
       closed = true;
       clearInterval(timer);
       await Promise.all([worker, chatting]);
       await Promise.all(jobs.values());
+      await maintenance;
       await preview.close();
       await harness.close(background);
     },

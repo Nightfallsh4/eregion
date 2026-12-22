@@ -107,6 +107,20 @@ export async function suspendProjectRun(observation: WorkerStatus & { live: bool
   }
 }
 
+export async function cancelProjectRun(state: string, id: string, startedAt: number): Promise<boolean> {
+  const dir = await canonicalOwnedDirectory(projectRunDir(state, id));
+  await atomicWrite(join(dir, 'cancelled'), 'cancel');
+  const observation = await observeProjectRun(state, id);
+  if (!observation) return Date.now() - startedAt >= 8500;
+  const owner = observation.owner;
+  if (observation.live && owner && await processIdentity(owner.pid) === owner.identity) {
+    try { process.kill(owner.pid, 'SIGTERM'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+    return false;
+  }
+  return true;
+}
+
 export async function relayAgentControls(state: string, id: string, controls: AgentControls) {
   const path = join(projectRunDir(state, id), agentControlFile);
   if (JSON.stringify(await optionalJson<AgentControls>(path)) !== JSON.stringify(controls)) await atomicWrite(path, JSON.stringify(controls));

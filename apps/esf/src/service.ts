@@ -195,7 +195,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           return send(res, 202, await manager.submitChat({ requestId, text: action.input.text, context: context as ResourceRef | undefined, answerTo }));
         }
         if (action) return send(res, 202, await manager.decide({ requestId, kind: action.kind, ...action.input }));
-        if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart')) {
+        if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart' || input.action === 'cancel')) {
           return send(res, 202, await manager.applyTaskControl(input.id, input.action, requestId));
         }
         if (kind === 'design.resolve' && typeof input?.id === 'string' && typeof input.digest === 'string' && /^[a-f0-9]{64}$/.test(input.digest) &&

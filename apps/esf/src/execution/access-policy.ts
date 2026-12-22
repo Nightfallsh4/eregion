@@ -111,6 +111,12 @@ export async function openAccessPolicy(state: string) {
         return row;
       });
     },
+    expireTask(id: string) {
+      return mutate((doc) => {
+        doc.requests = doc.requests.filter(({ request }) => request.task !== id);
+        doc.grants = doc.grants.filter(({ task }) => task !== id);
+      });
+    },
     revoke(id: string) {
       return mutate((doc) => {
         if (!doc.grants.some((grant) => grant.id === id)) throw new ActionConflict('Grant is no longer active');

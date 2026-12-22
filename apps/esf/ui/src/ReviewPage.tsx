@@ -36,13 +36,14 @@ function Attempt({ review, number, api, disabled }: { review: ReviewReceipt; num
   const [error, setError] = useState('');
   const path = `reviews/${review.id}/preview`;
   useEffect(() => {
+    if (review.previewExpired) return;
     let live = true;
     // Notice automatic shutdown while this attempt is visible.
     const refresh = () => { void api<PreviewRef | null>(path).then((current) => { if (live) setPreview(current); }).catch(() => {}); };
     refresh();
     const timer = setInterval(refresh, 3000);
     return () => { live = false; clearInterval(timer); };
-  }, [path, api]);
+  }, [path, api, review.previewExpired]);
   async function update(action: 'start' | 'stop') {
     setBusy(true); setError('');
     try { setPreview(await api<PreviewRef | null>(path, { action })); }
@@ -52,7 +53,7 @@ function Attempt({ review, number, api, disabled }: { review: ReviewReceipt; num
   return <div className="evidence" aria-label={`Review attempt ${number}`}>
     <h3>Attempt {number} · {review.verdict === 'passed' ? 'Passed' : 'Failed'}</h3>
     <p>Tested revisions:</p><ul>{review.refs.map(({ repo, commit }) => <li key={repo}>{repo} · <code>{commit}</code></li>)}</ul>
-    <p>Scenario: {review.scenario.instructions}</p>
+    {review.detailsExpired ? <p>Written findings and handoffs expired.</p> : <p>Scenario: {review.scenario.instructions}</p>}
     {review.error && <p className="error">{review.error}</p>}
     {review.findings.map((finding, index) => <details key={index}>
       <summary>{finding.requirement} · {finding.passed ? 'Passed' : 'Failed'}</summary>
@@ -60,12 +61,12 @@ function Attempt({ review, number, api, disabled }: { review: ReviewReceipt; num
       <p>Expected: {finding.expected}. Observed: {finding.observed}.</p>
       {finding.output && <pre>{finding.output}</pre>}
     </details>)}
-    <div className="actions">
+    {review.previewExpired ? <p>Preview no longer available · captured evidence expired</p> : <div className="actions">
       <p role="status">{busy ? preview ? 'Stopping preview…' : 'Starting preview · waiting for readiness…' : preview ? 'Preview ready' : 'Preview stopped'}</p>
       {preview ? <><a href={preview.url} target="_blank" rel="noopener noreferrer">Open preview</a>
         <button disabled={disabled || busy} onClick={() => void update('stop')}>Stop preview</button></> :
         <button disabled={disabled || busy} onClick={() => void update('start')}>Start preview</button>}
-    </div>
+    </div>}
     {error && <p role="alert" className="error">{error}</p>}
   </div>;
 }

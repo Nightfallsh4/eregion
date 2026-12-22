@@ -8,7 +8,7 @@ type ScenarioCheck = { repo: string; path: string; requirement: string } & ({ co
 export type Scenario = { entry: string; instructions: string; checks: ScenarioCheck[] };
 export type Finding = { repo: string; path: string; requirement: string; expected: string; observed: string; passed: boolean; output?: string };
 export type ReviewReceipt = { id: string; taskId: string; refs: CandidateRef[]; scenario: Scenario;
-  verdict: 'passed' | 'failed'; findings: Finding[]; error?: string };
+  verdict: 'passed' | 'failed'; findings: Finding[]; error?: string; previewExpired?: boolean; detailsExpired?: boolean };
 export type IntegrationSpec = { taskId: string; candidates: VerifiedCandidate[]; scenario: Scenario };
 
 export const candidateRefs = (candidates: VerifiedCandidate[]): CandidateRef[] => candidates.map((candidate) => ({ repo: candidate.enrollment.path, commit: candidate.commit }));

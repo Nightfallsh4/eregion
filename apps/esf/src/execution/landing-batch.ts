@@ -3,7 +3,7 @@ import { ActionConflict } from '../contracts.js';
 import { atomicWrite, canonicalOwnedDirectory, readJson } from '../project/config.js';
 import { landLockedCandidate, preflightCandidate, type MergeReceipt } from './local-landing.js';
 import { prepareCandidate, verifyCandidate, type QualityEvidence, type RepoAssignment, type VerifiedCandidate } from './merge-candidate.js';
-import { canonicalRepo, DirtyTarget, MovedTarget, RepoBusy, withRepoLock } from './project-git.js';
+import { canonicalRepo, DirtyTarget, git, MovedTarget, RepoBusy, targetOid, withRepoLock } from './project-git.js';
 
 import { candidateRefs, verifyReviewTuple, type ReviewReceipt } from '../review/reviewer.js';
 
@@ -63,7 +63,7 @@ export async function prepareLandingBatch(plan: LandingPlan): Promise<VerifiedBa
   return { kind: 'verified', taskId: plan.taskId, state: plan.state, candidates, integrationRequired: plan.integrationRequired, integration: plan.integration };
 }
 
-export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo: string): void }) : Promise<LandingProgress> {
+export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate?(repo: string): void; mayLand?(): Promise<boolean> }) : Promise<LandingProgress> {
   if (batch.kind !== 'verified' || !batch.candidates.length) throw new TypeError('A verified landing batch is required');
   if (!hasIntegrationProof(batch)) return { status: 'blocked', landed: [], pending: batch.candidates.map(({ enrollment }) => enrollment.path), blocker: integrationBlocker, observed: false };
   const path = journalPath(await canonicalOwnedDirectory(batch.state), batch.taskId);
@@ -116,12 +116,13 @@ export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo
       current = name;
       if (receipts.has(name)) continue;
       await preflightCandidate(candidate, repo, journal.intended.includes(name));
+      if (hooks?.mayLand && !await hooks.mayLand()) throw new ActionConflict('Cancellation requested; no further targets were updated.');
       if (!journal.intended.includes(name)) {
         journal.intended.push(name);
         await atomicWrite(path, JSON.stringify(journal));
       }
       receipts.set(name, await landLockedCandidate(candidate, repo));
-      hooks?.afterUpdate(name);
+      hooks?.afterUpdate?.(name);
     }
     // External Git writers don't take ESF locks. Confirm each landed revision
     // is still present before reporting the whole task done.
@@ -140,6 +141,29 @@ export async function landBatch(batch: VerifiedBatch, hooks?: { afterUpdate(repo
   const pending = entries.filter(({ name }) => !receipts.has(name)).map(({ name }) => name);
   return { status: blocker ? landed.length ? 'partial' : 'blocked' : 'done', landed, pending, blocker,
     reverify: staleRepos.length > 0, staleRepos: staleRepos.length ? staleRepos : undefined, observed };
+}
+
+/** Cancellation recovery observes previous intents but never completes a pending update. */
+export async function observedBatchLandings(state: string, taskId: string) {
+  const journal = await readJson(journalPath(await canonicalOwnedDirectory(state), taskId)) as Journal | undefined;
+  if (!journal || journal.batch.taskId !== taskId || journal.batch.state !== state) return [];
+  const receipts: LandingProgress['landed'] = [];
+  for (const candidate of journal.batch.candidates) {
+    const { path, target } = candidate.enrollment;
+    if (!journal.intended.includes(path)) continue;
+    const receipt = await observeLandedCandidate(candidate);
+    if (receipt?.target === target) receipts.push({ repo: path, receipt });
+  }
+  return receipts;
+}
+
+export async function observeLandedCandidate(candidate: Pick<VerifiedCandidate, 'root' | 'enrollment' | 'commit' | 'base'>): Promise<MergeReceipt | undefined> {
+  const { path, target } = candidate.enrollment;
+  const repo = await canonicalRepo(candidate.root, path);
+  const tip = await targetOid(repo, target);
+  try { await git(repo, 'merge-base', '--is-ancestor', candidate.commit, tip); }
+  catch (error) { if ((error as { code?: unknown }).code === 1) return; throw error; }
+  return { target, base: candidate.base, commit: candidate.commit, landedAt: Date.now() };
 }
 
 export async function reconcileLanding(state: string, taskId: string): Promise<LandingProgress> {
