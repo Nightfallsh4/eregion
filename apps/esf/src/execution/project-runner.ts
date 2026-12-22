@@ -11,6 +11,7 @@ import { processIdentity, type WorkerStatus } from './pi-adapter.js';
 import { canonicalRepo, createPinnedWorktree, git, oid, qualityPath, readRepoFile, safeRelativeFile, seedRepo, targetOid } from './project-git.js';
 import { probeIsolation } from './sandbox.js';
 import { prepareNpmDependencies, usesProjectPackages } from './npm-dependencies.js';
+import { readSequence } from './custom-sequence.js';
 import { agentControlFile, agentViewFile, optionalJson, type AgentControls, type AgentView } from './agent-session.js';
 
 export type ProjectRunSpec = RunSpec & { project: NonNullable<RunSpec['project']> };
@@ -23,7 +24,8 @@ export function projectRunDir(state: string, id: string) {
 
 export async function prepareProjectRun(options: RunnerOptions, enrollment: RepoEnrollment, id: string,
     assignmentId: string, request: string, brief?: string, handoffs?: NonNullable<RunSpec['project']>['handoffs'], workflow: RunSpec['workflow'] = 'b',
-    repair?: { runId: string; commit: string; attempt: number }, parentId = assignmentId): Promise<ProjectRunSpec> {
+    repair?: { runId: string; commit: string; attempt: number }, parentId = assignmentId,
+    custom?: Pick<ProjectRunSpec['project'], 'sequence' | 'pins' | 'requirements'>): Promise<ProjectRunSpec> {
   await probeIsolation();
   const repo = await canonicalRepo(options.root, enrollment.path);
   const target = await targetOid(repo, enrollment.target);
@@ -59,7 +61,7 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   const worktree = await createPinnedWorktree(dir, mirror, base);
   const spec: ProjectRunSpec = { assignmentId, attempt: repair?.attempt ?? 1, workflow,
     access: { task: parentId, repo: enrollment.path, repoRoot: repo }, workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
-    project: { request, repo: enrollment.path, brief, commands, required, envChecks, handoffs } };
+    project: { request, repo: enrollment.path, brief, commands, required, envChecks, handoffs, ...custom } };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
   return spec;
 }
@@ -88,7 +90,8 @@ export async function observeProjectRun(state: string, id: string) {
     return undefined;
   });
   const agents = await optionalJson<AgentView[]>(join(dir, agentViewFile));
-  return { ...saved, live, activity, agents };
+  return { ...saved, live, activity, agents, sequence: await readSequence(dir),
+    customCheckStarted: !!await optionalJson<boolean>(join(dir, 'custom-check-started.json')) };
 }
 
 export async function suspendProjectRun(observation: WorkerStatus & { live: boolean }) {

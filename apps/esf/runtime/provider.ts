@@ -7,18 +7,21 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { BrokerModel } from '../src/execution/provider-access.js';
 import { broker } from '../src/execution/worker-wire.js';
 import { Type } from 'typebox';
+import { permitsProjectTool, projectToolName, type Guidance, type ProjectTool } from '../src/project/capabilities.js';
+import type { AgentRole } from '../src/execution/agent-session.js';
 
 export default async function provider(pi: ExtensionAPI) {
-  const project = (() => { try { return JSON.parse(readFileSync('/tmp/esf-task.json', 'utf8')) as RunSpec['project'] & { workflow: RunSpec['workflow'] }; }
+  const project = (() => { try { return JSON.parse(readFileSync('/tmp/esf-task.json', 'utf8')) as RunSpec['project'] & { workflow: RunSpec['workflow']; base?: string }; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; return undefined; } })();
   const role = process.env.ESF_ROLE;
   const guarded = !!project && (role === 'builder' || role === 'tester');
+  const selectedTools = (project?.pins?.tools ?? []).filter((c) => (c.definition as ProjectTool).role === role);
   const canInspect = !!project && (guarded || role === 'reviewer');
   if (canInspect) pi.registerTool({ name: 'esf_inspect_changes', label: 'Inspect repository changes',
     description: 'Read working-tree status, whitespace findings and the diff against HEAD for the assigned checkout. No shell command or approval is needed.',
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_id, _params, signal) {
-      return { content: [{ type: 'text', text: await inspectChanges('/workspace', signal) }], details: {} };
+      return { content: [{ type: 'text', text: await inspectChanges('/workspace', signal, project?.sequence ? project.base : undefined) }], details: {} };
     },
   });
   const format = (result: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(result) }], details: {} });
@@ -40,7 +43,20 @@ export default async function provider(pi: ExtensionAPI) {
       async execute(_id, params, signal) { return format(await broker({ ...params, kind: 'access-env', role }, signal)); },
     });
   }
-  const boundary = (next: 'tool' | 'model', signal?: AbortSignal) => project
+  for (const c of selectedTools) {
+    const tool = c.definition as ProjectTool;
+    const name = projectToolName(c);
+    pi.registerTool({ name, label: c.name, description: `${tool.description} (${tool.method} ${tool.origin}; approval or existing grant required.)`,
+      parameters: Type.Object({ url: Type.String(), reason: Type.String() }, { additionalProperties: false }),
+      async execute(_id, { url, reason }, signal) {
+        if (!permitsProjectTool(tool, role, tool.method, url)) throw new Error('Outside the declared tool scope');
+        return format(await broker({ kind: 'access-project-tool', role, name, url, method: tool.method, reason }, signal));
+      },
+    });
+  }
+  const specialist = project?.pins?.roles[role as AgentRole];
+  const guidance = specialist ? `\n\nApproved specialist guidance (does not change tools, workspace policy or output format):\n${[specialist.agent, ...specialist.skills].map((entry) => (entry.definition as Guidance).text).join('\n\n').slice(0, 14000)}` : '';
+  const boundary = (next: 'tool' | 'model', signal?: AbortSignal) => project && !project.sequence
     ? broker<{ interrupt: boolean; instructions: string[] }>({ kind: 'agent-boundary', role, next }, signal)
     : Promise.resolve({ interrupt: false, instructions: [] });
   const capabilities = await broker<BrokerModel>({ kind: 'capabilities' });
@@ -54,7 +70,7 @@ export default async function provider(pi: ExtensionAPI) {
         const messages = instructions.length ? [...context.messages, { role: 'user',
           content: `Operator intervention (within the approved scope):\n${instructions.join('\n')}`, timestamp: Date.now() }] : context.messages;
         const scope = project ? `\n\nESF workspace policy: read the pinned checkout at /workspace. No web or documentation lookup is available. Use the files in this checkout; do not emit a Get-Docs request for external documentation. Use these exact read-only Git commands (one at a time, no pipes or shell operators): ${gitInspection.join('; ')}.${canInspect ? ' Prefer esf_inspect_changes for a complete status, whitespace and diff inspection in one call.' : ''}${role === 'reviewer' ? ' Do not run quality commands or commit; the workflow handles those after review. For each reviewed acceptance criterion, report the evidence or what is missing. On failure include an issues array; each issue needs a stable id, a description of the defect, and actionable details. Never claim a pass without inspecting the evidence.' : ''}` : '';
-        return broker<AssistantMessage>({ kind: 'model', role, systemPrompt: `${context.systemPrompt ?? ''}${scope}`, messages, tools: context.tools }, options?.signal);
+        return broker<AssistantMessage>({ kind: 'model', role, systemPrompt: `${context.systemPrompt ?? ''}${guidance}${scope}`, messages, tools: context.tools }, options?.signal);
       }).then((response) => {
         const message = { ...response, api: model.api, provider: model.provider, model: model.id };
         stream.push({ type: 'start', partial: message });
@@ -75,11 +91,11 @@ export default async function provider(pi: ExtensionAPI) {
     const { path, command } = event.input as { path?: string; command?: string };
     if ((await boundary('tool')).interrupt) return { block: true, reason: 'An operator instruction is queued. Reconsider this tool after your next model turn.' };
     let allowed = false;
-    if (canInspect && event.toolName === 'esf_inspect_changes' || guarded && ['esf_http', 'esf_connect', 'esf_env_check'].includes(event.toolName)) {
+    if (selectedTools.some((c) => projectToolName(c) === event.toolName) || canInspect && event.toolName === 'esf_inspect_changes' || guarded && ['esf_http', 'esf_connect', 'esf_env_check'].includes(event.toolName)) {
       allowed = true;
     } else if (project && event.toolName === 'bash' && command) {
       allowed = gitInspection.includes(command);
-      if (!allowed && project.workflow !== 'b' && ['builder', 'tester'].includes(role ?? '') && project.required.some((name) => project.commands[name] === command)) {
+      if (!allowed && !project.sequence && project.workflow !== 'b' && ['builder', 'tester'].includes(role ?? '') && project.required.some((name) => project.commands[name] === command)) {
         allowed = await broker<boolean>({ kind: 'before-check', nativeRunId: process.env.ESF_NATIVE_RUN_ID });
       }
     } else if (!(role === 'reviewer' && event.toolName !== 'read')) {

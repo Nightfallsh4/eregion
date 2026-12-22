@@ -34,7 +34,9 @@ export type RunSpec = {
   workflow: import('./tasks/routing.js').BuiltInWorkflow;
   workspace: import('./execution/workspace.js').Workspace;
   access?: { task: string; repo: string; repoRoot: string };
-  project?: { request: string; repo?: string; brief?: string; commands: Record<string, string>; required: string[]; envChecks?: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[] };
+  project?: { request: string; repo?: string; brief?: string; commands: Record<string, string>; required: string[]; envChecks?: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[];
+    pins?: import('./project/capabilities.js').PinnedCapabilities;
+    sequence?: import('./project/workflow-schema.js').CustomWorkflowDefinition; requirements?: string[] };
 };
 export type RunRef = { id: RunId };
 export type Reservation = { id: RunId; spec: RunSpec; launchIntended: number | null };
@@ -50,6 +52,7 @@ export type RunObservation = RunRef & {
   design?: { digest: string; source: string; summary: string };
   agents?: import('./execution/agent-session.js').AgentView[];
   activity?: { phase: string; at: number };
+  sequence?: import('./execution/custom-sequence.js').CustomRunState;
 };
 
 export class ActionConflict extends Error {}

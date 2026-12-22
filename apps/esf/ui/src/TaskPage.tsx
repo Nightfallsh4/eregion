@@ -1,6 +1,9 @@
 import type { ProjectMessage, ProjectTask } from '../../src/tasks/manager.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
 import { LandingAttention, RouteApproval, WorkflowApproval } from './ApprovalQueue.js';
+import { OneRunSpecialist, workflowLabel } from './CapabilitySettings.js';
+import type { Capability } from '../../src/project/capabilities.js';
+import { PhaseGraph } from './PhaseGraph.js';
 import { ReviewPage } from './ReviewPage.js';
 import type { Api } from './Setup.js';
 
@@ -10,7 +13,7 @@ export const taskStatus: Record<ProjectTask['status'], string> = {
   verifying: 'Verifying local merge', 'merge-blocked': 'Merge blocked', done: 'Done',
 };
 
-export function TaskPage({ task, messages, send, disabled, go, api }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean; go: Go; api: Api }) {
+export function TaskPage({ task, messages, send, disabled, go, api, capabilities = [] }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean; go: Go; api: Api; capabilities?: Capability[] }) {
   if (task.assignments) {
     const awaiting = task.assignments.filter((row) => row.status === 'needs-approval').length;
     return <article><p className="eyebrow">TASK #{task.number}</p><h1>{task.title}</h1>
@@ -21,10 +24,11 @@ export function TaskPage({ task, messages, send, disabled, go, api }: { task: Pr
       <ReviewPage task={task} api={api} disabled={disabled} />
       <h2>Routing plan</h2>
       {task.assignments.map((row) => <section key={row.id} aria-label={`${row.route.repo} assignment`}>
-        <h3><code>{row.route.repo} /{row.route.workflow}</code> → <code>{row.route.target}</code></h3>
+        <h3><code>{row.route.repo} {workflowLabel(row.route)}</code> → <code>{row.route.target}</code></h3>
         <p>{row.route.reason}</p><p>{row.status === 'done' ? 'Landed' : row.status === 'approved'
           ? row.queueReason ?? 'Waiting for capacity' : taskStatus[row.status]}</p>
         {row.id !== task.id && row.blocker && <p className="error">{row.blocker}</p>}
+        <OneRunSpecialist row={row} entries={capabilities} send={send} disabled={disabled} />
         <RouteApproval row={row} send={send} disabled={disabled} />
         {row.run && <a href={`/runs/${row.run.id}`} onClick={(event) => go(event, `/runs/${row.run!.id}`)}>Open run</a>}
         <RunEvidence task={row} send={send} disabled={disabled} />
@@ -45,8 +49,9 @@ export function TaskPage({ task, messages, send, disabled, go, api }: { task: Pr
     <TaskControls task={task} send={send} disabled={disabled} />
     <section aria-label="Routing plan">
       <h2>Routing plan</h2>
-      <p><code>{task.route.repo}</code> · <code>/{task.route.workflow}</code> → <code>{task.route.target}</code></p>
+      <p><code>{task.route.repo}</code> · <code>{workflowLabel(task.route)}</code> → <code>{task.route.target}</code></p>
       <p>{task.route.reason}</p>
+      <OneRunSpecialist row={task} entries={capabilities} send={send} disabled={disabled} />
       <RouteApproval row={task} send={send} disabled={disabled} />
     </section>
     {run && <section aria-label="Workflow run"><h2>Workflow run</h2>
@@ -76,9 +81,11 @@ export function RunEvidence({ task, send, disabled }: { task: ProjectTask; send:
       <p>Run <code data-testid="run-id">{run.id}</code> · phase <strong>{run.phase}</strong></p>
       {run.activity && <p><strong>Last reported:</strong> {run.activity.phase} · <time dateTime={new Date(run.activity.at).toISOString()}>{new Date(run.activity.at).toLocaleTimeString()}</time></p>}
       <p>Brief: {run.briefRevision ? `revision ${run.briefRevision}` : 'No approved brief at launch'}</p>
+      {Object.entries(run.specialists ?? {}).map(([role, name]) => <p key={role}>Pinned {role}: {name}</p>)}
       {task.incoming?.map((handoff) => <details key={handoff.runId}><summary>Peer handoff · {handoff.repo} @ {handoff.commit.slice(0, 8)}</summary>
         <p>{handoff.question}</p><p>{handoff.answer}</p>
       </details>)}
+      {run.sequence && <PhaseGraph definition={run.sequence.definition} state={run.sequence} />}
       <WorkflowApproval row={task} send={send} disabled={disabled} />
       {task.status === 'blocked' && !task.manualStop && !task.repair && !task.merge && task.route.choice === 'approve' && run.phase === 'blocked' && !run.commit &&
         <div className="actions"><button disabled={disabled} onClick={() => void send('workflow.retry', { id: task.id, runId: run.id })}>Retry {task.route.repo} workflow</button>

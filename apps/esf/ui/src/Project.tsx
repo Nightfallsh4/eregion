@@ -4,6 +4,7 @@ import { Setup, type Api } from './Setup.js';
 import { TaskPage, taskStatus } from './TaskPage.js';
 import { ApprovalQueue, BriefApproval, taskRows } from './ApprovalQueue.js';
 import { Workflows } from './Workflows.js';
+import { CapabilitySettings } from './CapabilitySettings.js';
 import { PermissionSheet } from './PermissionSheet.js';
 import { RunPage } from './RunPage.js';
 import { ProjectManagerDrawer, type Go, type SendAction } from './ProjectManagerDrawer.js';
@@ -50,7 +51,7 @@ export function Project({ state, api, send, disabled, connectionError }: { state
         {connectionError && <p className="error" role="alert">{connectionError}</p>}
         {!settings && !setup && <PermissionSheet access={state.access} tasks={task ? [task] : state.tasks} send={send} disabled={disabled} />}
         {setup ? <Setup api={api} onEnrolled={() => {}} /> : run ? <RunPage row={run} agentId={runRoute?.[2]} earlier={earlier} go={go} send={send} disabled={disabled} />
-          : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} api={api} /> : settings ? <>
+          : task ? <TaskPage task={task} messages={state.messages} send={send} disabled={disabled} go={go} api={api} capabilities={state.capabilities?.entries} /> : settings ? <>
           <p className="eyebrow">SETTINGS / PROJECT</p><h1>Settings</h1>
           <section><h2>Execution and repos</h2>
             <form key={`${state.limit}-${state.routingMode}`} onSubmit={(event) => {
@@ -66,6 +67,7 @@ export function Project({ state, api, send, disabled, connectionError }: { state
             <ul>{state.enrollments?.map((repo) => <li key={repo.path}><code>{repo.path}</code> → <code>{repo.target}</code></li>)}</ul>
             <a href="/setup" onClick={(event) => go(event, '/setup')}>Repository setup</a>
           </section>
+          <CapabilitySettings registry={state.capabilities ?? { entries: [], roles: [] }} global={state.globalCapabilities ?? []} api={api} send={send} disabled={disabled} />
           <PermissionSheet access={state.access} tasks={state.tasks} send={send} disabled={disabled} grants />
           <section><h2>Project brief</h2>
             {state.brief && <><p>Approved revision {state.brief.revision}</p><pre>{state.brief.text}</pre></>}
@@ -92,7 +94,7 @@ export function Project({ state, api, send, disabled, connectionError }: { state
         </> : <><h1>Task not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
       </main>
       <ConversationSidebar open={open} label="Project Manager" sizing={sizing} close={() => { toggle.current?.focus(); setOpen(false); }}>
-        <ProjectManagerDrawer open={open} messages={state.messages}
+        <ProjectManagerDrawer open={open} messages={state.messages} registry={state.capabilities}
           context={run?.run ? { kind: 'run', id: run.run.id, agent: agent?.role } : task ? { kind: 'task', id: task.id } : undefined}
           contextLabel={agent && run ? `${run.route.repo} workflow · ${agent.role} conversation` : task ? `Task #${task.number} · ${task.title}` : undefined}
           send={send} disabled={disabled || !state.enrolled} go={go} />

@@ -39,7 +39,7 @@ async function json(req: IncomingMessage): Promise<unknown> {
   req.setEncoding('utf8');
   for await (const chunk of req) {
     body += chunk;
-    if (body.length > 8192) throw new TypeError('Request too large');
+    if (body.length > 48 * 1024) throw new TypeError('Request too large');
   }
   return JSON.parse(body);
 }
@@ -180,6 +180,7 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (input?.action === 'stop') { await manager.stopPreview(reviewPreview[1]); return send(res, 200, null); }
         throw new TypeError('Invalid preview action');
       }
+      if (manager && path === '/api/v1/capabilities/import' && req.method === 'POST') return send(res, 200, await manager.previewCapability(await json(req)));
       if (manager && path === '/api/v1/actions' && req.method === 'POST') {
         const raw = await json(req) as { requestId?: unknown; kind?: unknown; input?: Record<string, unknown> } | null;
         if (typeof raw?.requestId !== 'string') throw new TypeError('Request ID required');
@@ -225,6 +226,20 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'access.revoke' && typeof input?.id === 'string') {
           await manager.revokeAccess(input.id);
           return send(res, 202, null);
+        }
+        if (kind === 'capability.create' && input) return send(res, 202, await manager.createCapability(input, requestId));
+        if (kind === 'capability.copy' && typeof input?.source === 'string' && typeof input.name === 'string') {
+          return send(res, 202, await manager.copyCapability(input.source, input.name, requestId));
+        }
+        if (kind === 'capability.resolve' && typeof input?.id === 'string' && (input.choice === 'approve' || input.choice === 'reject')) {
+          return send(res, 202, await manager.approveCapability({ id: input.id, choice: input.choice }, requestId));
+        }
+        if (kind === 'capability.assign' && typeof input?.workflow === 'string' && isAgentRole(input.role) && (typeof input.agent === 'string' || input.agent === null)) {
+          return send(res, 202, await manager.assignRole({ workflow: input.workflow, role: input.role, agent: input.agent }, requestId));
+        }
+        if (kind === 'route.specialist' && typeof input?.id === 'string' && isAgentRole(input.role) && (typeof input.agent === 'string' || input.agent === null) &&
+          (input.expectedRevision === undefined || Number.isSafeInteger(input.expectedRevision))) {
+          return send(res, 202, await manager.specialise(input.id, input.role, input.agent, input.expectedRevision as number | undefined, requestId));
         }
         if (kind === 'brief.approve' && typeof input?.draft === 'string' && input.draft.length <= 5000) {
           return send(res, 202, await manager.approveDraft(requestId, input.draft));

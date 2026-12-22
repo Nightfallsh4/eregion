@@ -14,6 +14,27 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
   const report = (phase: string, data: Record<string, unknown> = {}) => [{ type: 'text' as const,
     text: `\u0060\u0060\u0060json\n${JSON.stringify({ phase, iteration: 1, summary: `Fixture ${phase} checked the configured label.`, artifacts: [], decisions: [], ...data })}\n\u0060\u0060\u0060` }];
   const artifact = (path: string, action = 'created') => ({ path, description: 'Fixture evidence', action });
+  const custom = /ESF custom phase ([a-z-]+), repair round (\d+)/.exec(task);
+  if (custom) {
+    const [, id, round] = custom;
+    const projectProbe = /ESF custom tool (http:\/\/127\.0\.0\.1:\d+\/probe)/.exec(task);
+    if (id === 'fix' && round === '0' && projectProbe) {
+      const tool = 'esf_project_status_probe_v1';
+      if (!turns.length) return [{ type: 'toolCall', id: 'fixture-scope-refused', name: tool,
+        arguments: { url: 'http://127.0.0.1:1/outside', reason: 'Verify the tool enforces its declared scope' } }];
+      if (!turns[0].isError) throw new Error('Out-of-scope fixture tool call was not refused');
+      if (turns.length === 1) return [{ type: 'toolCall', id: 'fixture-custom-grant', name: tool,
+        arguments: { url: projectProbe[1], reason: 'Read the local fixture response' } }];
+      if (!JSON.stringify(turns[1].content).includes('status-probe-ok')) throw new Error('The permitted fixture call did not return the endpoint response');
+    }
+    if (id === 'fix' && round === '0' && !task.includes('Initial inspection: the label is still Ready.')) throw new Error('Missing advisory findings in the writer handoff');
+    if (id === 'fix' && !turns.some((turn) => turn.toolName === 'write')) return [write('status.txt', round === '0' ? 'Needs repair\n' : 'Available\n')];
+    if (id !== 'fix' && !turns.length) return [{ type: 'toolCall', id: 'fixture-custom-read', name: 'read', arguments: { path: 'status.txt' } }];
+    const read = JSON.stringify(turns[0]?.content);
+    const change = id === 'review-b' && read?.includes('Ready') || id === 'verify' && !read?.includes('Available');
+    const findings = change ? [{ requirement: criterion, detail: id === 'review-b' ? 'Initial inspection: the label is still Ready.' : 'The label is not Available.' }] : [];
+    return [{ type: 'text', text: JSON.stringify({ outcome: change ? 'changes_requested' : 'pass', evidence: `Fixture ${id} round ${round}: ${id === 'fix' ? 'updated the label' : 'inspected status.txt'}`, findings }) }];
+  }
   if (workflow !== 'b' && task.includes('Create an isolated, reviewable static UI mockup')) {
     const path = '/workspace/acache/esf-design/index.html';
     return turns.length ? report('design', { artifacts: [artifact(path)] }) : [write(path, '<main><p>Available</p></main>')];
@@ -68,6 +89,7 @@ export function fixtureProvider(workflow: BuiltInWorkflow = 'b'): DemoModel {
     async complete(context, signal) {
       const last = context.messages.findLast((message) => message.role === 'user');
       if (last?.role === 'user' && JSON.stringify(last.content).includes('Task: Review build iteration')) await wait(700, undefined, { signal });
+      if (last?.role === 'user' && JSON.stringify(last.content).includes('ESF custom phase fix, repair round 0')) await wait(750, undefined, { signal });
       const content = scripted(context, workflow);
       return {
         role: 'assistant', api: 'esf-unix', provider: 'esf', model: 'fixture', timestamp: Date.now(),

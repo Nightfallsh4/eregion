@@ -1,5 +1,25 @@
 # Eregion Software Factory — pilot runbook
 
+## Phase 5: project capabilities and custom sequences
+
+Build and enrol a disposable project using the `/esf-setup` steps below. Keep **Review first** on so the routing row can accept a one-run specialist before launch. Use a second ESF instance if you want to verify that capabilities, role defaults and access grants are independent.
+
+1. In **Settings → Agents and skills**, create Markdown guidance or place a Markdown file under `<project>/.esf/imports/` and choose **Preview local import**. A folder import reads its `SKILL.md` or `AGENT.md` only. Check the preview, then import those exact contents. Links, paths outside the import directory, Git URLs, executable extensions and automatic dependency installation are not supported. **Copy to this project** makes a new definition, not a replacement for the global agent. Attach an enabled skill to a project agent as a dependency to include its guidance at launch.
+2. Ask Project Manager chat to propose a tool (for example, a Builder-only `GET` against the exact origin of a local status endpoint). Inspect the declared interface in chat or **Settings → Project tools** and enable it from either place. Attach the enabled tool to a Builder specialist as a dependency. The registered interface refuses a different role, origin or HTTP method, and an in-scope call still needs a separate permission grant. No executable code is loaded from a proposal.
+3. Ask the Project Manager to propose a custom workflow. For example: “Propose a `status-sequence` workflow with two independent read-only phases (`review-a`, `review-b`) to inspect the label and file format; join them in a `fix` writer; then run a read-only `verify` phase. Allow one repair round from `verify` back to `fix`, then repeat `verify`.” Enable it in chat or Settings after checking the phase graph. Ask the PM to use that workflow for a small repo change with a clear acceptance criterion.
+4. Set project defaults in **Settings → Workflows and roles**, or use **Choose a one-run specialist** on the task's routing row. Approve and open the run. The run shows pinned specialists, the workflow revision, the parallel inputs to the writer, linked handoffs, and each repair round. Findings from read-only inspections upstream of a writer are handed to that writer without spending a repair round. Set `gate: true` on an upstream read phase only when its findings must stop the run. Keep reusable phase instructions focused on what each phase does; the routing assignment supplies the actual edit and acceptance criteria. Only the designated verification suffix can request a bounded return to the repair writer. If it still reports unmet requirements at the limit, inspect the findings in the task and Project Manager chat; no new round is started automatically.
+5. Approve the pinned required checks when prompted. Inspect the exact resulting revision and confirm the task is only Done after the usual Project Manager review and local landing. The target should stay unchanged when you reject the checks. Revisions and role defaults are pinned for the run; safe recovery preserves completed phase results and does not replay a writer or check with uncertain effects.
+
+```sh
+(cd apps/esf && bun run verify:phase 5)
+```
+
+When chat shows **Replying to**, sending an answer clears that same question from **Overview → Waiting for you**. To answer an earlier question, use **Reply to this question** on the message, or answer from Overview. To continue on a different topic, choose **Send a new message instead**.
+
+The automated browser pilot uses a deterministic model, real Pi workers, separately mounted read-only reviewer sandboxes, a local HTTP fixture, and local Git landing. It exercises the shared proposal decision, tool scope refusal and a separately approved request, parallel readers, bounded repair, Stop/Restart at the check checkpoint, and a second ESF with independent settings. `verify:phase 5` passed (85 Node tests, 10 browser tests); `bun run verify:workflow-regression` passed (77 tests).
+
+**Phase 5 sign-off: pending.** Custom phases use the Builder and Reviewer roles, report handoffs rather than interactive per-agent transcripts, and share one capacity slot for the whole workflow. The release checkpoint is a signed-in `/esf-setup` pilot on the operator's project and feedback on creation, assignment, and repair. Record the pilot commit/build, scenario, and feedback here before advancing to Phase 6.
+
 ## Phase 4: integrated app/API pilot
 
 Build with `bun install --frozen-lockfile` at the Eregion root and `(cd apps/esf && bun install --frozen-lockfile && bun run build)`. Use the Phase 2 `/esf-setup` and pairing steps below from a **disposable project containing separate app and API Git checkouts**. Enrol both on clean local `dev` or `main` targets. Use apps that can run directly from committed source with the sandbox's local executables; dependencies are not downloaded or copied from ignored host directories.
@@ -40,7 +60,7 @@ Default integration checks match text in raw HTTP GET responses. For stateful or
 bun run verify:workflow-regression
 ```
 
-The browser pilot uses a deterministic model but real Pi workflows, Git, Worktrunk, Bubblewrap and two HTTP services. It exercises an approved request to a local endpoint, a failed combined check that leaves both targets unchanged, a focused repair, live preview shutdown, two preview restarts, and local landing. The separate signed-in `/esf-setup` run on the operator's app/API project and operator feedback remain the sign-off checkpoint. Do not advance to Phase 5 before completing that pilot.
+The browser pilot uses a deterministic model but real Pi workflows, Git, Worktrunk, Bubblewrap and two HTTP services. It exercises an approved request to a local endpoint, a failed combined check that leaves both targets unchanged, a focused repair, live preview shutdown, two preview restarts, and local landing. The separate signed-in `/esf-setup` run on the operator's app/API project and operator feedback are the sign-off checkpoint. The operator confirmed Phase 4 sign-off before Phase 5 implementation began.
 
 ## Phase 3: independent multi-repo pilot
 

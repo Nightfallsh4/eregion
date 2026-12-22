@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
@@ -19,6 +19,10 @@ import { displayText, isAgentRole, openAgentSession } from './agent-session.js';
 import { openAccessPolicy } from './access-policy.js';
 import { mediatedConnect, mediatedHttp } from './network-mediator.js';
 import { runEnvCheck } from './env-provider.js';
+import { promisify } from 'node:util';
+import { initialSequence, nextPhases, phaseInputs, sequenceJournal, type PhaseResult } from './custom-sequence.js';
+import { permitsProjectTool, projectToolName, type ProjectTool } from '../project/capabilities.js';
+import type { CustomPhase } from '../project/workflow-schema.js';
 
 const [dir, bubblewrap, mode, selection, resumeNative] = process.argv.slice(2);
 const runtime = fileURLToPath(new URL('../../dist/worker', import.meta.url));
@@ -78,7 +82,7 @@ async function main() {
   async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string; phase?: string;
     role?: string; state?: string; next?: string; label?: string; durationMs?: number; failed?: boolean; missingIssues?: boolean; output?: string;
     systemPrompt?: string; tools?: Context['tools']; source?: string; summary?: string; entry?: string; text?: string;
-    method?: string; url?: string; reason?: string; keys?: string[]; accessMode?: string; check?: string; host?: string; port?: number }, signal: AbortSignal) {
+    name?: string; method?: string; url?: string; reason?: string; keys?: string[]; accessMode?: string; check?: string; host?: string; port?: number }, signal: AbortSignal) {
     if (request.kind === 'capabilities') return model.capabilities;
     if (request.kind === 'activity' && spec.project && /^[\w.-]{1,100}$/.test(request.nativeRunId ?? '') &&
       (!nativeRunId || request.nativeRunId === nativeRunId) && /^[a-z][a-z -]{0,48}$/.test(request.phase ?? '')) {
@@ -105,14 +109,19 @@ async function main() {
         return true;
       }
     }
-    if (['access-http', 'access-connect', 'access-env'].includes(request.kind ?? '') && policy && spec.access && spec.project &&
+    const registered = spec.project?.pins?.tools.filter((c) => (c.definition as ProjectTool).role === role) ?? [];
+    const projectTool = registered.find((c) => projectToolName(c) === request.name)?.definition as ProjectTool | undefined;
+    if (request.kind === 'access-project-tool' && (!projectTool || !permitsProjectTool(projectTool, role, request.method, request.url))) {
+      return { status: 'denied' };
+    }
+    if (['access-http', 'access-connect', 'access-env', 'access-project-tool'].includes(request.kind ?? '') && policy && spec.access && spec.project &&
       (role === 'builder' || role === 'tester') && !denied && !checkedCommit && !accessInFlight && ++accessCalls <= 32 &&
       typeof request.reason === 'string' && request.reason.trim() && request.reason.length <= 1000) {
       accessInFlight = true;
       try {
         const wait = AbortSignal.any([signal, deadline, AbortSignal.timeout(9 * 60_000)]);
         const scope = { task: spec.access.task, repo: spec.access.repo, requester: role, phase: 'workflow', reason: displayText(request.reason, 1000) };
-        const attempt = request.kind === 'access-http' && typeof request.url === 'string' && request.url.length <= 2048 &&
+        const attempt = (request.kind === 'access-http' || request.kind === 'access-project-tool') && typeof request.url === 'string' && request.url.length <= 2048 &&
           (request.method === 'GET' || request.method === 'HEAD')
           ? () => mediatedHttp(policy, scope, { url: request.url!, method: request.method as 'GET' | 'HEAD' }, wait)
           : request.kind === 'access-connect' && typeof request.host === 'string' && typeof request.port === 'number'
@@ -147,6 +156,7 @@ async function main() {
       const allow = ['read', 'write', 'edit', 'bash'];
       if (spec.project && (role === 'reviewer' || role === 'builder' || role === 'tester')) allow.push('esf_inspect_changes');
       if (policy && (role === 'builder' || role === 'tester')) allow.push('esf_http', 'esf_connect', 'esf_env_check');
+      allow.push(...registered.map(projectToolName));
       const tools = Array.isArray(request.tools) ? request.tools.filter((tool) => tool && allow.includes(tool.name)).slice(0, allow.length) : undefined;
       const systemPrompt = typeof request.systemPrompt === 'string' ? request.systemPrompt.slice(0, 30_000) : undefined;
       if (agents && isAgentRole(role) && systemPrompt && lastSystemPrompt.get(role) !== systemPrompt) {
@@ -249,6 +259,74 @@ async function main() {
   try {
     await new Promise<void>((resolve, reject) => server.once('error', reject).listen(endpoint, resolve));
     await status('build');
+    if (spec.project?.sequence) {
+      const project = spec.project;
+      const requirements = project.requirements ?? [project.request];
+      const journal = sequenceJournal(dir, initialSequence(id, project.sequence!, spec.workspace.base), requirements);
+      await journal.initialise();
+      const hold = new AbortController();
+      const stopCustom = () => { suspended = true; hold.abort(); };
+      const signal = AbortSignal.any([deadline, hold.signal]);
+      process.once('SIGTERM', stopCustom);
+      const spawnStep = async <T>(revision: string, round: number, phase?: CustomPhase, previous: PhaseResult[] = []): Promise<T> => {
+        const taskFile = join(brokerDir, `${round}-${phase?.id ?? 'quality'}.json`);
+        const check = !phase;
+        await writeFile(taskFile, JSON.stringify({ ...project, workflow: spec.workflow, revision, base: spec.workspace.base, round, phase, runEndsAt,
+          previous: previous.map(({ phase, round, evidence, findings }) => ({ phase, round, evidence, findings })) }), { flag: 'wx', mode: 0o600 });
+        const args = sandboxArgs(null, ['node', '/runtime/bin/esf/workflow.mjs', check ? '--custom-check' : '--custom-phase'], [
+          { host: spec.workspace.privateRepo, guest: '/workspace', readonly: phase?.mode === 'read' },
+          { host: runtime, guest: '/runtime', readonly: true },
+          { host: nodeModules, guest: '/runtime/node_modules', readonly: true },
+          { host: endpoint, guest: workerSocket, readonly: true },
+          { host: taskFile, guest: '/tmp/esf-task.json', readonly: true },
+        ]);
+        const { stdout } = await promisify(execFile)(bubblewrap, args, { encoding: 'utf8', env: trustedEnv(), maxBuffer: 64 * 1024, signal, killSignal: 'SIGKILL' });
+        return JSON.parse(stdout) as T;
+      };
+      try {
+        while (true) {
+          signal.throwIfAborted();
+          const state = await journal.snapshot();
+          if (state.blocked) { await status('blocked', state.blocked, true); return; }
+          if (state.pendingWrite) throw new Error('Cannot replay an uncertain custom writer');
+          if (state.complete) {
+            if (!await dispatch({ kind: 'before-check', nativeRunId: id }, signal)) throw new Error('Custom check was not approved');
+            await writeFile(join(dir, 'custom-check-started.json'), 'true', { flag: 'wx', mode: 0o600 });
+            const result = await spawnStep<{ commit: string; nativeChecks: RunObservation['nativeChecks'] }>(state.revision, state.round);
+            if (!result.nativeChecks) throw new Error('Missing check receipts');
+            const summary = state.results.filter((r) => r.outcome === 'pass').map((r) => `${r.phase} (round ${r.round}): ${r.evidence}`).join('\n');
+            const report = { ...result, kind: 'result', nativeRunId: id, handoff: { phase: 'review', summary, status: 'pass' } };
+            await dispatch(report, signal);
+            if (!checkedCommit || !nativeChecks) throw new Error('Custom result did not match the pinned quality profile');
+            await status('verified', undefined, true);
+            return;
+          }
+          const ready = nextPhases(state.definition, state);
+          if (!ready.length) throw new Error('No safe next phase');
+          const phases = state.definition.phases.filter((p) => ready.includes(p.id));
+          const settled = await Promise.allSettled(phases.map(async (phase) => {
+            if (phase.mode === 'write') await journal.beginWrite(phase.id);
+            const result = await spawnStep<PhaseResult>(state.revision, state.round, phase, phaseInputs(state, phase.id));
+            const findings = Array.isArray(result.findings) ? result.findings.map((f) => ({ requirement: f.requirement,
+              detail: typeof f.detail === 'string' ? displayText(f.detail, 600) : f.detail })) : result.findings;
+            await journal.recordPhaseResult(id, { phase: phase.id, round: state.round, revision: result.revision, outcome: result.outcome,
+              evidence: typeof result.evidence === 'string' ? displayText(result.evidence, 1200) : result.evidence, findings, handoffs: [] });
+          }));
+          const rejected = settled.find((entry) => entry.status === 'rejected');
+          if (rejected) throw rejected.reason;
+        }
+      } catch (error) {
+        if (suspended && approvalEndsAt && !permitted && !denied) await status('waiting-for-check', undefined, true);
+        else if (denied) await status('rejected', 'The required checks were denied and did not run.', true);
+        else {
+          const state = await journal.snapshot();
+          failed = state.pendingWrite ? 'An incomplete custom writer was not replayed; inspect the retained workspace.'
+            : approvalEndsAt ? 'Custom required checks did not complete with passing receipts.' : 'A custom phase did not report valid evidence; completed handoffs were preserved.';
+          throw error;
+        }
+      } finally { process.removeListener('SIGTERM', stopCustom); }
+      return;
+    }
     const taskInput = join(brokerDir, 'task.json');
     if (spec.project) await writeFile(taskInput, JSON.stringify({ ...spec.project, workflow: spec.workflow, resumeNative, runEndsAt }), { flag: 'wx', mode: 0o600 });
     const args = sandboxArgs(spec.workspace.privateRepo, ['node', '/runtime/bin/esf/workflow.mjs'], [

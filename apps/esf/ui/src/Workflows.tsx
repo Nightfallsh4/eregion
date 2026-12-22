@@ -1,4 +1,5 @@
 import type { ProjectTask } from '../../src/tasks/manager.js';
+import { workflowLabel } from './CapabilitySettings.js';
 import { taskRows, taskLink } from './ApprovalQueue.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
 
@@ -13,7 +14,7 @@ export function Workflows({ tasks, evidence, go, send, disabled }: { tasks: Proj
         const path = row.run && `/runs/${row.run.id}`;
         return <tr key={row.id}>
           <td><a href={taskLink(row)} onClick={(event) => go(event, taskLink(row))}>#{row.number} · {row.title}</a></td>
-          <td><code>{row.route.repo} /{row.route.workflow}</code></td>
+          <td><code>{row.route.repo} {workflowLabel(row.route)}</code></td>
           <td>{row.run?.phase ?? row.queueReason ?? 'Waiting for capacity'}</td>
           <td>{path ? <a href={path} onClick={(event) => go(event, path)}>Open run</a>
             : <button className="secondary" disabled={disabled} onClick={() => void send('queue.prioritize', { id: row.id })}>Move to front</button>}</td>

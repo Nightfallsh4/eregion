@@ -2,6 +2,7 @@ import type { ProjectTask } from '../../src/tasks/manager.js';
 import { taskLink } from './ApprovalQueue.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
 import { LandingEvidence, RunEvidence, taskStatus } from './TaskPage.js';
+import { workflowLabel } from './CapabilitySettings.js';
 import { AgentConversation, agentStatus } from './AgentConversation.js';
 
 export function RunPage({ row, go, send, disabled, agentId, earlier }: { row: ProjectTask; go: Go; send: SendAction; disabled: boolean; agentId?: string; earlier?: boolean }) {
@@ -12,7 +13,7 @@ export function RunPage({ row, go, send, disabled, agentId, earlier }: { row: Pr
     'Build', ...(row.route.workflow.endsWith('t') ? ['Test'] : row.route.workflow.endsWith('r') ? ['Review'] : []), 'Required checks'];
   return <article>
     <p className="eyebrow">WORKFLOW / <a href={parent} onClick={(event) => go(event, parent)}>Task #{row.number} · {row.title}</a></p>
-    <h1>{row.route.repo} /{row.route.workflow}</h1>
+    <h1>{row.route.repo} {workflowLabel(row.route)}</h1>
     <p role="status">{earlier ? 'Earlier run' : row.status === 'done' ? 'Landed' : taskStatus[row.status]}</p>
     {row.blocker && <p className="error">{row.blocker}</p>}
     {agentId ? <>
@@ -24,7 +25,7 @@ export function RunPage({ row, go, send, disabled, agentId, earlier }: { row: Pr
       </section> : <p>This agent conversation is not available.</p>}
     </> : <>
       <section><h2>Happening now</h2><p>{row.run?.phase} {row.run?.activity ? `· ${row.run.activity.phase}` : ''}</p>
-        <p>Workflow stages: {phaseList.join(' → ')}</p>
+        {!row.route.customWorkflow && <p>Workflow stages: {phaseList.join(' → ')}</p>}
         {!!row.run?.completedPhases.length && <details><summary>Completed checkpoints</summary><ul>{row.run.completedPhases.map((stage) => <li key={stage}><code>{stage}</code></li>)}</ul></details>}
         <RunEvidence task={row} send={send} disabled={disabled || !!earlier} />
       </section>

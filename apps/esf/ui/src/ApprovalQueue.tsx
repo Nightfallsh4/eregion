@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ProjectMessage, ProjectSnapshot, ProjectTask } from '../../src/tasks/manager.js';
+import { workflowLabel } from './CapabilitySettings.js';
 import type { Go, SendAction } from './ProjectManagerDrawer.js';
 
 import type { SetupProposal } from '../../src/bootstrap/onboard-repo.js';
@@ -153,7 +154,7 @@ export function ApprovalQueue({ state, go, send, api, disabled }: { state: Proje
       const runPath = kind !== 'route' && row.run && `/runs/${row.run.id}`;
       return <div className="task-row" key={row.id}>
         <div><a href={taskLink(row)} onClick={(event) => go(event, taskLink(row))}>#{row.number} · {row.title}</a>
-          <p><code>{row.route.repo} /{row.route.workflow}</code> → <code>{row.route.target}</code> · {kind === 'route' ? row.route.reason : `${labels[kind]} approval`}</p>
+          <p><code>{row.route.repo} {workflowLabel(row.route)}</code> → <code>{row.route.target}</code> · {kind === 'route' ? row.route.reason : `${labels[kind]} approval`}</p>
           {kind === 'route' ? <RouteApproval row={row} send={send} disabled={disabled} /> : <>
             <WorkflowApproval row={row} send={send} disabled={disabled} />
             {runPath && <a href={runPath} onClick={(event) => go(event, runPath)}>Open run details</a>}
