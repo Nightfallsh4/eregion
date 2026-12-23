@@ -6,8 +6,8 @@ import type { CapabilityRegistry } from '../../src/project/capabilities.js';
 export type SendAction = (kind: string, input?: unknown) => Promise<boolean>;
 export type Go = (event: MouseEvent<HTMLAnchorElement>, path: string) => void;
 
-export function ProjectManagerDrawer({ open, messages, questions, generation, context, contextLabel, send, disabled, go, registry }: {
-  open: boolean; messages: ProjectMessage[]; questions: ProjectMessage[]; generation: number; context?: ResourceRef; contextLabel?: string;
+export function ProjectManagerDrawer({ open, messages, questions, generation, responding, context, contextLabel, send, disabled, go, registry }: {
+  open: boolean; messages: ProjectMessage[]; questions: ProjectMessage[]; generation: number; responding: boolean; context?: ResourceRef; contextLabel?: string;
   send: SendAction; disabled: boolean; go: Go; registry?: CapabilityRegistry;
 }) {
   const [draft, setDraft] = useState('');
@@ -24,6 +24,9 @@ export function ProjectManagerDrawer({ open, messages, questions, generation, co
     if (disabled || !window.confirm('Clear the Project Manager conversation for all tabs? Tasks, approvals, and pending questions will remain.')) return;
     if (await send('chat.clear', { expectedGeneration: generation })) setDraft('');
   }
+  async function interrupt() {
+    if (!disabled && responding) await send('chat.interrupt', { expectedGeneration: generation });
+  }
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (draft === '/clear') { await clear(); return; }
@@ -34,14 +37,15 @@ export function ProjectManagerDrawer({ open, messages, questions, generation, co
   }
   const history = useRef<HTMLOListElement>(null);
   const [following, setFollowing] = useState(true);
-  const lastId = messages.at(-1)?.id;
+  const last = messages.at(-1);
   useLayoutEffect(() => {
     const list = history.current;
     if (open && following && list) list.scrollTop = list.scrollHeight;
-  }, [open, following, lastId, generation]);
+  }, [open, following, last?.id, last?.text, generation]);
   return <div className="conversation-pane">
     <div className="actions conversation-history-tools">
       <button className="secondary" disabled={disabled || !messages.length} onClick={() => void clear()}>Clear conversation</button>
+      {responding && <button className="secondary" disabled={disabled} onClick={() => void interrupt()}>Interrupt</button>}
     </div>
     {preservedQuestions.map(({ id, text }) => <p className="conversation-hint" key={id}>
       Pending question: {text} <button type="button" className="secondary" disabled={disabled} onClick={() => { setSelectedQuestion(id); composer.current?.focus(); }}>Reply to this question</button>

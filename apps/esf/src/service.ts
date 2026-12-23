@@ -194,6 +194,10 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
           if (typeof input?.expectedGeneration !== 'number') throw new TypeError('Conversation generation required');
           return send(res, 202, await manager.clearChat(requestId, input.expectedGeneration));
         }
+        if (kind === 'chat.interrupt') {
+          if (typeof input?.expectedGeneration !== 'number') throw new TypeError('Conversation generation required');
+          return send(res, 202, await manager.interruptChat(requestId, input.expectedGeneration));
+        }
         const action = parseAction(raw);
         if (action?.kind === 'chat.submit') {
           const context = input?.context;

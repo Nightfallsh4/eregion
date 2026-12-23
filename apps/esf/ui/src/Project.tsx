@@ -193,7 +193,7 @@ export function Project({ state, api, send: sendAction, disabled, connectionErro
           </> : <><h1>Resource not found</h1><a href="/" onClick={(event) => go(event, '/')}>Back to Overview</a></>}
       </main>
       <ConversationSidebar open={open} label="Project Manager" sizing={sizing} close={closeDrawer}>
-        <ProjectManagerDrawer open={open} messages={state.conversation ?? state.messages} questions={state.questions ?? []} generation={state.generation ?? 0} registry={state.capabilities}
+        <ProjectManagerDrawer open={open} messages={state.conversation ?? state.messages} questions={state.questions ?? []} generation={state.generation ?? 0} responding={state.responding === true} registry={state.capabilities}
           context={run?.run ? { kind: 'run', id: run.run.id, agent: agent?.role } : task ? { kind: 'task', id: task.id } : undefined}
           contextLabel={run ? `${run.route.repo} workflow${agent ? ` · ${agent.role} conversation` : ''} · Task #${run.number}` : task ? `Task #${task.number} · ${task.title}` : undefined}
           send={send} disabled={disabled || !state.enrolled} go={go} />

@@ -68,7 +68,7 @@ export type ProjectTask = {
   run?: RunObservation & { briefRevision: number; completedPhases: string[]; workspaceStatus?: 'present' | 'retained' | 'missing' | 'removed'; files?: string[]; evidence?: RequirementEvidence[]; specialists?: Partial<Record<AgentRole, string>> };
 };
 export type ProjectSnapshot = {
-  cursor: number; generation?: number; messages: ProjectMessage[]; conversation?: ProjectMessage[]; questions?: ProjectMessage[]; tasks: ProjectTask[]; brief?: BriefRevision; briefDraft?: string; enrolled?: RepoEnrollment;
+  cursor: number; generation?: number; responding?: boolean; messages: ProjectMessage[]; conversation?: ProjectMessage[]; questions?: ProjectMessage[]; tasks: ProjectTask[]; brief?: BriefRevision; briefDraft?: string; enrolled?: RepoEnrollment;
   appearance?: Appearance; pendingSince?: Record<string, number>; pendingSetupId?: string;
   enrollments?: RepoEnrollment[]; limit?: number; routingMode?: RoutingMode; access?: AccessSnapshot; capabilities?: CapabilityRegistry; globalCapabilities?: Capability[];
 };
@@ -78,7 +78,7 @@ export type ManagerOutcome = { kind: 'clarify' | 'reply' | 'unsupported'; reply:
   | { kind: 'task' | 'extend'; title: string; instruction: string; assignments: ProposedAssignment[]; integrationRequired: boolean; scenario?: Scenario };
 export type ManagerTurn = (input: { message: ProjectMessage; history: ProjectMessage[]; task?: ProjectTask; repo: RepoEnrollment;
   repos: RepoEnrollment[]; brief?: BriefRevision; capabilities?: Pick<Capability, 'id' | 'kind' | 'name' | 'version' | 'status'>[];
-  generation?: number; signal?: AbortSignal; executeTool?: PmToolExecutor }) => Promise<ManagerOutcome>;
+  generation?: number; signal?: AbortSignal; executeTool?: PmToolExecutor; onTextDelta?: (text: string) => Promise<void> }) => Promise<ManagerOutcome>;
 
 type State = ProjectSnapshot & {
   briefScope?: string[]; briefDraftScope?: string[];
@@ -127,11 +127,23 @@ export function modelManagerTurn(root: string, model = '', loadModel: typeof ope
       // Use one UTF-8 byte per estimated token plus framing overhead. This is a
       // conservative budget guard, not measured provider usage.
       if (estimate(request) > availableInput) break;
-      const response = await engine.complete({ ...request, messages: [...request.messages] }, signal);
+      let streamed = '';
+      const response = engine.stream
+        ? await engine.stream({ ...request, messages: [...request.messages] }, signal, async (event) => {
+          if (event.type !== 'text_delta') return;
+          streamed += event.delta;
+          await input.onTextDelta?.(streamed);
+        })
+        : await engine.complete({ ...request, messages: [...request.messages] }, signal);
       signal.throwIfAborted();
       const calls = response.content.filter((part) => part.type === 'toolCall');
       if (response.stopReason === 'length' || response.stopReason === 'error' || response.stopReason === 'aborted') break;
-      if (!calls.length) { text = response.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join(''); break; }
+      if (!calls.length) {
+        text = response.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('');
+        await input.onTextDelta?.(text);
+        break;
+      }
+      if (streamed) await input.onTextDelta?.('');
       if (round === 5 || ordinal + calls.length > 12 || estimate(request) + estimate(response) + 512 * calls.length > availableInput ||
         new Set(calls.map(({ id }) => id)).size !== calls.length || calls.some((call) => call.argumentsError || !call.arguments || Array.isArray(call.arguments) || typeof call.arguments !== 'object')) break;
       request.messages.push(response);
@@ -232,7 +244,7 @@ function projectView(state: State): ProjectSnapshot {
   });
   const filtered = messages.filter(({ update }) => !update || selectConversationUpdate(update, appearance?.conversation ?? 'Focused'));
   const pendingSince = Object.fromEntries(Object.entries(state.notifications ?? {}).map(([key, { since }]) => [key, since]));
-  return copy({ cursor, generation: state.generation ?? 0, tasks, messages: messages.slice(-100), conversation: filtered.slice(-50), questions: Object.values(state.pmQuestions ?? {}).filter((message) => message.awaitingAnswer).map(({ initiating: _initiating, ...question }) => question), brief, briefDraft,
+  return copy({ cursor, generation: state.generation ?? 0, responding: state.turns.some((id) => !state.messages.find((message) => message.id === id)?.alert), tasks, messages: messages.slice(-100), conversation: filtered.slice(-50), questions: Object.values(state.pmQuestions ?? {}).filter((message) => message.awaitingAnswer).map(({ initiating: _initiating, ...question }) => question), brief, briefDraft,
     enrolled, enrollments, limit, routingMode, access, capabilities, appearance, pendingSince, pendingSetupId: state.pendingSetupId, globalCapabilities: listCapabilities(emptyRegistry(), 'global') });
 }
 
@@ -341,6 +353,7 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     });
   }
   let consecutiveOperatorTurns = 0;
+  let activeChatTurn: { id: string; generation: number; controller: AbortController } | undefined;
   async function processMessage() {
     const state = await get();
     const operator = state.turns.find((key) => !state.messages.find((item) => item.id === key)?.alert);
@@ -360,6 +373,8 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
     const available = revision ? repositories.filter((row) => row.path === task?.route.repo) : repositories;
     const requestedWorkflow = revision && available.length ? requestedBuiltInWorkflow(message.text) : undefined;
     let outcome: ManagerOutcome;
+    let streamingReply: string | undefined;
+    let interrupted = false;
     const saved = revision ? undefined : explicitBrief(message.text);
     if (requestedWorkflow) outcome = { kind: 'reply', reply: `Operator requested /${requestedWorkflow}.` };
     else if (saved) outcome = { kind: 'reply', reply: `Saved to the project brief for future launches: ${saved}` };
@@ -371,22 +386,48 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         : { ...message, text: operatorText };
       if (!available.length) throw new Error('Assignment repository unavailable');
       const capabilities = (state.capabilities?.entries ?? []).map(({ id, kind, name, version, status }) => ({ id, kind, name, version, status }));
-      outcome = await turn({ message: prompt, history: [], task: options.turn ? task : undefined,
-        repo: available[0], repos: available, brief: state.brief, capabilities, generation: state.generation ?? 0,
-        executeTool: async (name, args, ordinal) => actionTools.some((tool) => tool.name === name) ? commitAction(name, args, ordinal) : toolReceipt(state, message, name, ordinal, async () => {
-          const latest = await get();
-          return readManagerTool({ tasks: revision ? latest.tasks.filter((row) => row.id === revision.assignmentId) : latest.tasks,
-            messages: latest.messages, turns: latest.turns.filter((key) => key !== id), capabilities: latest.capabilities?.entries }, name, args);
-        }) });
+      const liveReply = randomUUID();
+      const controller = new AbortController();
+      const generation = state.generation ?? 0;
+      streamingReply = liveReply;
+      activeChatTurn = { id, generation, controller };
+      try {
+        outcome = await turn({ message: prompt, history: [], task: options.turn ? task : undefined,
+          repo: available[0], repos: available, brief: state.brief, capabilities, generation, signal: controller.signal,
+          onTextDelta: async (text) => {
+          await mutate((current) => {
+            if (!current.turns.includes(id) || (current.generation ?? 0) !== (state.generation ?? 0)) return;
+            const index = current.messages.findIndex((item) => item.id === liveReply);
+            if (!text) {
+              if (index >= 0) { current.messages.splice(index, 1); current.cursor++; }
+              return;
+            }
+            const replyText = clip(text, 2000);
+            if (index >= 0) current.messages[index].text = replyText;
+            else current.messages.push({ id: liveReply, role: 'manager', text: replyText, ...(context ? { context } : {}) });
+            current.cursor++;
+          });
+        },
+          executeTool: async (name, args, ordinal) => actionTools.some((tool) => tool.name === name) ? commitAction(name, args, ordinal) : toolReceipt(state, message, name, ordinal, async () => {
+            const latest = await get();
+            return readManagerTool({ tasks: revision ? latest.tasks.filter((row) => row.id === revision.assignmentId) : latest.tasks,
+              messages: latest.messages, turns: latest.turns.filter((key) => key !== id), capabilities: latest.capabilities?.entries }, name, args);
+          }) });
+      } finally {
+        interrupted = controller.signal.aborted;
+        if (activeChatTurn?.controller === controller) activeChatTurn = undefined;
+      }
     } catch {
       const latest = await get();
       const committed = latest.messages.some(({ tool }) => tool?.turnId === id && tool.state === 'succeeded' && actionTools.some(({ name }) => name === tool.tool));
-      outcome = { kind: 'reply', reply: committed
+      outcome = { kind: 'reply', reply: interrupted ? 'The Project Manager response was interrupted.' : committed
         ? 'An action was recorded before the Project Manager lost its model connection. Check the tool receipt before sending another request.'
         : 'The Project Manager could not process that message. Check Pi’s selected model and sign-in, then send it again.' };
     }
     await mutate((current) => {
       if (!current.turns.includes(id) || !current.enrolled || (current.generation ?? 0) !== (state.generation ?? 0)) return;
+      const streaming = current.messages.findIndex((item) => item.id === streamingReply);
+      if (streaming >= 0 && !interrupted) current.messages.splice(streaming, 1);
       current.turns = current.turns.filter((key) => key !== id);
       applyOutcome(current, outcome);
     });
@@ -1478,6 +1519,23 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
         for (const review of Object.values(doc.pmReviews ?? {})) if (!review.verdict && reviewEligible(doc, review)) postReview(doc, review);
       }, true);
       if (activeReviewTurn && activeReviewTurn.generation < (receipt.generation ?? 0)) activeReviewTurn.controller.abort();
+      return receipt;
+    },
+    async interruptChat(requestId: string, expectedGeneration: number) {
+      if (!requestKey.test(requestId)) throw new TypeError('Invalid request ID');
+      if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) throw new TypeError('Invalid conversation generation');
+      const active = activeChatTurn;
+      if (active && active.generation !== expectedGeneration) throw new ActionConflict('Conversation changed. Refresh now and try again.');
+      const receipt = await admit(requestId, { kind: 'chat.interrupt', expectedGeneration, turnId: active?.id ?? null }, (doc) => {
+        if ((doc.generation ?? 0) !== expectedGeneration || active && activeChatTurn !== active) throw new ActionConflict('The Project Manager response already finished.');
+        const turnId = active?.id ?? doc.turns.find((id) => !doc.messages.find((message) => message.id === id)?.alert);
+        if (!turnId || !doc.turns.includes(turnId)) throw new ActionConflict('The Project Manager is not responding to this conversation.');
+        if (!active) {
+          doc.turns = doc.turns.filter((id) => id !== turnId);
+          reply(doc, 'The Project Manager response was interrupted.', doc.messages.find((message) => message.id === turnId)?.context);
+        }
+      });
+      active?.controller.abort(new Error('Project Manager response interrupted by operator.'));
       return receipt;
     },
     submitChat(input: ProjectChat) {

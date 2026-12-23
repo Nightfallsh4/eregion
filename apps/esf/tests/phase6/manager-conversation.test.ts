@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import type { AssistantMessage, Context, ToolCall } from '@earendil-works/pi-ai';
+import type { AssistantMessage, AssistantMessageEvent, Context, ToolCall } from '@earendil-works/pi-ai';
 import { fixtureGit as git } from '../../src/bootstrap/fixture.js';
 import { enrolRepo, proposeRepoSetup } from '../../src/bootstrap/onboard-repo.js';
 import { startProjectManager, type ProjectSnapshot } from '../../src/tasks/manager.js';
@@ -15,7 +15,8 @@ const respond = (...content: AssistantMessage['content']) => ({ content, stopRea
 const text = (value: string) => respond({ type: 'text', text: value });
 const call = (name: string, args: ToolCall['arguments']) => respond({ type: 'toolCall', id: name, name, arguments: args });
 const last = (context: Context) => context.messages.at(-1);
-async function setup(t: TestContext, complete: (context: Context) => Promise<AssistantMessage> | AssistantMessage) {
+async function setup(t: TestContext, complete: (context: Context) => Promise<AssistantMessage> | AssistantMessage,
+  stream?: (context: Context, signal: AbortSignal, onEvent: (event: AssistantMessageEvent) => Promise<void>) => Promise<AssistantMessage>) {
   const temp = await mkdtemp(join(tmpdir(), 'esf-pm-conversation-'));
   const root = join(temp, 'project'); const state = join(temp, 'state');
   await mkdir(join(root, '.pi'), { recursive: true }); await mkdir(state, { mode: 0o700 });
@@ -25,7 +26,7 @@ async function setup(t: TestContext, complete: (context: Context) => Promise<Ass
   await git(root, 'add', '.'); await git(root, 'commit', '-m', 'Initial project');
   const proposal = await proposeRepoSetup({ root, state, path: '.', target: 'dev' });
   await enrolRepo({ root, state, proposalId: proposal.id });
-  const config = { root, state, testProvider: true, loadModel: async () => ({ capabilities: enabled, complete: async (ctx: Context) => complete(ctx) }) };
+  const config = { root, state, testProvider: true, loadModel: async () => ({ capabilities: enabled, complete: async (ctx: Context) => complete(ctx), ...(stream ? { stream } : {}) }) };
   let manager = await startProjectManager(config);
   t.after(async () => { await manager.close(); await rm(temp, { recursive: true, force: true }); });
   return { root, get manager() { return manager; }, async reopen() { await manager.close(); manager = await startProjectManager(config); } };
@@ -48,6 +49,48 @@ test('plain_reply_cannot_create_work_or_a_question', async (t) => {
   assert.equal(view.tasks.length, 0);
   assert.equal(view.questions?.length, 0);
   assert.match(view.messages.at(-1)!.text, /Status label/);
+});
+
+test('provider_text_is_visible_before_the_project_manager_turn_finishes', async (t) => {
+  let release!: () => void;
+  const finished = new Promise<void>((resolve) => { release = resolve; });
+  const app = await setup(t, () => text('The non-streaming path was used.'), async (_context, _signal, onEvent) => {
+    await onEvent({ type: 'text_delta', contentIndex: 0, delta: 'Streaming reply', partial: {} } as AssistantMessageEvent);
+    await finished;
+    return text('Streaming reply.');
+  });
+  try {
+    await app.manager.submitChat({ requestId: 'streaming-reply', text: 'Reply in plain text' });
+    const partial = await until(app.manager, (doc) => doc.messages.some((row) => row.text === 'Streaming reply'), 300);
+    assert.equal(partial.messages.at(-1)?.text, 'Streaming reply');
+    release();
+    await until(app.manager, (doc) => doc.messages.some((row) => row.text === 'Streaming reply.'));
+  } finally { release(); }
+});
+
+test('interrupt_stops_an_active_project_manager_reply_and_keeps_the_partial_conversation', async (t) => {
+  let started!: () => void;
+  const active = new Promise<void>((resolve) => { started = resolve; });
+  const app = await setup(t, () => text('The non-streaming path was used.'), async (_context, signal, onEvent) => {
+    await onEvent({ type: 'text_delta', contentIndex: 0, delta: 'Partial reply', partial: {} } as AssistantMessageEvent);
+    started();
+    await new Promise<never>((_resolve, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+    throw new Error('Interrupted stream resumed unexpectedly.');
+  });
+  const interrupt = (app.manager as unknown as { interruptChat?: (requestId: string, expectedGeneration: number) => Promise<unknown> }).interruptChat;
+  assert.equal(typeof interrupt, 'function');
+  if (typeof interrupt !== 'function') return;
+  await app.manager.submitChat({ requestId: 'interruptible', text: 'Take a long time to answer' });
+  await active;
+  await until(app.manager, (doc) => (doc as ProjectSnapshot & { responding?: boolean }).responding === true);
+  await interrupt.call(app.manager, 'interrupt', 0);
+  const view = await until(app.manager, (doc) => (doc as ProjectSnapshot & { responding?: boolean }).responding === false &&
+    doc.messages.some((row) => row.text === 'The Project Manager response was interrupted.'));
+  assert.equal(view.messages.some((row) => row.text === 'Partial reply'), true);
+  assert.equal(view.messages.some((row) => row.text === 'The Project Manager response was interrupted.'), true);
 });
 
 test('tool_receipts_visible_in_quiet_mode and failed_tool_has_visible_receipt', async (t) => {
