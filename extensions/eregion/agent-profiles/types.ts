@@ -1,3 +1,5 @@
+import { bundledSkillNames } from "../resources.js";
+
 export const AGENT_PROFILES_VERSION = 1 as const;
 
 export type ProfileScope = "global" | "project";
@@ -63,8 +65,8 @@ export const ROLE_PROFILE_NAMES: Record<
 export const BUNDLED_AGENT_PROFILES: Record<string, AgentProfile> = {
 	general: {
 		description:
-			"General-purpose Eregion assistant with shared capabilities only.",
-		skills: [],
+			"General-purpose Eregion assistant with the full bundled skill catalogue.",
+		skills: bundledSkillNames(),
 		mcps: [],
 	},
 	orchestrator: {
@@ -123,7 +125,7 @@ export const BUNDLED_AGENT_PROFILES: Record<string, AgentProfile> = {
 	},
 	designer: {
 		description: "Designs and iterates user-facing interface proposals.",
-		skills: ["frontend-design"],
+		skills: ["impeccable", "unslop"],
 		mcps: [],
 	},
 };

@@ -7,9 +7,11 @@ import { test } from "node:test";
 const { default: registerAgentProfiles } = await import(
 	"../extensions/eregion/agent-profiles/index.ts"
 );
-const { missingPackageExtensionNames } = await import(
-	"../extensions/eregion/resources.ts"
-);
+const {
+	missingPackageExtensionNames,
+	missingSkillPaths,
+	superpowersSkillPaths,
+} = await import("../extensions/eregion/resources.ts");
 const {
 	runCreateAgentWizard,
 	selectMany,
@@ -440,25 +442,77 @@ test("switching profiles restores a previously hidden allowed MCP tool", async (
 	assert.ok(active.includes("mcp__context7__query_docs"));
 });
 
-test("before_agent_start filters profile skills and blocks unassigned MCP calls", async () => {
+test("general advertises and allows every bundled skill, but specialist roles remain scoped", async (t) => {
+	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eregion-design-skills-"));
+	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
 	const pi = fakePi();
 	registerAgentProfiles(pi as never);
 	const ctx = {
-		cwd: process.cwd(),
+		cwd,
 		ui: { setStatus() {}, notify() {} },
+		sessionManager: { getBranch: () => [] },
+	};
+	await pi.handlers.get("session_start")![0]({}, ctx);
+	const bundledNames = [
+		...missingSkillPaths(cwd),
+		...superpowersSkillPaths(),
+	].map((skillPath) => path.basename(skillPath));
+	const advertisedSkills = async () => {
+		const options = {
+			skills: [...bundledNames, "unassigned-external"].map((name) => ({
+				name,
+			})),
+			sections: {},
+		};
+		await pi.handlers.get("before_agent_start")![0](
+			{ systemPromptOptions: options },
+			ctx,
+		);
+		return options.skills.map(({ name }) => name).sort();
+	};
+	assert.deepEqual(await advertisedSkills(), [...new Set(bundledNames)].sort());
+	const input = pi.handlers.get("input")![0];
+	for (const name of bundledNames)
+		assert.equal(await input({ text: `/skill:${name}` }, ctx), undefined);
+	assert.deepEqual(await input({ text: "/skill:unassigned-external" }, ctx), {
+		action: "handled",
+	});
+	await pi.commands.get("swa").handler("designer", ctx);
+	assert.deepEqual(await advertisedSkills(), ["impeccable", "unslop"]);
+	assert.equal(
+		await input({ text: "/skill:impeccable audit" }, ctx),
+		undefined,
+	);
+	assert.deepEqual(await input({ text: "/skill:writing-plans" }, ctx), {
+		action: "handled",
+	});
+});
+
+test("before_agent_start filters profile skills and blocks unassigned MCP calls", async () => {
+	const pi = fakePi();
+	registerAgentProfiles(pi as never);
+	const notifications: Array<[string, string]> = [];
+	const ctx = {
+		cwd: process.cwd(),
+		ui: {
+			setStatus() {},
+			notify(message: string, level: string) {
+				notifications.push([message, level]);
+			},
+		},
 		sessionManager: { getBranch: () => [] },
 		getSystemPromptOptions: () => ({ skills: [] }),
 	};
 	await pi.handlers.get("session_start")![0]({}, ctx);
 	const options = {
-		skills: [{ name: "writing-plans" }, { name: "test-driven-development" }],
+		skills: [{ name: "writing-plans" }, { name: "external-skill" }],
 		sections: {} as Record<string, string>,
 	};
 	await pi.handlers.get("before_agent_start")![0](
 		{ systemPromptOptions: options },
 		ctx,
 	);
-	assert.deepEqual(options.skills, []);
+	assert.deepEqual(options.skills, [{ name: "writing-plans" }]);
 	assert.match(options.sections.agent_profile, /general/i);
 	const denied = await pi.handlers.get("tool_call")![0](
 		{ toolName: "mcp__github__search", input: {} },
@@ -475,8 +529,11 @@ test("before_agent_start filters profile skills and blocks unassigned MCP calls"
 	);
 	assert.equal(nested.block, true);
 	const skillInput = await pi.handlers.get("input")![0](
-		{ text: "/skill:writing-plans create a plan" },
+		{ text: "/skill:external-skill create a plan" },
 		ctx,
 	);
 	assert.deepEqual(skillInput, { action: "handled" });
+	assert.equal(notifications.length, 1);
+	assert.match(notifications[0][0], /not assigned.*general.*\/list-agents/i);
+	assert.equal(notifications[0][1], "warning");
 });

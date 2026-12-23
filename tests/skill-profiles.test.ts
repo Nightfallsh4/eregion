@@ -8,27 +8,10 @@ import { missingSkillPaths } from "../extensions/eregion/resources.js";
 const names = (paths: string[]) =>
 	paths.map((skillPath) => path.basename(skillPath)).sort();
 const bundledSkills = [
-	"adapt",
-	"animate",
-	"audit",
-	"bolder",
-	"clarify",
-	"colorize",
-	"critique",
-	"delight",
-	"distill",
-	"extract",
 	"find-skills",
-	"frontend-design",
-	"harden",
-	"normalize",
-	"onboard",
-	"optimize",
+	"impeccable",
 	"ows",
 	"pbt",
-	"polish",
-	"quieter",
-	"teach-impeccable",
 	"unslop",
 	"using-eregion",
 	"using-worktrunk",
@@ -43,15 +26,15 @@ test("a project skill overrides its same-named bundled Eregion skill", (t) => {
 		path.join(os.tmpdir(), "eregion-skill-discovery-"),
 	);
 	t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
-	const override = path.join(cwd, ".agents", "skills", "frontend-design");
+	const override = path.join(cwd, ".agents", "skills", "impeccable");
 	fs.mkdirSync(override, { recursive: true });
 	fs.writeFileSync(
 		path.join(override, "SKILL.md"),
-		"---\nname: frontend-design\ndescription: project override\n---\n",
+		"---\nname: impeccable\ndescription: project override\n---\n",
 		"utf8",
 	);
 
 	const discovered = names(missingSkillPaths(cwd));
-	assert.ok(!discovered.includes("frontend-design"));
+	assert.ok(!discovered.includes("impeccable"));
 	assert.equal(discovered.length, bundledSkills.length - 1);
 });

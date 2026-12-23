@@ -17,7 +17,7 @@ Before making a plan decision about an external library, framework, or API whose
 
 ## Frontend and UI/UX planning
 
-When the request touches a frontend, UI, or user-facing interaction, actively use the frontend and UI/UX skills available in this environment. Load `frontend-design` first, then load only the relevant supporting skills (for example `adapt`, `audit`, `animate`, `clarify`, `colorize`, `critique`, `harden`, `normalize`, `optimize`, `polish`, or `delight`) before settling on a design or implementation approach. Invoke them with `/skill:<name>` when available, or read the corresponding `SKILL.md` directly. Use their guidance to inspect and plan for visual hierarchy, interaction states, responsive behavior, accessibility, content, motion, and edge cases; record concrete UI/UX acceptance criteria and identify which guidance the builder should apply. Do not impose frontend guidance on backend-only work.
+When the request touches a frontend, UI, or user-facing interaction, actively use the frontend and UI/UX skills available in this environment. Load `impeccable` when available and follow its routing to the relevant playbook before settling on a design or implementation approach. Invoke it with `/skill:impeccable <command>` when appropriate, or read its `SKILL.md` directly if permitted. Use its guidance to inspect and plan for visual hierarchy, interaction states, responsive behavior, accessibility, content, motion, and edge cases; record concrete UI/UX acceptance criteria and identify which guidance the builder should apply. Do not impose frontend guidance on backend-only work.
 
 ## Process
 

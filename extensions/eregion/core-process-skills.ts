@@ -1,35 +1,12 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { packagePath } from "./package-paths.js";
+import { SUPERPOWERS_SKILLS_ROOT, superpowersSkillPaths } from "./resources.js";
 
 const EXTREMELY_IMPORTANT_MARKER = "<EXTREMELY_IMPORTANT>";
 const BOOTSTRAP_MARKER = "superpowers:using-superpowers bootstrap for pi";
-const SUPERPOWERS_SKILLS_ROOT = packagePath(
-	"third_party",
-	"superpowers",
-	"skills",
-);
 
 let cachedBootstrap: string | null | undefined;
-
-/** Return every valid vendored Superpowers skill so Pi can lazily route to it. */
-export function superpowersSkillPaths(): string[] {
-	try {
-		return readdirSync(SUPERPOWERS_SKILLS_ROOT, { withFileTypes: true })
-			.filter(
-				(entry) =>
-					entry.isDirectory() &&
-					existsSync(
-						path.join(SUPERPOWERS_SKILLS_ROOT, entry.name, "SKILL.md"),
-					),
-			)
-			.map((entry) => path.join(SUPERPOWERS_SKILLS_ROOT, entry.name))
-			.sort();
-	} catch {
-		return [];
-	}
-}
 
 /** Register Eregion's bootstrap while advertising all vendored skills lazily. */
 export default function registerCoreProcessSkills(pi: ExtensionAPI): void {

@@ -1,17 +1,17 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import { packagePath } from "../package-paths.js";
+import { buildSkillCatalog, loadMcpCatalog } from "./catalog.js";
 import {
 	filterDirectMcpTools,
 	filterSkills,
 	isAllowedMcpCall,
 	isAllowedSkillCommand,
 } from "./policy.js";
-import { restoreSelectedProfile, resolveProfiles } from "./storage.js";
+import { resolveProfiles, restoreSelectedProfile } from "./storage.js";
 import type { EffectiveProfile, ResolvedProfiles } from "./types.js";
 import { runCreateAgentWizard, showAgentProfiles } from "./ui.js";
-import { buildSkillCatalog, loadMcpCatalog } from "./catalog.js";
-import * as path from "node:path";
-import * as fs from "node:fs";
-import { packagePath } from "../package-paths.js";
 
 const ROLE_PROMPT_FILES: Record<string, string> = {
 	designer: "designer.md",
@@ -129,10 +129,14 @@ export default function registerAgentProfiles(pi: ExtensionAPI): void {
 			`Assigned MCP servers: ${active.mcps.join(", ") || "none"}.`,
 		].join("\n");
 	});
-	pi.on("input", (event) => {
-		if (!resolved) return;
-		const allowed = isAllowedSkillCommand(event.text, profile());
-		if (allowed === false) return { action: "handled" as const };
+	pi.on("input", (event, ctx) => {
+		if (!resolved || isAllowedSkillCommand(event.text, profile()) !== false)
+			return;
+		ctx.ui.notify(
+			`That skill is not assigned to the ${selected} profile. Use /list-agents to inspect or edit skill assignments.`,
+			"warning",
+		);
+		return { action: "handled" as const };
 	});
 	pi.on("tool_call", (event) => {
 		if (!resolved) return;

@@ -60,7 +60,7 @@ pi -e /path/to/eregion
   (planner/designer/builder/tester/reviewer/documentation) can be pinned to its own LLM
   provider/model via `models` and given its own Pi reasoning level via `efforts`
   (defaults to `high`; see `extensions/eregion/one-for-all/docs.md`)
-- `skills/profiles/` — the always-on core workflow skills plus opt-in UI/design, wallet, and workflow-development profiles
+- `skills/profiles/` — bundled core workflow, UI/design, wallet, and workflow-development skills
 - `prompts/brainstorm.md` — the `/brainstorm` command for a read-only, question-led product or application ideation session that writes its final brief to `docs/idea/` only on explicit finalisation
 - `third_party/superpowers/` — vendored Superpowers v7.0.0 skills and its Pi startup/bootstrap extension; upstream source and license are recorded in `UPSTREAM.md`
 - `themes/` — LOTR and retro gaming themes
@@ -78,11 +78,14 @@ The `skills/profiles/` directories (`eregion-core`, `eregion-ui`,
 `eregion-wallet`, and `eregion-workflow-dev`) organise the source material; they
 do not require activation or environment configuration.
 
-Pi discovers each skill's name, routing description, and path. The active agent
-profile filters which of those are advertised or invoked in a session; installed
-skills remain available to assign to another profile. Pi reads a skill's full
-`SKILL.md` instructions—and any references or assets it requests—only when the
-skill is used.
+The default `general` profile exposes every bundled Eregion and Superpowers
+skill. Ask for one by name, or type `/skill:` in Pi to browse and invoke it
+(for example, `/skill:unslop`). Pi advertises skill names, descriptions, and
+paths, then loads the full `SKILL.md` only when the skill is used.
+
+Specialist profiles still advertise and accept only their assigned skills.
+Use `/list-agents` to assign additional installed skills, including external
+ones. A saved override of `general` keeps its own assignments.
 
 Eregion registers every skill individually after checking for project/global
 same-name copies. Those higher-priority skills still win over bundled Eregion
@@ -659,7 +662,19 @@ Use `/switch-agent <name>` (or `/swa`) to select it for the current session, and
 `/list-agents` (or `/la`) to inspect profiles, edit descriptions, prompts and
 assignments, delete overrides, or edit shared assignments. The selection is
 session-scoped; profile definitions persist. Workflow children use their own
-canonical role profiles. MCP enforcement is still under development. Claude
+canonical role profiles.
+
+If a bundled skill is unavailable in your session, check the active profile
+before reinstalling. `/swa general` switches to the general-purpose profile,
+which includes all bundled skills unless overridden. The built-in `designer`
+receives `impeccable` and `unslop` for design work. Impeccable now uses one
+entry point: for example, use `/skill:impeccable audit`,
+`/skill:impeccable critique`, or `/skill:impeccable init` (formerly
+`teach-impeccable`). If a saved profile listed individual Impeccable skills,
+update its assignments to include `impeccable` via `/list-agents`.
+The bundled Impeccable launcher may download its pinned engine on first use.
+
+MCP enforcement is still under development. Claude
 Code children receive profile instructions, not a Pi runtime sandbox. MCP tool
 names containing multiple `__` separators are currently denied because their
 server identity cannot be determined unambiguously from their name alone.

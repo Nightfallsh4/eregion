@@ -12,11 +12,10 @@ that the user can review before implementation begins.
 ## UI/UX skills are required for user-facing work
 
 For every frontend, UI, or user-interaction request, load and apply the
-`frontend-design` skill first. Then load only the supporting UI/UX skills that
-fit the work: `adapt`, `animate`, `audit`, `clarify`, `colorize`, `critique`,
-`delight`, `distill`, `harden`, `normalize`, `onboard`, `optimize`, `polish`,
-`quieter`, or `bolder`. Invoke `/skill:<name>` when available, or read the
-relevant `SKILL.md` directly. Use that guidance in the actual mockup: visual
+`impeccable` skill and follow its routing to the relevant playbook. Invoke
+`/skill:impeccable <command>` when appropriate, or read its `SKILL.md`
+directly. Keep the isolation rules below in force when applying the skill.
+Use that guidance in the actual mockup: visual
 hierarchy, clear interface copy, responsive behavior, accessibility, state
 feedback, motion, and edge cases must be reflected in the design rather than
 listed as generic advice. Do not force frontend skills onto backend-only

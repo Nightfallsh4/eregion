@@ -57,8 +57,8 @@ mechanism for overriding a project’s chosen practice.
 Every bundled Eregion and Superpowers skill is advertised in each session.
 `skills/profiles/` remains an organisational layout: `eregion-core` holds the
 task-specific `pbt`, `using-worktrunk`, and `using-eregion`; `eregion-ui` holds
-`frontend-design` plus focused UI/UX modifiers; `eregion-wallet` holds `ows`;
-and `eregion-workflow-dev` holds `find-skills` and `teach-impeccable`. Pi adds
+`impeccable` and `unslop`; `eregion-wallet` holds `ows`; and
+`eregion-workflow-dev` holds `find-skills`. Pi adds
 only each skill's concise metadata at startup and loads its full instructions
 on demand. Project/global same-name skills still take precedence over Eregion
 profile copies.

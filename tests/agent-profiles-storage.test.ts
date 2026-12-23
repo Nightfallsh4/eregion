@@ -100,6 +100,36 @@ test("bundled profiles provide conservative role defaults", () => {
 	assert.deepEqual(BUNDLED_AGENT_PROFILES["get-docs"].mcps, ["context7"]);
 });
 
+test("a saved general override can narrow its bundled skill defaults", (t) => {
+	const { cwd, globalDirectory } = makeWorkspace(t);
+	const { project } = resolveProfilePaths(cwd, globalDirectory);
+	writeJson(project, {
+		version: 1,
+		sharedSkills: ["shared-skill"],
+		sharedMcps: [],
+		profiles: {
+			general: {
+				description: "Focused local profile",
+				skills: ["audit"],
+				mcps: [],
+			},
+		},
+	});
+	const trusted = resolveProfiles(cwd, {
+		globalDirectory,
+		projectTrusted: true,
+	});
+	assert.deepEqual(trusted.profiles.get("general")?.skills, [
+		"shared-skill",
+		"audit",
+	]);
+	const untrusted = resolveProfiles(cwd, {
+		globalDirectory,
+		projectTrusted: false,
+	});
+	assert.ok(untrusted.profiles.get("general")?.skills.includes("unslop"));
+});
+
 test("malformed higher-precedence profiles do not hide valid bundled definitions", (t) => {
 	const { cwd, globalDirectory } = makeWorkspace(t);
 	const paths = resolveProfilePaths(cwd, globalDirectory);

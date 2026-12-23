@@ -89,8 +89,13 @@ function skillExistsInTree(cwd: string, skillName: string): boolean {
 	);
 }
 
-function skillPathsForProfile(cwd: string, profile: string): string[] {
-	const root = packagePath("skills", "profiles", profile);
+export const SUPERPOWERS_SKILLS_ROOT = packagePath(
+	"third_party",
+	"superpowers",
+	"skills",
+);
+
+function skillDirectories(root: string): string[] {
 	let entries: fs.Dirent[] = [];
 	try {
 		entries = fs.readdirSync(root, { withFileTypes: true });
@@ -100,11 +105,10 @@ function skillPathsForProfile(cwd: string, profile: string): string[] {
 	return entries
 		.filter(
 			(entry) =>
-				entry.isDirectory() &&
-				exists(path.join(root, entry.name, "SKILL.md")) &&
-				!skillExistsInTree(cwd, entry.name),
+				entry.isDirectory() && exists(path.join(root, entry.name, "SKILL.md")),
 		)
-		.map((entry) => path.join(root, entry.name));
+		.map((entry) => path.join(root, entry.name))
+		.sort();
 }
 
 function profileNames(): string[] {
@@ -120,10 +124,28 @@ function profileNames(): string[] {
 	}
 }
 
+function eregionSkillPaths(): string[] {
+	return profileNames().flatMap((profile) =>
+		skillDirectories(packagePath("skills", "profiles", profile)),
+	);
+}
+
+export function superpowersSkillPaths(): string[] {
+	return skillDirectories(SUPERPOWERS_SKILLS_ROOT);
+}
+
+/** Include names even when Pi loads a same-named local override instead. */
+export function bundledSkillNames(): string[] {
+	const names = [...eregionSkillPaths(), ...superpowersSkillPaths()].map(
+		(directory) => path.basename(directory),
+	);
+	return [...new Set(names)].sort();
+}
+
 /** Return every bundled Eregion skill as an individual collision-safe path. */
 export function missingSkillPaths(cwd: string): string[] {
-	return profileNames().flatMap((profile) =>
-		skillPathsForProfile(cwd, profile),
+	return eregionSkillPaths().filter(
+		(directory) => !skillExistsInTree(cwd, path.basename(directory)),
 	);
 }
 

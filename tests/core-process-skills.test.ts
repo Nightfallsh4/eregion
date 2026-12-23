@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
-import registerCoreProcessSkills, {
-	superpowersSkillPaths,
-} from "../extensions/eregion/core-process-skills.js";
+import registerCoreProcessSkills from "../extensions/eregion/core-process-skills.js";
+import { superpowersSkillPaths } from "../extensions/eregion/resources.js";
 
 const vendoredRoot = path.resolve(
 	import.meta.dirname,
