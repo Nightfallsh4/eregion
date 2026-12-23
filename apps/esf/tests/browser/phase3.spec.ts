@@ -274,10 +274,11 @@ test('partial_routing_then_two_local_merges', async ({ page }) => {
         await expect(assignment.getByTestId('landed-revision')).toHaveText(await git(join(root, path), 'rev-parse', 'dev'));
       }
       const manager = page.getByRole('complementary', { name: 'Project Manager', exact: true });
+      page.once('dialog', (dialog) => dialog.accept());
       await manager.getByRole('button', { name: 'Clear conversation' }).click();
       await expect(manager.getByRole('listitem')).toHaveCount(0);
-      await manager.getByRole('button', { name: 'Restore history' }).click();
-      await expect(manager.getByText(request, { exact: false })).toBeVisible();
+      await expect(manager.getByRole('button', { name: 'Restore history' })).toHaveCount(0);
+      await expect(manager.getByText(request, { exact: false })).toHaveCount(0);
       const grip = manager.getByRole('separator', { name: 'Resize conversation sidebar' });
       const before = (await manager.boundingBox())!.width;
       const { x, y } = (await grip.boundingBox())!;

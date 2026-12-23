@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Context, AssistantMessage } from '@earendil-works/pi-ai';
-import { modelManagerTurn } from '../../src/tasks/manager.js';
+import { modelManagerTurn, type ProjectTask } from '../../src/tasks/manager.js';
+import { readManagerTool } from '../../src/tasks/manager-tools.js';
 import { summarizeUsage } from '../fixtures/pm-completion.js';
 
 // Dropping a retry or an extra tool round must not make an interaction look cheaper.
@@ -40,4 +41,19 @@ test('budget_exhaustion_does_not_dispatch_an_incomplete_call', async () => {
   assert.equal((await turn({ message: { id: 'x', role: 'operator', text: 'Status?' }, history: [], repo, repos: [repo],
     executeTool: async () => { dispatched++; return { text: 'unexpected' }; } })).kind, 'reply');
   assert.equal(dispatched, 0);
+});
+
+test('reads_are_scoped_paginated_and_bounded', () => {
+  const tasks = Array.from({ length: 28 }, (_, i) => ({ id: `t${i}`, number: i + 1, title: `Task ${i}`, instruction: `private instruction ${i}`,
+    route: { repo: '.', revision: 1 }, status: 'approved' }) as ProjectTask);
+  const sources = { tasks, messages: [], turns: ['turn-1', 'turn-2'], capabilities: undefined };
+  const first = readManagerTool(sources, 'list_work', {});
+  assert.match(first.text, /Next cursor: t18$/);
+  assert.doesNotMatch(first.text, /private instruction|Task 17/);
+  const second = readManagerTool(sources, 'list_work', { cursor: 't18', limit: 1 });
+  assert.match(second.text, /Task 17.*\nNext cursor: t17$/);
+  assert.equal(readManagerTool(sources, 'list_work', { limit: 26 }).error, true);
+  assert.equal(readManagerTool(sources, 'get_task', { taskId: 'outside' }).error, true);
+  assert.match(readManagerTool(sources, 'get_task', { taskId: 't0', section: 'requirements' }).text, /private instruction 0/);
+  assert.match(readManagerTool(sources, 'get_turn_queue', {}).text, /turn-2/);
 });

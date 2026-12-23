@@ -18,6 +18,7 @@ export type DemoTask = {
 export type ActionReceipt = {
   id: string;
   cursor: number;
+  generation?: number;
 };
 
 export type Snapshot = {

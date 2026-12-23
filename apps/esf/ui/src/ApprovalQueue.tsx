@@ -88,9 +88,9 @@ export function BriefApproval({ brief, briefDraft, send, disabled }: Pick<Projec
   </>;
 }
 
-function Question({ message, send, disabled }: { message: ProjectMessage; send: SendAction; disabled: boolean }) {
+function Question({ message, send, disabled, generation }: { message: ProjectMessage; send: SendAction; disabled: boolean; generation: number }) {
   const [answer, setAnswer] = useState('');
-  return <form onSubmit={(event) => { event.preventDefault(); void send('chat.submit', { answerTo: message.id, text: answer.trim() }); }}>
+  return <form onSubmit={(event) => { event.preventDefault(); void send('chat.submit', { answerTo: message.id, text: answer.trim(), expectedGeneration: generation }); }}>
     <h3>Project Manager needs your input</h3><p>{message.text}</p>
     <label>Reply to Project Manager<textarea required maxLength={2000} value={answer} onChange={(event) => setAnswer(event.target.value)} /></label>
     <button disabled={disabled || !answer.trim()}>Send reply</button>
@@ -138,7 +138,7 @@ export function ApprovalQueue({ state, go, send, api, disabled, focusApproval, s
   const labels = { route: 'routing', design: 'design', check: 'check' } as const;
   const since = (key: string) => state.pendingSince?.[key] ?? Number.MAX_SAFE_INTEGER;
   const approvals = [
-    ...questions.map((message) => ({ since: since(`question:${message.id}`), element: <Question key={message.id} message={message} send={send} disabled={disabled} /> })),
+    ...questions.map((message) => ({ since: since(`question:${message.id}`), element: <Question key={`${message.id}:${state.generation ?? 0}`} message={message} send={send} disabled={disabled} generation={state.generation ?? 0} /> })),
     ...setup && (!focusApproval || focusApproval === setup.id) ? [{ since: since(`setup:${setup.id}`), element:
       <SetupApproval key={setup.id} proposal={setup} disabled={disabled || enrolling} enrol={() => void approveSetup()} /> }] : [],
     ...(focusApproval ? pending.filter(({ row }) => row.id === focusApproval || row.run?.id === focusApproval) : pending).map(({ row, kind, key, since }) => {

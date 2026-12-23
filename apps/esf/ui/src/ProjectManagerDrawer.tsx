@@ -2,56 +2,63 @@ import { useLayoutEffect, useRef, useState, type FormEvent, type MouseEvent } fr
 import type { ProjectMessage, ResourceRef } from '../../src/tasks/manager.js';
 import { CapabilityCard } from './CapabilitySettings.js';
 import type { CapabilityRegistry } from '../../src/project/capabilities.js';
-import { useConversationView } from './ConversationSidebar.js';
 
 export type SendAction = (kind: string, input?: unknown) => Promise<boolean>;
 export type Go = (event: MouseEvent<HTMLAnchorElement>, path: string) => void;
 
-export function ProjectManagerDrawer({ open, messages, context, contextLabel, send, disabled, go, registry }: {
-  open: boolean; messages: ProjectMessage[]; context?: ResourceRef; contextLabel?: string;
+export function ProjectManagerDrawer({ open, messages, questions, generation, context, contextLabel, send, disabled, go, registry }: {
+  open: boolean; messages: ProjectMessage[]; questions: ProjectMessage[]; generation: number; context?: ResourceRef; contextLabel?: string;
   send: SendAction; disabled: boolean; go: Go; registry?: CapabilityRegistry;
 }) {
   const [draft, setDraft] = useState('');
   const [selectedQuestion, setSelectedQuestion] = useState<string>();
   const [skippedQuestion, setSkippedQuestion] = useState<string>();
   const composer = useRef<HTMLTextAreaElement>(null);
-  const view = useConversationView('manager');
-  const visible = messages.slice(messages.findIndex(({ id }) => id === view.boundary) + 1);
-  const latest = visible.at(-1);
+  const latest = messages.findLast((message) => !message.tool);
+  useLayoutEffect(() => { setSelectedQuestion(undefined); setSkippedQuestion(undefined); }, [generation]);
+  const preservedQuestions = questions.filter(({ id }) => !messages.some((message) => message.id === id));
   const autoAnswer = latest?.awaitingAnswer && latest.id !== skippedQuestion &&
     (!context || latest.context?.kind === context.kind && latest.context.id === context.id) ? latest : undefined;
-  const question = selectedQuestion ? messages.find((message) => message.id === selectedQuestion && message.awaitingAnswer) : autoAnswer;
+  const question = selectedQuestion ? questions.find((message) => message.id === selectedQuestion && message.awaitingAnswer) : autoAnswer;
+  async function clear() {
+    if (disabled || !window.confirm('Clear the Project Manager conversation for all tabs? Tasks, approvals, and pending questions will remain.')) return;
+    if (await send('chat.clear', { expectedGeneration: generation })) setDraft('');
+  }
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!disabled && draft.trim() && await send('chat.submit', { text: draft, context, answerTo: question?.id })) {
+    if (draft === '/clear') { await clear(); return; }
+    if (!disabled && draft.trim() && await send('chat.submit', { text: draft, context, answerTo: question?.id, expectedGeneration: generation })) {
       setDraft('');
       setSelectedQuestion(undefined);
     }
   }
   const history = useRef<HTMLOListElement>(null);
   const [following, setFollowing] = useState(true);
-  const lastId = visible.at(-1)?.id;
+  const lastId = messages.at(-1)?.id;
   useLayoutEffect(() => {
     const list = history.current;
     if (open && following && list) list.scrollTop = list.scrollHeight;
-  }, [open, following, lastId, view.boundary]);
+  }, [open, following, lastId, generation]);
   return <div className="conversation-pane">
     <div className="actions conversation-history-tools">
-      <button className="secondary" disabled={!visible.length} onClick={() => view.clear(messages.at(-1)!.id)}>Clear conversation</button>
-      {view.boundary && <button className="secondary" onClick={view.restore}>Restore history</button>}
+      <button className="secondary" disabled={disabled || !messages.length} onClick={() => void clear()}>Clear conversation</button>
     </div>
-    {view.boundary && <p className="conversation-hint">Earlier messages are hidden in this browser. Task history is unchanged.</p>}
+    {preservedQuestions.map(({ id, text }) => <p className="conversation-hint" key={id}>
+      Pending question: {text} <button type="button" className="secondary" disabled={disabled} onClick={() => { setSelectedQuestion(id); composer.current?.focus(); }}>Reply to this question</button>
+    </p>)}
     <ol ref={history} className="chat-history" aria-label="Project conversation" onScroll={(event) => {
       const list = event.currentTarget;
       if (open) setFollowing(list.scrollHeight - list.clientHeight - list.scrollTop < 24);
     }}>
-      {visible.map((message) => {
+      {messages.map((message) => {
         const entry = registry?.entries.find((c) => c.id === message.capabilityId);
         return <li key={message.id}>
-        <small>{message.role === 'operator' ? 'You' : 'Project Manager'}</small><p>{message.text}</p>
+        <small>{message.role === 'operator' ? 'You' : message.alert ? 'Project event' : 'Project Manager'}</small>
+        {message.tool ? <details><summary>{message.tool.tool} · {message.tool.state}</summary><p>{message.tool.summary}</p></details> : <p>{message.text}</p>}
         {message.awaitingAnswer && <button type="button" className="secondary" disabled={disabled} onClick={() => {
           setSelectedQuestion(message.id); composer.current?.focus();
         }}>Reply to this question</button>}
+        {message.tool?.resource && <a href={`/${message.tool.resource.kind}s/${message.tool.resource.id}`} onClick={(event) => go(event, `/${message.tool!.resource!.kind}s/${message.tool!.resource!.id}`)}>Open {message.tool.resource.kind}</a>}
         {message.taskId && <a href={`/tasks/${message.taskId}`} onClick={(event) => go(event, `/tasks/${message.taskId}`)}>Open task</a>}
         {entry && registry && <CapabilityCard {...{ entry, registry, send, disabled }} />}
       </li>; })}
@@ -72,7 +79,7 @@ export function ProjectManagerDrawer({ open, messages, context, contextLabel, se
           event.preventDefault();
           if (!event.repeat && !disabled && draft.trim()) event.currentTarget.form?.requestSubmit();
         }} />
-      <small id="message-shortcuts">Enter to send · Shift+Enter for a new line</small>
+      <small id="message-shortcuts">Enter to send · Shift+Enter for a new line · /clear to reset conversation</small>
       <button disabled={disabled || !draft.trim()}>Send</button>
     </form>
   </div>;

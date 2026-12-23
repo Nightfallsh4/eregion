@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai';
 import { fixtureGit as git } from '../src/bootstrap/fixture.js';
 import { operatorModel } from '../src/execution/provider-access.js';
-import { modelManagerTurn, reviewFeature, type ProjectMessage, type ProjectTask } from '../src/tasks/manager.js';
+import { modelManagerTurn, type ProjectMessage, type ProjectTask } from '../src/tasks/manager.js';
+import { openPinnedReview } from '../src/tasks/landing-review.js';
+import { readManagerTool, renderEvidenceSection, type PmToolExecutor } from '../src/tasks/manager-tools.js';
 import { summarizeUsage, type PmUsageSample } from '../tests/fixtures/pm-completion.js';
 
 const args = process.argv.slice(2);
@@ -33,6 +35,9 @@ try {
     { scenario: 'answer', text: 'Answer to your question: Which label?\n\nOperator reply: Available.', context: true },
     { scenario: 'review', text: '' },
   ];
+  const pinned = await openPinnedReview({ repo: root, base, revision, requirements: [task.instruction], input: undefined });
+  if (!pinned) throw new Error('The benchmark feature fixture has no pinned diff');
+  const capabilities = [{ id: 'project:workflow:smoke', kind: 'workflow', name: 'smoke', version: 1, status: 'enabled' }] as const;
   const reports = [];
   for (const [i, item] of cases.entries()) {
     const turnId = `fixture-${i}`;
@@ -47,22 +52,40 @@ try {
         serializedBytes += Buffer.byteLength(JSON.stringify(context));
         if (actual) return actual.complete(context, signal);
         samples.push({ scenario: item.scenario, turnId, attempt: samples.length + 1, elapsedMs: 0 });
-        const body = item.scenario === 'review' ? { accept: true, reason: 'The pinned diff shows Available.' }
-          : item.clarify ? { kind: 'clarify', reply: 'Which label?' } : { kind: 'reply', reply: 'Understood.' };
-        return { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(body) }] } as AssistantMessage;
+        const round = context.messages.filter(({ role }) => role === 'toolResult').length;
+        const tool = (name: string, args: Record<string, string | boolean>) => ({ stopReason: 'toolUse', content: [{ type: 'toolCall', id: `fixture-${round}`, name, arguments: args }] }) as AssistantMessage;
+        if (item.scenario === 'review') {
+          if (round < 2) return tool('get_review_evidence', { reviewId: 'fixture-review', section: round ? 'diff' : 'requirements' });
+          return tool('submit_review', { reviewId: 'fixture-review', accept: true, reason: 'The pinned diff shows Available.' });
+        }
+        if (item.clarify && !round) return tool('ask_operator', { question: 'Which label?' });
+        if (item.scenario === 'status' && !round) return tool('list_work', { kind: 'run' });
+        return { stopReason: 'stop', content: [{ type: 'text', text: 'Understood.' }] } as AssistantMessage;
       },
     });
     const start = performance.now();
     let completed = false;
     try {
-      if (item.scenario === 'review') completed = (await reviewFeature({ root, state: root }, task, root, base, revision, loadModel)).accept;
-      else {
-        await modelManagerTurn(root, model, loadModel)({ message: { id: turnId, role: 'operator', text: item.text,
-          ...(item.context ? { context: { kind: 'task', id: task.id } } : {}) }, history, task: item.context ? task : undefined,
-          repo, repos: [repo, { ...repo, path: 'web' }, { ...repo, path: 'service' }], brief,
-          capabilities: [{ id: 'project:workflow:smoke', kind: 'workflow', name: 'smoke', version: 1, status: 'enabled' }] });
-        completed = true;
-      }
+      const reviewing = item.scenario === 'review';
+      let asked = false; let accepted = false; let lookedUp = false;
+      const executeTool: PmToolExecutor = async (name, input) => {
+        if (name === 'ask_operator') { asked = typeof input.question === 'string'; return { text: 'Question fixture-question · awaiting-answer', park: asked }; }
+        if (name === 'get_review_evidence' && typeof input.section === 'string') {
+          const section = input.section;
+          const evidence = section === 'diff' ? pinned.diff : section === 'requirements' ? `${task.instruction}\n- ${task.instruction}` : section === 'paths' ? pinned.paths.join('\n') : task.run?.handoff ?? '';
+          return { text: renderEvidenceSection(section, revision, evidence, Number(input.offset ?? 0)) };
+        }
+        if (name === 'submit_review') { accepted = input.accept === true; return { text: 'Verdict recorded; existing landing gates still apply.', park: true }; }
+        const result = readManagerTool({ tasks: [task], messages: history, turns: [], capabilities: [...capabilities] }, name, input);
+        if (!result.error && ['list_work', 'get_task', 'get_run'].includes(name)) lookedUp = true;
+        return result;
+      };
+      const outcome = await modelManagerTurn(root, model, loadModel)({ message: { id: turnId, role: reviewing ? 'manager' : 'operator',
+        text: reviewing ? 'Review requested: fixture-review\nPinned run: fixture-run. Use the review evidence tools and submit a verdict.' : item.text,
+        ...(reviewing ? { alert: { kind: 'review_requested', reviewId: 'fixture-review' }, context: { kind: 'run', id: 'fixture-run' } } : item.context ? { context: { kind: 'task', id: task.id } } : {}) },
+        history, task: item.context ? task : undefined, repo, repos: [repo, { ...repo, path: 'web' }, { ...repo, path: 'service' }], brief,
+        capabilities: [...capabilities], executeTool });
+      completed = reviewing ? accepted : item.clarify ? asked : (item.scenario !== 'status' || lookedUp) && 'reply' in outcome && !!outcome.reply && !outcome.reply.includes('reached its turn budget');
     } catch { /* Keep failed attempts in the report, without logging provider payloads. */ }
     const totals = summarizeUsage(samples);
     reports.push({ scenario: item.scenario, turnId, completed, serializedBytes, ...totals,

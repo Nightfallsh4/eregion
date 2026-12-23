@@ -2,7 +2,7 @@ import type { Tool } from '@earendil-works/pi-ai';
 import type { ManagerTurn, ProjectMessage, ProjectTask, ResourceRef } from './manager.js';
 
 export type PmToolResult = { text: string; error?: boolean; resource?: ResourceRef; park?: boolean };
-export type PmToolExecutor = (name: string, args: Record<string, unknown>, ordinal: number) => Promise<PmToolResult>;
+export type PmToolExecutor = (name: string, args: Record<string, unknown>, ordinal: number, round?: number) => Promise<PmToolResult>;
 export type PmSources = { tasks: ProjectTask[]; messages: ProjectMessage[]; turns: string[]; capabilities: Parameters<ManagerTurn>[0]['capabilities'] };
 const string = { type: 'string' };
 const page = { cursor: string, limit: { type: 'integer', minimum: 1, maximum: 25 } };
@@ -17,6 +17,34 @@ export const readTools = [
   pmTool('find_chat', 'Search messages in this PM conversation.', { query: string, ...page }, ['query']),
   pmTool('get_capability', 'Read capability summary by exact ID.', { id: string }, ['id']),
 ];
+const assignment = { type: 'object', additionalProperties: false, required: ['repo', 'workflow', 'instruction', 'reason'], properties: {
+  repo: string, workflow: string, instruction: string, reason: string, dependsOn: { type: 'array', items: string }, requirements: { type: 'array', items: string },
+} };
+const route = { title: string, instruction: string, assignments: { type: 'array', items: assignment }, integrationRequired: { type: 'boolean' },
+  scenario: { type: 'object', required: ['entry', 'instructions', 'checks'], properties: { entry: string, instructions: string,
+    checks: { type: 'array', items: { type: 'object', properties: { repo: string, path: string, contains: string, requirement: string, kind: string } } } } } };
+export const actionTools = [
+  pmTool('ask_operator', 'Ask a clarification and park this turn until an answer arrives.', { question: string,
+    resource: { type: 'object', properties: { kind: { enum: ['task', 'run'] }, id: string }, required: ['kind', 'id'], additionalProperties: false } }, ['question']),
+  pmTool('start_task', 'Submit explicit work through the routing and approval policy.', route, ['title', 'instruction', 'assignments', 'integrationRequired']),
+  pmTool('extend_task', 'Add new repository assignments to the selected task.', route, ['title', 'instruction', 'assignments', 'integrationRequired']),
+  pmTool('revise_route', 'Revise the selected assignment during a route-revision turn.', { assignment }, ['assignment']),
+  pmTool('start_run', 'Request scheduling for an eligible approved assignment; does not bypass policy.', { assignmentId: string, expectedRouteRevision: { type: 'integer' } }, ['assignmentId', 'expectedRouteRevision']),
+  pmTool('propose_capability', 'Submit a capability proposal for operator review, only upon explicit request.', { reply: string,
+    proposal: { type: 'object', properties: { name: string, kind: { enum: ['agent', 'skill', 'workflow', 'tool'] }, definition: { type: 'object', additionalProperties: true }, replaces: string }, required: ['name', 'kind', 'definition'] } }, ['reply', 'proposal']),
+];
+export const reviewTools = [
+  pmTool('get_review_evidence', 'Read one section of the active review’s pinned evidence. Continue at nextOffset if shown.', { reviewId: string,
+    section: { enum: ['requirements', 'checks', 'diff', 'paths'] }, offset: { type: 'integer', minimum: 0 } }, ['reviewId', 'section']),
+  pmTool('inspect_review_files', 'Inspect up to eight tracked paths at the pinned baseline and feature revisions.', { reviewId: string, paths: { type: 'array', items: string } }, ['reviewId', 'paths']),
+  pmTool('submit_review', 'Submit an evidence-based verdict. A fixable unmet requirement needs a verbatim finding from inspected feature source.', { reviewId: string,
+    accept: { type: 'boolean' }, reason: string, unmet: string, finding: { type: 'object', required: ['path', 'quote'], properties: { path: string, quote: string } } }, ['reviewId', 'accept', 'reason']),
+];
+export const evidencePageSize = 5400;
+export function renderEvidenceSection(section: string, revision: string, text: string, offset: number) {
+  const end = offset + evidencePageSize;
+  return `## ${section} · ${revision}\n${text.slice(offset, end) || '(none)'}${end < text.length ? `\nNext offset: ${end}` : ''}`;
+}
 export const clip = (text: string, max = 1200) => text.length > max ? `${text.slice(0, max)}\n[Truncated]` : text;
 const fail = (text: string): PmToolResult => ({ text, error: true });
 const summary = (row: ProjectTask) => `- #${row.number} ${row.id} · ${row.route.repo} · ${clip(row.title, 140)} · ${row.status} · route r${row.route.revision ?? 0}`;
@@ -40,13 +68,14 @@ function paginate(rows: { id: string; text: string }[], args: Record<string, unk
 
 export function readManagerTool(source: PmSources, name: string, args: Record<string, unknown>): PmToolResult {
   const { tasks, messages, turns, capabilities } = source;
-  const runs = () => tasks.flatMap((task) => [task.run, ...(task.earlierRuns ?? [])].flatMap((run) => run ? [{ run, task }] : []));
+  const newest = () => [...tasks].reverse();
+  const runs = () => newest().flatMap((task) => [task.run, ...(task.earlierRuns ?? []).slice().reverse()].flatMap((run) => run ? [{ run, task }] : []));
   switch (name) {
     case 'list_work':
       if (args.kind !== undefined && args.kind !== 'run' && args.kind !== 'task') return fail('Invalid work kind.');
       return paginate(args.kind === 'run'
         ? runs().filter(({ run }) => args.status === undefined || args.status === run.phase).map(({ run, task }) => ({ id: run.id, text: runLine(run, task) }))
-        : tasks.filter((task) => args.status === undefined || args.status === task.status).map((task) => ({ id: task.id, text: summary(task) })), args);
+        : newest().filter((task) => args.status === undefined || args.status === task.status).map((task) => ({ id: task.id, text: summary(task) })), args);
     case 'get_task': {
       const row = tasks.find(({ id }) => id === args.taskId);
       if (!row) return fail('Task not found in scope.');

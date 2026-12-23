@@ -15,7 +15,13 @@ async function open(page: Page) {
   const setup = await proposeRepoSetup({ root, state: project.state, path: 'api', target: 'dev' });
   await enrolRepo({ root, state: project.state, proposalId: setup.id });
   const config: Parameters<typeof startEsf>[0] = { project, testProvider: true,
-    managerTurn: async ({ message }) => ({ kind: 'task', title: 'Update label', instruction: message.text, reason: 'One label.' }) };
+    managerTurn: async ({ message, executeTool }) => {
+      if (message.text === 'What is still running?') {
+        const result = await executeTool!('list_work', {}, 1);
+        return { kind: 'reply', reply: result.text };
+      }
+      return { kind: 'task', title: 'Update label', instruction: message.text, reason: 'One label.' };
+    } };
   let service = await startEsf(config);
   try {
     await page.goto(await service.pairingLink());
@@ -28,6 +34,29 @@ async function open(page: Page) {
       async close() { await service.close(); await rm(temp, { recursive: true, force: true }); } };
   } catch (error) { await service.close(); await rm(temp, { recursive: true, force: true }); throw error; }
 }
+
+test('confirmed slash clear resets both tabs, preserves work, and Status uses a visible tool', async ({ page, context }) => {
+  const fixture = await open(page);
+  const second = await context.newPage();
+  try {
+    const conversation = (tab: Page) => tab.getByRole('list', { name: 'Project conversation' });
+    await second.goto(fixture.origin);
+    await second.getByRole('button', { name: 'Project Manager', exact: true }).click();
+    await expect(conversation(second).getByText('Change status.txt to Available')).toBeVisible();
+    page.once('dialog', (dialog) => dialog.accept());
+    await fixture.message.fill('/clear');
+    await fixture.message.press('Enter');
+    await expect(conversation(page).getByRole('listitem')).toHaveCount(0);
+    await expect(conversation(second).getByRole('listitem')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Approve & start' })).toBeVisible();
+    const composer = second.getByRole('textbox', { name: 'Message' });
+    await composer.fill('What is still running?');
+    await composer.press('Enter');
+    await expect(conversation(page).getByText('list_work · succeeded')).toBeVisible();
+    await expect(conversation(page).getByText(/Update label.*needs-approval/)).toBeVisible();
+    await expect(conversation(page).getByText('Change status.txt to Available')).toHaveCount(0);
+  } finally { await second.close(); await fixture.close(); }
+});
 
 test('drawer_drag_preserves_draft_and_context', async ({ page }) => {
   await page.setViewportSize({ width: 1180, height: 880 });

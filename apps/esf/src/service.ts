@@ -190,6 +190,10 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         const raw = await json(req) as { requestId?: unknown; kind?: unknown; input?: Record<string, unknown> } | null;
         if (typeof raw?.requestId !== 'string') throw new TypeError('Request ID required');
         const { requestId, kind, input } = raw;
+        if (kind === 'chat.clear') {
+          if (typeof input?.expectedGeneration !== 'number') throw new TypeError('Conversation generation required');
+          return send(res, 202, await manager.clearChat(requestId, input.expectedGeneration));
+        }
         const action = parseAction(raw);
         if (action?.kind === 'chat.submit') {
           const context = input?.context;
@@ -197,7 +201,9 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
             typeof (context as ResourceRef).id !== 'string' || !['task', 'run'].includes((context as ResourceRef).kind))) throw new TypeError('Invalid chat context');
           const answerTo = input?.answerTo;
           if (answerTo !== undefined && typeof answerTo !== 'string') throw new TypeError('Invalid question reference');
-          return send(res, 202, await manager.submitChat({ requestId, text: action.input.text, context: context as ResourceRef | undefined, answerTo }));
+          const expectedGeneration = input?.expectedGeneration;
+          if (expectedGeneration !== undefined && (typeof expectedGeneration !== 'number' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0)) throw new TypeError('Invalid conversation generation');
+          return send(res, 202, await manager.submitChat({ requestId, text: action.input.text, context: context as ResourceRef | undefined, answerTo, expectedGeneration }));
         }
         if (action) return send(res, 202, await manager.decide({ requestId, kind: action.kind, ...action.input }));
         if (kind === 'task.control' && typeof input?.id === 'string' && (input.action === 'stop' || input.action === 'restart' || input.action === 'cancel')) {
