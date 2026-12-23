@@ -7,6 +7,7 @@ const GLOBAL_EXTENSION_FILES: Record<string, string[]> = {
 	"pi-ascii": ["extensions/pi-ascii.ts"],
 	"plan-only": ["extensions/plan-only.ts"],
 	"session-default-model": ["extensions/session-default-model.ts"],
+	"openai-usage": ["extensions/openai-usage.ts"],
 };
 
 function exists(filePath: string): boolean {

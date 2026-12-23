@@ -17,6 +17,7 @@ import guardrails from "./global/guardrails.js";
 import piAscii from "./global/pi-ascii.js";
 import planOnly from "./global/plan-only.js";
 import sessionDefaultModel from "./global/session-default-model.js";
+import openAIUsage from "./global/openai-usage.js";
 import { registerContext7Mcp } from "./global/context7-mcp.js";
 import registerCoreProcessSkills from "./core-process-skills.js";
 import {
@@ -70,6 +71,7 @@ export default function eregion(pi: ExtensionAPI): void {
 	if (missing.has("pi-ascii")) piAscii(pi);
 	if (missing.has("plan-only")) planOnly(pi);
 	if (missing.has("session-default-model")) sessionDefaultModel(pi);
+	if (missing.has("openai-usage")) openAIUsage(pi);
 
 	// Skills need name-aware fallback handling: package manifests are loaded
 	// before the extension can inspect project/global skills, which would make a
