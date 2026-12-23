@@ -104,9 +104,20 @@ export function RunEvidence({ task, send, disabled }: { task: ProjectTask; send:
       </details>)}
       {run.sequence && <PhaseGraph definition={run.sequence.definition} state={run.sequence} />}
       <WorkflowApproval row={task} send={send} disabled={disabled} />
+      {!!task.savedFeatures?.length && <div className="actions">
+        {task.savedFeatures.map(({ runId, commit }) => <button key={runId} className="secondary" disabled={disabled}
+          onClick={() => void send('workflow.review-saved', { id: task.id, runId: run.id, savedRunId: runId, commit })}>
+          Re-review saved feature · {task.route.repo} · {commit.slice(0, 8)} · run {runId.slice(0, 8)}
+        </button>)}
+        <p>Reuses the saved commit without rerunning the Builder. Candidate and required integration checks still apply.</p>
+      </div>}
       {task.status === 'blocked' && !task.manualStop && !task.repair && !task.merge && task.route.choice === 'approve' && run.phase === 'blocked' && !run.commit &&
-        <div className="actions"><button disabled={disabled} onClick={() => void send('workflow.retry', { id: task.id, runId: run.id })}>Retry {task.route.repo} workflow</button>
-          <p>Starts a fresh run and keeps the earlier run and its checkout for inspection.</p></div>}
+        <div className="actions">
+          {run.checkpoint && <button disabled={disabled} onClick={() => void send('workflow.resume', { id: task.id, runId: run.id, checkpointId: run.checkpoint!.id })}>Resume from {run.checkpoint.next === 'checks' ? 'required checks' : run.checkpoint.next === 'test' ? 'test verification' : run.checkpoint.next}</button>}
+          <button className="secondary" disabled={disabled} onClick={() => void send('workflow.retry', { id: task.id, runId: run.id })}>Start fresh · {task.route.repo}</button>
+          <p>{run.checkpoint ? `Resume restores work saved against ${run.checkpoint.base.slice(0, 8)}. Incomplete edits are not carried forward, and outstanding checks still require approval.`
+            : 'No verified checkpoint is available for this run. Starting fresh keeps the earlier checkout for inspection.'}</p>
+        </div>}
       {run.phase === 'feature-ready' && <div className="evidence">
         <h3>Feature ready</h3><p>{task.status === 'done' ? 'The workflow passed its required checks.' : 'Workflow checks passed. The local target is not yet confirmed landed.'}</p>
         <p>Feature revision <code data-testid="feature-commit">{run.commit}</code></p>

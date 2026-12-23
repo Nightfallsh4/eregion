@@ -59,6 +59,9 @@ export default async function provider(pi: ExtensionAPI) {
   const boundary = (next: 'tool' | 'model', signal?: AbortSignal) => project && !project.sequence
     ? broker<{ interrupt: boolean; instructions: string[] }>({ kind: 'agent-boundary', role, next }, signal)
     : Promise.resolve({ interrupt: false, instructions: [] });
+  const testWorkflow = project?.workflow === 'pbt' || project?.workflow === 'dpbt';
+  const testCommands = role === 'tester' && testWorkflow && !project?.sequence
+    ? ` For test verification, the only approved-for-request shell checks are these exact pinned commands: ${JSON.stringify(project.required.map((name) => project.commands[name]))}. They require operator approval. Do not substitute commands from README, package scripts, or another repo. Report status=pass only with executed evidence covering the scenarios. If the available checks do not verify a scenario, report status=fail with an actionable issue describing the missing check; do not invent evidence or return status=blocked.` : '';
   const capabilities = await broker<BrokerModel>({ kind: 'capabilities' });
   pi.registerProvider('esf', {
     api: 'esf-unix', baseUrl: 'http://127.0.0.1', apiKey: 'ipc-only',
@@ -70,7 +73,7 @@ export default async function provider(pi: ExtensionAPI) {
         const messages = instructions.length ? [...context.messages, { role: 'user',
           content: `Operator intervention (within the approved scope):\n${instructions.join('\n')}`, timestamp: Date.now() }] : context.messages;
         const scope = project ? `\n\nESF workspace policy: read the pinned checkout at /workspace. No web or documentation lookup is available. Use the files in this checkout; do not emit a Get-Docs request for external documentation. Use these exact read-only Git commands (one at a time, no pipes or shell operators): ${gitInspection.join('; ')}.${canInspect ? ' Prefer esf_inspect_changes for a complete status, whitespace and diff inspection in one call.' : ''}${role === 'reviewer' ? ' Do not run quality commands or commit; the workflow handles those after review. For each reviewed acceptance criterion, report the evidence or what is missing. On failure include an issues array; each issue needs a stable id, a description of the defect, and actionable details. Never claim a pass without inspecting the evidence.' : ''}` : '';
-        return broker<AssistantMessage>({ kind: 'model', role, systemPrompt: `${context.systemPrompt ?? ''}${guidance}${scope}`, messages, tools: context.tools }, options?.signal);
+        return broker<AssistantMessage>({ kind: 'model', role, systemPrompt: `${context.systemPrompt ?? ''}${guidance}${scope}${testCommands}`, messages, tools: context.tools }, options?.signal);
       }).then((response) => {
         const message = { ...response, api: model.api, provider: model.provider, model: model.id };
         stream.push({ type: 'start', partial: message });
@@ -104,9 +107,13 @@ export default async function provider(pi: ExtensionAPI) {
       if (event.toolName === 'read' || (role === 'designer' ? isDraft : !protectedArtifact)) allowed = await workerFileAllowed('/workspace', event.toolName, path, !project);
     }
     if (!allowed) {
-      const reason = project && event.toolName === 'bash' && role === 'reviewer'
-        ? `Use esf_inspect_changes to read status, whitespace findings, and diff together. Reviewer shell access is limited to these exact commands: ${gitInspection.join('; ')}`
-        : 'This tool or path is outside the assigned role or repo scope';
+      const unpinnedNpmTest = event.toolName === 'bash' && command === 'npm test' && role === 'tester' && project && testWorkflow &&
+        !project.sequence && !project.required.some((name) => project.commands[name] === command);
+      if (unpinnedNpmTest) await broker({ kind: 'unpinned-npm-test', role, nativeRunId: process.env.ESF_NATIVE_RUN_ID }).catch(() => {});
+      const reason = unpinnedNpmTest ? 'npm test is not pinned as a required check in this repository’s .pi/quality.json. It was not run.'
+        : project && event.toolName === 'bash' && role === 'reviewer'
+          ? `Use esf_inspect_changes to read status, whitespace findings, and diff together. Reviewer shell access is limited to these exact commands: ${gitInspection.join('; ')}`
+          : 'This tool or path is outside the assigned role or repo scope';
       if (project) await broker({ kind: 'agent-tool', role, label: `${event.toolName}: ${command ?? path ?? ''}`, failed: true, output: reason }).catch(() => {});
       return { block: true, reason };
     }

@@ -52,15 +52,19 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
       : [write('status.test.sh', 'test "$(cat status.txt)" = Available\n', 'author-test')];
   }
   if (workflow !== 'b' && /Task: Verify the implementation/.test(task)) {
-    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-run-tests', name: 'bash', arguments: { command: check } }];
+    const command = task.includes('fixture-unpinned-npm-test') ? 'npm test' : check;
+    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-run-tests', name: 'bash', arguments: { command } }];
+    if (command === 'npm test' && turns[0].isError) return report('test', { testStage: 'verification', status: 'blocked' });
     const failed = turns.some((entry) => entry.isError);
-    return report('test', { testStage: 'verification', status: failed ? 'fail' : 'pass', testRuns: [{ name: 'unit', command: check, exitCode: failed ? 1 : 0 }],
+    return report('test', { testStage: 'verification', status: failed ? 'fail' : 'pass', testRuns: [{ name: command === 'npm test' ? 'npm-suite' : 'unit', command, exitCode: failed ? 1 : 0 }],
       testerPlanClearance: [{ id: 'CASE-1', evidence: 'Checked the actual status file.', status: failed ? 'failed' : 'passed' }] });
   }
   if (workflow !== 'b' && /Task: Review build iteration/.test(task)) {
     if (!turns.length) return [{ type: 'toolCall', id: 'fixture-review-diff', name: 'esf_inspect_changes', arguments: {} }];
     const sawActualDiff = turns.some((entry) => entry.toolName === 'esf_inspect_changes' && !entry.isError && JSON.stringify(entry.content).includes('+Available'));
-    const missing = task.includes('fixture-missing-criteria') || !sawActualDiff ||
+    const unchangedRepair = task.includes('fixture-unchanged-repair') && task.includes('Fix only this unmet approved requirement');
+    const missing = task.includes('fixture-missing-criteria') || (!sawActualDiff && !unchangedRepair) ||
+      (task.includes('fixture-resume-review') && !task.includes('Resuming from the saved phase checkpoint')) ||
       (task.includes('fixture-retry-after-block') && !task.includes('Retry of blocked workflow'));
     return report('review', { status: 'pass', reviewedAcceptanceCriteria: missing ? [] : [criterion],
       gitDiffSummary: 'The status label changed from Ready to Available.' });
@@ -73,6 +77,16 @@ function scripted(context: Context, workflow: BuiltInWorkflow): (TextContent | T
       arguments: { url: probe[1], method: 'GET', reason: 'Read the disposable fixture endpoint' } }];
     if (!results.some((message) => message.toolName === 'write')) return [write('status.txt', 'Incorrect\n', 'initial-integration-failure')];
     return [{ type: 'text', text: 'Wrote the initial status label for integration review.' }];
+  }
+  if (task.includes('fixture-resume-build') && !task.includes('Resuming from the saved phase checkpoint')) {
+    if (!turns.length) return [write('partial.txt', 'Incomplete edits must not be reused.', 'partial')];
+    throw new Error('Fixture stopped before producing a Builder handoff');
+  }
+  if (task.includes('fixture-unchanged-repair') && task.includes('Fix only this unmet approved requirement')) return report('build', { buildStage: 'completed' });
+  if (task.includes('fixture-distinct-repairs') && task.includes('Fix only this unmet approved requirement')) {
+    if (!turns.length) return [{ type: 'toolCall', id: 'fixture-read-repair-base', name: 'read', arguments: { path: 'status.txt' } }];
+    if (turns.length === 1) return [write('status.txt', JSON.stringify(turns[0].content).includes('Still wrong A') ? 'Still wrong B\n' : 'Still wrong A\n')];
+    return [{ type: 'text', text: 'Changed the label in a way that does not satisfy the requirement.' }];
   }
   const usedTool = turns.length || workflow === 'b' && context.messages.some((message) => message.role === 'toolResult');
   const qualified = /Change only (api|web)\/status\.txt/.exec(task);
