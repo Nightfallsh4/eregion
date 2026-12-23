@@ -211,7 +211,7 @@ export async function runReviewWorkflow(
 		: path.join(cwd, RUNS_DIR, runId);
 	ensureDirectory(runDir);
 	const builderPlanPath =
-		resumeState?.builderPlanPath || reservePlanPath(cwd, request);
+		hosted?.resumeReview?.plan.builderPlanPath || resumeState?.builderPlanPath || reservePlanPath(cwd, request);
 	const state: WorkflowState = resumeState || {
 		workflowName: useDesignReview ? "dpbr" : "pbr",
 		workflowId,
@@ -394,6 +394,11 @@ export async function runReviewWorkflow(
 			update: (output) => updateUI(ctx, state, output),
 		});
 	try {
+		if (hosted?.resumeReview) {
+			validateReviewPlanHandoff(hosted.resumeReview.plan, builderPlanPath);
+			assertAcceptanceCriteria(cwd, builderPlanPath);
+			state.handoffs.push(hosted.resumeReview.plan);
+		}
 		let plan = state.handoffs.find((handoff) => handoff.phase === "plan");
 		while (!plan) {
 			state.phase = "plan";
@@ -456,6 +461,7 @@ export async function runReviewWorkflow(
 			state.handoffs.push(plan);
 			saveState(cwd, state, pi);
 		}
+		if (!hosted?.resumeReview?.build) await hosted?.recordReviewCheckpoint?.(plan);
 		let priorIssues: TestIssue[] = [];
 		let candidate:
 			| ReturnType<NonNullable<FactoryWorkflowInvocation["reviewerCandidate"]>>
@@ -473,13 +479,11 @@ export async function runReviewWorkflow(
 							iteration,
 						)
 					: `Fix only these Reviewer issues using superpowers:test-driven-development, including tests and verification. Do not commit.\n${JSON.stringify(priorIssues)}`;
-			const buildResult = await runBuilderWithGetDocs(
-				task,
-				`build-${iteration}`,
-			);
-			const build = requireHandoff(buildResult, "build", iteration);
+			const build = (iteration === 1 ? hosted?.resumeReview?.build : undefined) ??
+				requireHandoff(await runBuilderWithGetDocs(task, `build-${iteration}`), "build", iteration);
 			state.handoffs.push(build);
 			saveState(cwd, state, pi);
+			if (iteration === 1) await hosted?.recordReviewCheckpoint?.(plan, build);
 			state.phase = "review";
 			// A Claude Reviewer's first turn is forced read-only; the Pi Reviewer keeps its one-turn plan-only commit exception.
 			const claudeReviewer =
@@ -543,7 +547,9 @@ export async function runReviewWorkflow(
 			if (review.status === 'pass' && hosted?.finalizeReview) {
 				await runRequiredQuality(cwd, config, controller.signal, state, 'final-review', iteration);
 				review.commitSha = hosted.finalizeReview();
-				if (review.commitSha !== gitHead(cwd) || review.commitSha === baselineHead) throw new Error('Isolated reviewer finalization did not produce a feature commit');
+				if (review.commitSha !== gitHead(cwd) || review.commitSha === baselineHead && hosted.unchangedRepairBase !== baselineHead) {
+					throw new Error('Isolated reviewer finalization did not produce a feature commit');
+				}
 				state.reviewCommitSha = review.commitSha;
 				state.status = 'completed';
 				state.completedAt = Date.now();

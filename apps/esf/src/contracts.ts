@@ -34,6 +34,8 @@ export type RunSpec = {
   workflow: import('./tasks/routing.js').BuiltInWorkflow;
   workspace: import('./execution/workspace.js').Workspace;
   access?: { task: string; repo: string; repoRoot: string };
+  repairBase?: { runId: string; commit: string };
+  resumeFrom?: { runId: string; checkpointId: string };
   project?: { request: string; repo?: string; brief?: string; commands: Record<string, string>; required: string[]; envChecks?: string[]; handoffs?: import('./tasks/handoff.js').HandoffRef[];
     pins?: import('./project/capabilities.js').PinnedCapabilities;
     sequence?: import('./project/workflow-schema.js').CustomWorkflowDefinition; requirements?: string[] };
@@ -44,6 +46,8 @@ export type RunObservation = RunRef & {
   phase: 'starting' | 'build' | 'waiting-for-design' | 'waiting-for-check' | 'checking' | 'verified' | 'feature-ready' | 'rejected' | 'blocked';
   nativeRunId?: string;
   commit?: string;
+  unchangedRepairBase?: { runId: string; commit: string };
+  checkpoint?: import('./execution/run-checkpoint.js').Checkpoint;
   detail?: string;
   handoff?: string;
   nativeChecks?: import('./tasks/handoff.js').NativeCheck[];

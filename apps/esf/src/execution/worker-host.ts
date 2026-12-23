@@ -15,6 +15,7 @@ import { operatorModel } from './provider-access.js';
 import { ModelRequestFailure } from './model-request.js';
 import { sandboxArgs } from './sandbox.js';
 import { maxFrame, workerSocket } from './worker-wire.js';
+import { loadPhaseCheckpoint, savePhaseCheckpoint, validCheckpointPayload, type Checkpoint } from './run-checkpoint.js';
 import { displayText, isAgentRole, openAgentSession } from './agent-session.js';
 import { openAccessPolicy } from './access-policy.js';
 import { mediatedConnect, mediatedHttp } from './network-mediator.js';
@@ -38,6 +39,8 @@ let nativeRunId: string | undefined;
 let permitted = false;
 let denied: 'design' | 'check' | undefined;
 let checkedCommit: string | undefined;
+let unchangedRepairBase: RunSpec['repairBase'];
+let checkpoint: Checkpoint | undefined;
 let handoff: string | undefined;
 let nativeChecks: RunObservation['nativeChecks'];
 let nativeHandoff: RunObservation['nativeHandoff'];
@@ -54,10 +57,11 @@ const deadline = AbortSignal.timeout(runEndsAt - Date.now());
 
 async function status(phase: RunObservation['phase'], detail?: string, terminal = false) {
   const value: WorkerStatus = { id, phase, nativeRunId: nativeRunId || undefined, detail, handoff, nativeChecks, nativeHandoff, design,
+    checkpoint: permitted || denied ? undefined : checkpoint,
     ...(phase === 'waiting-for-check' && approvalEndsAt && spec.project ? { checkApproval: {
       expiresAt: approvalEndsAt,
       checks: spec.project.required.map((name) => ({ name, command: displayText(spec.project!.commands[name], 4000) })),
-    } } : {}), ...(phase === 'verified' ? { commit: checkedCommit } : {}), ...(terminal ? {} : { owner }) };
+    } } : {}), ...(phase === 'verified' ? { commit: unchangedRepairBase ? undefined : checkedCommit, unchangedRepairBase } : {}), ...(terminal ? {} : { owner }) };
   await atomicWrite(join(dir, 'status.json'), JSON.stringify(value));
 }
 
@@ -77,10 +81,11 @@ async function main() {
   let accessCalls = 0;
   const lastSystemPrompt = new Map<string, string>();
   let modelFailure: { role: string; detail: string } | undefined;
+  let unpinnedNpmTest = false;
   const brokerDir = await mkdtemp(join(tmpdir(), 'esf-broker-'));
   const endpoint = join(brokerDir, 'worker.sock');
   async function dispatch(request: { kind?: string; messages?: Context['messages']; nativeRunId?: string; commit?: string; phase?: string;
-    role?: string; state?: string; next?: string; label?: string; durationMs?: number; failed?: boolean; missingIssues?: boolean; output?: string;
+    role?: string; state?: string; next?: string; label?: string; durationMs?: number; failed?: boolean; missingIssues?: boolean; unchangedRepair?: boolean; output?: string; checkpoint?: unknown;
     systemPrompt?: string; tools?: Context['tools']; source?: string; summary?: string; entry?: string; text?: string;
     name?: string; method?: string; url?: string; reason?: string; keys?: string[]; accessMode?: string; check?: string; host?: string; port?: number }, signal: AbortSignal) {
     if (request.kind === 'capabilities') return model.capabilities;
@@ -92,7 +97,14 @@ async function main() {
     }
     const role = request.role === 'getDocs' ? 'get-docs' : request.role;
     if (agents && isAgentRole(role)) {
+      if (request.kind === 'unpinned-npm-test' && role === 'tester' && spec.project && !spec.project.sequence &&
+        (spec.workflow === 'pbt' || spec.workflow === 'dpbt') && nativeRunId && request.nativeRunId === nativeRunId &&
+        !spec.project.required.some((name) => spec.project!.commands[name] === 'npm test')) {
+        unpinnedNpmTest = true;
+        return true;
+      }
       if (request.kind === 'agent-event' && /^(?:started|finished)$/.test(request.state ?? '') && /^[\w -]{1,70}$/.test(request.phase ?? '')) {
+        if (role === 'tester' && request.state === 'started' && request.phase?.startsWith('test-verification-')) unpinnedNpmTest = false;
         await agents.event(role, request.phase!, request.state === 'started'); return true;
       }
       if (request.kind === 'agent-entry' && (request.entry === 'prompt' || request.entry === 'handoff-sent' || request.entry === 'handoff-received') &&
@@ -182,6 +194,12 @@ async function main() {
       }
       return response;
     }
+    if (request.kind === 'phase-checkpoint' && spec.project && !spec.project.sequence && !spec.repairBase && !permitted && !denied &&
+      nativeRunId && request.nativeRunId === nativeRunId && validCheckpointPayload(spec.workflow, request.checkpoint)) {
+      checkpoint = await savePhaseCheckpoint(dir, id, nativeRunId, spec, request.checkpoint);
+      await status('build');
+      return true;
+    }
     if (request.kind === 'before-check' && !denied && !checkedCommit && ++checks <= (spec.project ? 100 : 4) &&
       typeof request.nativeRunId === 'string' && /^[\w.-]{1,100}$/.test(request.nativeRunId) &&
       (!nativeRunId || request.nativeRunId === nativeRunId)) {
@@ -218,7 +236,6 @@ async function main() {
       return true;
     }
     if (request.kind === 'result' && permitted && !checkedCommit && request.nativeRunId === nativeRunId && /^[a-f0-9]{40}$/.test(request.commit ?? '')) {
-      checkedCommit = request.commit;
       const report = (request as { handoff?: RunObservation['nativeHandoff'] }).handoff;
       if (spec.project && report && typeof report.summary === 'string' && typeof report.phase === 'string') {
         handoff = displayText(report.summary, 4000);
@@ -231,6 +248,15 @@ async function main() {
         results.every((check, index) => check?.name === spec.project!.required[index] && check.exitCode === 0)) {
         nativeChecks = results.map(({ name, exitCode }) => ({ name, exitCode }));
       }
+      if (request.unchangedRepair === true) {
+        const repair = spec.repairBase;
+        const phase = spec.workflow.endsWith('r') ? 'review' : spec.workflow === 'b' ? 'build' : 'test';
+        if (!repair || spec.project?.sequence || repair.commit !== request.commit || repair.commit !== spec.workspace.base || !nativeChecks ||
+          nativeHandoff?.phase !== phase || phase !== 'build' && nativeHandoff.status !== 'pass' ||
+          phase === 'test' && nativeHandoff.testStage !== 'verification') throw new Error('Unverified repair base');
+        unchangedRepairBase = repair;
+      }
+      checkedCommit = request.commit;
       return true;
     }
     throw new Error('Unrecognised or out-of-scope worker request');
@@ -328,7 +354,15 @@ async function main() {
       return;
     }
     const taskInput = join(brokerDir, 'task.json');
-    if (spec.project) await writeFile(taskInput, JSON.stringify({ ...spec.project, workflow: spec.workflow, resumeNative, runEndsAt }), { flag: 'wx', mode: 0o600 });
+    const resumePhase = spec.resumeFrom && await (async ({ runId, checkpointId }) => {
+      if (!/^[a-f0-9-]{36}$/.test(runId) || runId === id) throw new Error('Invalid checkpoint source run');
+      const sourceDir = join(dirname(dir), runId);
+      const prior = JSON.parse(await readFile(join(sourceDir, 'intent.json'), 'utf8')) as { id: string; spec: RunSpec };
+      if (prior.id !== runId || prior.spec.assignmentId !== spec.assignmentId || prior.spec.workspace.base !== spec.workspace.base ||
+        prior.spec.workflow !== spec.workflow || JSON.stringify(prior.spec.project) !== JSON.stringify(spec.project)) throw new Error('Stale checkpoint launch intent');
+      return loadPhaseCheckpoint(sourceDir, runId, prior.spec, checkpointId);
+    })(spec.resumeFrom);
+    if (spec.project) await writeFile(taskInput, JSON.stringify({ ...spec.project, workflow: spec.workflow, repairBase: spec.repairBase, resumeNative, resumePhase, runEndsAt }), { flag: 'wx', mode: 0o600 });
     const args = sandboxArgs(spec.workspace.privateRepo, ['node', '/runtime/bin/esf/workflow.mjs'], [
       { host: runtime, guest: '/runtime', readonly: true },
       { host: nodeModules, guest: '/runtime/node_modules', readonly: true },
@@ -355,6 +389,9 @@ async function main() {
     else if (code === 0 && checkedCommit) await status('verified', undefined, true);
     else {
       if (modelFailure) failed = `The ${modelFailure.role} model request failed. ${modelFailure.detail}`;
+      else if (unpinnedNpmTest && failed === `The isolated /${spec.workflow} worker did not return passing evidence`) {
+        failed = 'The Tester could not complete verification: npm test is not pinned as a required check in this repository’s .pi/quality.json. To run the suite, add it to the target branch’s required checks, then retry and approve the checks.';
+      }
       throw new Error(failed);
     }
   } finally {

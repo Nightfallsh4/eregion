@@ -85,14 +85,23 @@ test('onboarding reports progress, updates the brief, and chat follows the lates
   } finally { await rm(temp, { recursive: true, force: true }); }
 });
 
-for (const scenario of ['checks', 'design', 'repository tests'] as const) {
+for (const scenario of ['checks', 'design', 'repository tests', 'checkpoint resume', 'saved feature'] as const) {
   test(`overview can resolve ${scenario} without opening the run`, async ({ page }) => {
     const temp = await mkdtemp(join(tmpdir(), 'esf-overview-decision-'));
     const root = join(temp, 'project');
     const repo = join(root, 'api');
     const design = scenario === 'design';
     const recovery = scenario === 'repository tests';
-    const workflow = design ? 'dpbr' : 'b';
+    const resume = scenario === 'checkpoint resume';
+    const savedFeature = scenario === 'saved feature';
+    let reviewed = 0;
+    if (resume) test.setTimeout(55_000);
+    const approvalTimeout = process.env.ESF_TEST_CHECK_APPROVAL_MS;
+    const resetApprovalTimeout = () => {
+      if (approvalTimeout === undefined) delete process.env.ESF_TEST_CHECK_APPROVAL_MS;
+      else process.env.ESF_TEST_CHECK_APPROVAL_MS = approvalTimeout;
+    };
+    const workflow = design ? 'dpbr' : resume ? 'pbr' : 'b';
     try {
       await mkdir(join(repo, '.pi'), { recursive: true });
       await git(repo, 'init', '--initial-branch=dev', '--template=');
@@ -107,9 +116,10 @@ for (const scenario of ['checks', 'design', 'repository tests'] as const) {
       const project = await registerInstance(root, join(temp, 'state'));
       const proposal = await proposeRepoSetup({ root, state: project.state, path: 'api', target: 'dev' });
       await enrolRepo({ root, state: project.state, proposalId: proposal.id });
+      if (resume) process.env.ESF_TEST_CHECK_APPROVAL_MS = '1500';
       const service = await startEsf({ project, testProvider: true, reviewFeature: recovery ? async (task) => ({
         accept: !!task.merge?.evidence?.passed, reason: task.merge?.evidence?.passed ? 'Repository tests passed.' : 'Repository tests did not run.',
-      }) : undefined, managerTurn: async () => ({
+      }) : savedFeature ? async () => ({ accept: ++reviewed > 1, reason: 'Fixture landing review.' }) : undefined, managerTurn: async () => ({
         kind: 'task', title: 'Update status label', instruction: 'Change status.txt from Ready to Available', integrationRequired: false,
         assignments: [{ repo: 'api', workflow, reason: 'Test a guarded decision.', instruction: 'Change status.txt from Ready to Available' }],
       }) });
@@ -121,6 +131,31 @@ for (const scenario of ['checks', 'design', 'repository tests'] as const) {
         const queue = page.getByRole('region', { name: 'Waiting for you', exact: true });
         await queue.getByRole('button', { name: 'Approve brief', exact: true }).click();
         await queue.getByRole('button', { name: 'Approve & start' }).click();
+        if (savedFeature) {
+          await queue.getByRole('button', { name: 'Approve checks' }).click({ timeout: 20_000 });
+          await expect(page.getByTestId('task-status')).toHaveText('Blocked', { timeout: 20_000 });
+          expect(await git(repo, 'rev-parse', 'dev')).toBe(base);
+          await page.getByRole('link', { name: 'Open task' }).first().click();
+          await expect(page.getByText(/Candidate and required integration checks still apply/)).toBeVisible();
+          await page.getByRole('button', { name: /^Re-review saved feature · api ·/ }).click();
+          await expect(page.getByRole('status').filter({ hasText: /^Done$/ })).toBeVisible({ timeout: 20_000 });
+          expect(reviewed).toBe(2);
+          return;
+        }
+        if (resume) {
+          await expect(page.getByTestId('task-status')).toHaveText('Blocked', { timeout: 25_000 });
+          resetApprovalTimeout();
+          expect(await git(repo, 'rev-parse', 'dev')).toBe(base);
+          await page.getByRole('link', { name: 'Open task' }).first().click();
+          const resumeButton = page.getByRole('button', { name: 'Resume from required checks', exact: true });
+          await expect(resumeButton).toBeVisible();
+          await expect(page.getByRole('button', { name: 'Start fresh · api', exact: true })).toBeVisible();
+          await expect(page.getByText(/Incomplete edits are not carried forward/)).toBeVisible();
+          await resumeButton.click();
+          await page.getByRole('button', { name: 'Approve checks' }).click({ timeout: 20_000 });
+          await expect(page.getByRole('status').filter({ hasText: /^Done$/ })).toBeVisible({ timeout: 20_000 });
+          return;
+        }
         if (recovery) {
           await queue.getByRole('button', { name: 'Approve checks' }).click({ timeout: 20_000 });
           const approve = queue.getByRole('button', { name: 'Approve & run npm test', exact: true });
@@ -143,7 +178,10 @@ for (const scenario of ['checks', 'design', 'repository tests'] as const) {
         await expect(page.getByText('Blocked', { exact: true })).toBeVisible();
         expect(await git(repo, 'rev-parse', 'dev')).toBe(base);
       } finally { await service.close(); }
-    } finally { await rm(temp, { recursive: true, force: true }); }
+    } finally {
+      if (resume) resetApprovalTimeout();
+      await rm(temp, { recursive: true, force: true });
+    }
   });
 }
 

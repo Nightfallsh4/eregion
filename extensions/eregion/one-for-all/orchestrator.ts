@@ -186,8 +186,9 @@ export async function runWorkflow(
 		? path.dirname(path.resolve(resumeState.activityLogPath))
 		: path.join(cwd, RUNS_DIR, runId);
 	ensureDirectory(runDir);
-	const persistedBuilderPlanPath = resumeState?.builderPlanPath;
-	const persistedTesterPlanPath = resumeState?.testerPlanPath;
+	const resumePaired = esfWorkflow()?.resumePaired;
+	const persistedBuilderPlanPath = resumePaired?.plan.builderPlanPath ?? resumeState?.builderPlanPath;
+	const persistedTesterPlanPath = resumePaired?.plan.testerPlanPath ?? resumeState?.testerPlanPath;
 	const hasPersistedPlanPaths = Boolean(
 		persistedBuilderPlanPath && persistedTesterPlanPath,
 	);
@@ -483,6 +484,15 @@ export async function runWorkflow(
 			Parameters<typeof runSubagent>[0]["onSession"]
 		> = (record) => recordAgentSession(cwd, state, pi, record);
 		saveState(cwd, state, pi);
+		if (resumePaired) {
+			validatePlanHandoff(resumePaired.plan, planPaths);
+			assertPlanOutputsExist(cwd, planPaths);
+			state.handoffs.push(resumePaired.plan);
+			if (resumePaired.build && resumePaired.author) {
+				validateAuthoringHandoff(resumePaired.author);
+				state.handoffs.push(resumePaired.build, resumePaired.author);
+			}
+		}
 		let planHandoff: PhaseHandoff | undefined = hasPersistedPlanPaths
 			? state.handoffs.find((handoff) => handoff.phase === "plan")
 			: undefined;
@@ -1170,6 +1180,8 @@ export async function runWorkflow(
 			}
 		}
 
+		if (planHandoff && !resumePaired?.build) await hosted?.recordPairedCheckpoint?.(planHandoff);
+
 		// Build and test authoring start together on iteration one. Promise.all
 		// is intentionally awaited before verification starts: test execution has
 		// a hard builder-complete barrier.
@@ -1517,6 +1529,7 @@ export async function runWorkflow(
 					updateUI(ctx, state, completionResult.output);
 				}
 			}
+			if (isInitialBuild && testAuthorHandoff) await hosted?.recordPairedCheckpoint?.(planHandoff, buildHandoff, testAuthorHandoff);
 			await runLintGate("build", state.iteration, async (diagnostics) => {
 				const lintFixResult = await runBuilderWithGetDocs(
 					buildLintRepairTask(diagnostics, state.iteration),

@@ -212,6 +212,13 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         if (kind === 'landing.npm-test' && typeof input?.id === 'string' && typeof input.runId === 'string') {
           return send(res, 202, await manager.approveRepositoryTests(input.id, input.runId, requestId));
         }
+        if (kind === 'workflow.resume' && typeof input?.id === 'string' && typeof input.runId === 'string' && typeof input.checkpointId === 'string') {
+          return send(res, 202, await manager.resumeWorkflow(input.id, input.runId, input.checkpointId, requestId));
+        }
+        if (kind === 'workflow.review-saved' && typeof input?.id === 'string' && typeof input.runId === 'string' &&
+          typeof input.savedRunId === 'string' && typeof input.commit === 'string') {
+          return send(res, 202, await manager.reviewSavedWorkflow(input.id, input.runId, input.savedRunId, input.commit, requestId));
+        }
         if (kind === 'workflow.retry' && typeof input?.id === 'string' && typeof input.runId === 'string') {
           return send(res, 202, await manager.retryWorkflow(input.id, input.runId, requestId));
         }

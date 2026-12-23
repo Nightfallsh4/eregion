@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseQualityConfig } from '../../../../extensions/eregion/one-for-all/quality.js';
 import { parseQuality, type RepoEnrollment } from '../bootstrap/onboard-repo.js';
-import type { Choice, RunSpec } from '../contracts.js';
+import { ActionConflict, type Choice, type RunSpec } from '../contracts.js';
 import { atomicWrite, canonicalOwnedDirectory } from '../project/config.js';
 import { processIdentity, type WorkerStatus } from './pi-adapter.js';
 import { canonicalRepo, createPinnedWorktree, git, oid, qualityPath, readRepoFile, safeRelativeFile, seedRepo, targetOid } from './project-git.js';
@@ -25,12 +25,17 @@ export function projectRunDir(state: string, id: string) {
 export async function prepareProjectRun(options: RunnerOptions, enrollment: RepoEnrollment, id: string,
     assignmentId: string, request: string, brief?: string, handoffs?: NonNullable<RunSpec['project']>['handoffs'], workflow: RunSpec['workflow'] = 'b',
     repair?: { runId: string; commit: string; attempt: number }, parentId = assignmentId,
-    custom?: Pick<ProjectRunSpec['project'], 'sequence' | 'pins' | 'requirements'>): Promise<ProjectRunSpec> {
+    custom?: Pick<ProjectRunSpec['project'], 'sequence' | 'pins' | 'requirements'>,
+    continuation?: { resumeFrom: NonNullable<RunSpec['resumeFrom']>; source: ProjectRunSpec }): Promise<ProjectRunSpec> {
   await probeIsolation();
   const repo = await canonicalRepo(options.root, enrollment.path);
   const target = await targetOid(repo, enrollment.target);
   const branch = repair ? `refs/heads/esf/${repair.runId}` : `refs/heads/${enrollment.target}`;
   const base = repair?.commit ?? target;
+  if (continuation && (continuation.source.assignmentId !== assignmentId || continuation.source.project.repo !== enrollment.path ||
+    continuation.source.workflow !== workflow || continuation.source.workspace.base !== base || continuation.source.project.sequence || repair)) {
+    throw new ActionConflict('The checkpoint no longer matches the enrolled target and workflow');
+  }
   if (repair && (!/^[a-f0-9-]{36}$/.test(repair.runId) || !oid.test(base) ||
     await git(repo, 'rev-parse', '--verify', branch) !== base ||
     await git(repo, 'rev-parse', `${target}:${qualityPath}`) !== await git(repo, 'rev-parse', `${base}:${qualityPath}`))) {
@@ -60,8 +65,10 @@ export async function prepareProjectRun(options: RunnerOptions, enrollment: Repo
   await seedRepo(repo, branch, base, mirror);
   const worktree = await createPinnedWorktree(dir, mirror, base);
   const spec: ProjectRunSpec = { assignmentId, attempt: repair?.attempt ?? 1, workflow,
+    ...(repair && { repairBase: { runId: repair.runId, commit: repair.commit } }),
     access: { task: parentId, repo: enrollment.path, repoRoot: repo }, workspace: { base, featureRef: `refs/heads/esf/${id}`, privateRepo, worktree },
-    project: { request, repo: enrollment.path, brief, commands, required, envChecks, handoffs, ...custom } };
+    project: continuation?.source.project ?? { request, repo: enrollment.path, brief, commands, required, envChecks, handoffs, ...custom },
+    ...(continuation && { resumeFrom: continuation.resumeFrom }) };
   await writeFile(join(dir, 'intent.json'), JSON.stringify({ id, spec }), { flag: 'wx', mode: 0o600 });
   return spec;
 }
