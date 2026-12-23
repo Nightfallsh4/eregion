@@ -79,6 +79,34 @@ test('reduced_motion_keeps_decision_feedback', async ({ page }) => {
   } finally { await fixture.close(); }
 });
 
+test('factory floor reflows and stays dark under a light system preference', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixture = await open(page);
+  try {
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
+    await expect.poll(() => page.evaluate(() => [...document.fonts].some((font) =>
+      font.family.includes('IBM Plex Sans') && font.status === 'loaded'))).toBe(true);
+    const nav = page.getByRole('navigation', { name: 'Project pages' });
+    await expect(nav).toHaveCSS('position', 'fixed');
+    await expect(nav.getByRole('link', { name: 'Overview' })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('list', { name: 'Production stations' }).getByRole('listitem')).toHaveCount(4);
+    await page.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(page.getByText('No tasks match this filter.')).toBeVisible();
+    await page.setViewportSize({ width: 320, height: 740 });
+    const fits = () => page.evaluate(() => document.documentElement.scrollWidth === document.documentElement.clientWidth);
+    await expect.poll(fits).toBe(true);
+    await nav.getByRole('link', { name: 'Workflows' }).click();
+    await expect(page.getByRole('heading', { name: 'Workflows', exact: true })).toBeVisible();
+    await nav.getByRole('link', { name: 'Settings' }).click();
+    await page.getByRole('combobox', { name: 'Theme', exact: true }).selectOption('Custom');
+    await page.getByLabel('canvas', { exact: true }).fill('#ffffff');
+    await expect(page.getByRole('button', { name: 'Save project appearance and chat settings' })).toBeDisabled();
+    await expect.poll(fits).toBe(true);
+  } finally { await fixture.close(); }
+});
+
 test('approval deep links, portable appearance and completion receipt', async ({ page }) => {
   test.setTimeout(45_000);
   const fixture = await open(page);

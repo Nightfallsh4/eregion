@@ -15,6 +15,13 @@ import { useDrawerResize } from './useDrawerResize.js';
 import { FactoryFloor, type FloorFeedback } from './FactoryFloor.js';
 import { AppearanceSettings, paletteStyle } from './AppearanceSettings.js';
 
+const pageIcon = {
+  '/': 'M3 3h4v4H3z M9 3h4v4H9z M3 9h4v4H3z M9 9h4v4H9z',
+  '/workflows': 'M3 3h3v3H3z M10 10h3v3h-3z M4.5 6v5.5H10 M10 3h3m-1.5-1.5v3',
+  '/evidence': 'M4 2.5h5l3 3V13.5H4z M9 2.5v3h3 M6 9l1.5 1.5L10 8',
+  '/settings': 'M3 4h10M3 8h10M3 12h10 M6 2.5v3m4 1v3m-4 1v3',
+};
+
 const decisions: Record<string, [string, string, string]> = {
   'route.resolve': ['Routing approved', 'Routing rejected', 'Routing updated'], 'route.revise': ['', '', 'Routing revision requested'],
   'design.resolve': ['Design approved', 'Design rejected', 'Design decision saved'], 'decision.resolve': ['Checks approved', 'Checks rejected', 'Check decision saved'],
@@ -123,15 +130,21 @@ export function Project({ state, api, send: sendAction, disabled, connectionErro
   };
   const closeDrawer = () => { toggle.current?.focus(); setOpen(false); };
   return <div className="project-shell" style={{ ...paletteStyle(palette), '--nav-height': `${navHeight}px`, '--drawer-width': `${sizing.width}px` } as CSSProperties}>
-    <header ref={header} className="top project-top"><strong className="project-brand"><span aria-hidden="true">▣</span> {appearance.title}</strong>
-      <nav aria-label="Project pages">{[['/', 'Overview', overview || !!task && !run && !reviewId || !!approvalId && !settings], ['/workflows', 'Workflows', isRuns || !!run],
-        ['/evidence', 'Evidence', isEvidence || !!reviewId], ['/settings', 'Settings', settings || path === '/setup']].map(([page, label, current]) =>
-        <a key={`${page}`} href={`${page}`} aria-current={current ? 'page' : undefined} onClick={(event) => go(event, `${page}`)}>{label}</a>)}</nav>
-      <button ref={toggle} aria-expanded={open} aria-controls="conversation-sidebar" onKeyDown={(event) => { if (event.key === 'Escape' && open) closeDrawer(); }}
-        onClick={() => setOpen(!open)}>Project Manager</button>
+    <a className="skip-link" href="#main-content">Skip to content</a>
+    <header ref={header} className="top project-top">
+      <strong className="project-brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20V9l6 3V6l6 3V3l6 3v14H3Zm4-3h2m3 0h2m3 0h2" /></svg>{appearance.title}</strong>
+      <nav aria-label="Project pages"><span className="nav-label" aria-hidden="true">Workspace</span>
+        {([['/', 'Overview', !settings && !setup && (overview || !!task && !run && !reviewId || !!approvalId)], ['/workflows', 'Workflows', isRuns || !!run],
+          ['/evidence', 'Evidence', isEvidence || !!reviewId], ['/settings', 'Settings', settings || setup]] as const).map(([page, label, current]) =>
+          <a key={page} href={page} aria-current={current ? 'page' : undefined} onClick={(event) => go(event, page)}>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d={pageIcon[page]} /></svg>{label}
+          </a>)}
+      </nav>
+      <button className="manager-toggle secondary" ref={toggle} aria-expanded={open} aria-controls="conversation-sidebar" onKeyDown={(event) => { if (event.key === 'Escape' && open) closeDrawer(); }}
+        onClick={() => setOpen(!open)}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3h11v8H7l-3 2.5V11H2.5z M5 6h6m-6 2.5h4" /></svg>Project Manager</button>
     </header>
     <div className={`project-layout${open ? ' with-drawer' : ''}${sizing.dragging ? ' resizing' : ''}`}>
-      <main>
+      <main id="main-content" tabIndex={-1}>
         {connectionError && <p className="error reconnecting" role="alert">{connectionError}</p>}
         <div role={overview || approvalId ? 'status' : undefined} aria-live="polite" className={feedback ? 'decision-feedback' : 'sr-only'} data-tone={feedback?.tone}>{feedback?.text}</div>
         {!settings && !setup && <PermissionSheet access={approvalId && state.access ? { ...state.access, requests: access ? [access] : [] } : state.access}
@@ -143,7 +156,7 @@ export function Project({ state, api, send: sendAction, disabled, connectionErro
             <ReviewPage task={task} api={api} disabled={disabled} reviewId={reviewId} /></article>
           : task && !approvalId ? <TaskPage key={task.id} task={task} messages={state.messages} send={send} disabled={disabled} go={go} api={api} capabilities={state.capabilities?.entries} />
           : settings ? <>
-          <p className="eyebrow">SETTINGS / PROJECT</p><h1>Settings</h1>
+          <h1>Settings</h1>
           <AppearanceSettings key={JSON.stringify(appearance)} appearance={appearance} send={send} disabled={disabled} />
           <section id="execution"><h2>Execution and repos</h2>
             <form key={`${state.limit}-${state.routingMode}`} onSubmit={(event) => {
@@ -171,8 +184,8 @@ export function Project({ state, api, send: sendAction, disabled, connectionErro
           {task && <p><a href={`/tasks/${task.id}`} onClick={(event) => go(event, `/tasks/${task.id}`)}>Task #{task.number} · {task.title}</a></p>}
           {!access && <ApprovalQueue state={state} api={api} go={go} send={send} disabled={disabled} focusApproval={approvalId} />}
           <p>Resolved requests do not require another response. <a href="/" onClick={(event) => go(event, '/')}>Back to Factory Floor</a></p>
-        </> : overview ? <FactoryFloor {...{ state, api, send, go, disabled, feedback, effects }} catchup={catchup || !!connectionError} />
-          : isRuns || isEvidence ? <><p className="eyebrow">PROJECT OPERATIONS / LOCAL ONLY</p><h1>{isRuns ? 'Workflows' : 'Evidence'}</h1>
+        </> : overview ? <FactoryFloor {...{ state, api, send, go, disabled, feedback, effects }} />
+          : isRuns || isEvidence ? <><h1>{isRuns ? 'Workflows' : 'Evidence'}</h1>
             <Workflows tasks={state.tasks} evidence={isEvidence} go={go} send={send} disabled={disabled} />
             {isEvidence && <section><h2>Integration reviews</h2>{state.tasks.flatMap((item) => (item.reviews ?? []).map((review) =>
               <div className="task-row" key={review.id}><a href={`/reviews/${review.id}`} onClick={(event) => go(event, `/reviews/${review.id}`)}>Task #{item.number} · {item.title}</a>

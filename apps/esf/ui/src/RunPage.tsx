@@ -12,7 +12,7 @@ export function RunPage({ row, go, send, disabled, agentId, earlier }: { row: Pr
   const phaseList = [...(row.route.workflow.startsWith('d') ? ['Design'] : []), ...(row.route.workflow === 'b' ? [] : ['Plan']),
     'Build', ...(row.route.workflow.endsWith('t') ? ['Test'] : row.route.workflow.endsWith('r') ? ['Review'] : []), 'Required checks'];
   return <article>
-    <p className="eyebrow">WORKFLOW / <a href={parent} onClick={(event) => go(event, parent)}>Task #{row.number} · {row.title}</a></p>
+    <p className="eyebrow">Workflow · <a href={parent} onClick={(event) => go(event, parent)}>Task #{row.number} · {row.title}</a></p>
     <h1>{row.route.repo} {workflowLabel(row.route)}</h1>
     <p role="status">{earlier ? 'Earlier run' : row.status === 'done' ? 'Landed' : taskStatus[row.status]}</p>
     {row.blocker && <p className="error">{row.blocker}</p>}

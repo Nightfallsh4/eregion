@@ -89,7 +89,7 @@ export function Setup({ api, onEnrolled }: { api: Api; onEnrolled: (row: RepoEnr
   }
 
   return <section aria-labelledby="setup-title">
-    <p className="eyebrow">PROJECT SETUP / LOCAL ONLY</p>
+    <p className="eyebrow">Local setup</p>
     <h1 id="setup-title">Set up a repository</h1>
     {state?.enrollments.map((row) => <p key={row.path}><strong>Enrolled</strong> · <code>{row.path}</code> → <code>{row.target}</code></p>)}
     <>

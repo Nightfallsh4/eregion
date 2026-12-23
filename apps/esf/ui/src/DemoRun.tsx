@@ -14,7 +14,7 @@ export function DemoRun({ task, disabled, decide }: {
   const run = task.run;
   const decision = task.decision;
   return <section aria-labelledby="assignment">
-    <p className="eyebrow">FIXTURE REPOSITORY · /b · REVIEW FIRST</p>
+    <p className="eyebrow">Fixture repository · /b · Review first</p>
     <h2 id="assignment">{task.blocker ? 'Workflow blocked' : run ? names[run.phase]
       : task.route === 'pending' ? 'Routing approval' : task.route === 'reject' ? 'Routing rejected' : 'Preparing isolated workspace'}</h2>
     {task.blocker ? <p className="error" role="status">{task.blocker}</p> : <>

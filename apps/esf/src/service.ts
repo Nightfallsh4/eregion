@@ -125,11 +125,13 @@ export async function startEsf(config: InstanceConfig): Promise<EsfService> {
         req.headers['sec-fetch-site'] === 'cross-site' && path !== '/' && !navigation) {
         return send(res, 403, { error: 'Not a same-origin request' });
       }
-      if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css)$/.test(path ?? ''))) {
+      if (req.method === 'GET' && (appPath || /^\/assets\/[\w.-]+\.(js|css|woff2)$/.test(path ?? ''))) {
         const name = appPath ? 'index.html' : path!.slice(1);
         const contents = await readFile(join(assets, name)).catch(() => null);
         if (!contents) return send(res, 404, { error: 'Build the dashboard first' });
-        res.writeHead(200, { 'Content-Type': name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8' });
+        const mediaType = name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' :
+          name.endsWith('.woff2') ? 'font/woff2' : 'text/html; charset=utf-8';
+        res.writeHead(200, { 'Content-Type': mediaType });
         res.end(contents);
         return;
       }

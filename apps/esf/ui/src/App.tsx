@@ -87,7 +87,7 @@ export function App() {
   return <>
     <header className="top"><strong>Eregion Software Factory</strong><span className="badge">Phase 1 · Local only</span></header>
     <main>
-      <p className="eyebrow">DISPOSABLE FIXTURE / DEV</p>
+      <p className="eyebrow">Disposable fixture</p>
       <h1>Factory floor</h1>
       <p>One disposable repository. Feature branch only; nothing lands on <code>dev</code>.</p>
       {error && <p className="error" role="alert">{error}</p>}
@@ -96,7 +96,7 @@ export function App() {
         {state.snapshot.task && <DemoRun task={state.snapshot.task} disabled={!connected || sending} decide={decide} />}
         <section aria-labelledby="manager">
           <h2 id="manager">Project Manager</h2>
-          <ol aria-label="Chat history">{state.snapshot.messages.map((message) => <li key={message.id}>{message.text}</li>)}</ol>
+          <ol className="chat-history" aria-label="Chat history">{state.snapshot.messages.map((message) => <li key={message.id}>{message.text}</li>)}</ol>
           {state.snapshot.task ? <p>This demo accepts one task per fixture.</p> : <form onSubmit={submit}>
             <p id="sample">Try: <q>{fixtureRequest}</q></p>
             <label htmlFor="message">Message</label>

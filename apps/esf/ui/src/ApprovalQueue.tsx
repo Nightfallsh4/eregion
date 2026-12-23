@@ -47,7 +47,7 @@ export function WorkflowApproval({ row, send, disabled }: { row: ProjectTask; se
     <h3>Approve the proposed design?</h3><p>{design.summary}</p>
     <details><summary>Inspect static mockup source</summary><pre>{design.source}</pre></details>
     <p>Design fingerprint <code>{design.digest.slice(0, 12)}</code></p>
-    <div className="actions">{(['approve', 'reject'] as const).map((choice) => <button key={choice} disabled={disabled}
+    <div className="actions">{(['approve', 'reject'] as const).map((choice) => <button key={choice} className={choice === 'reject' ? 'secondary' : undefined} disabled={disabled}
       onClick={() => void send('design.resolve', { id: run.id, digest: design.digest, choice })}>{choice === 'approve' ? 'Approve design' : 'Reject design'}</button>)}</div>
   </div>;
   return <div className="decision">
@@ -84,7 +84,7 @@ export function BriefApproval({ brief, briefDraft, send, disabled }: Pick<Projec
     <h3>{brief ? 'Proposed brief update' : 'Draft brief'}</h3>
     <p>Nothing changes until you approve. The draft does not block work.</p>
     <details><summary>Read proposed brief</summary><pre>{briefDraft}</pre></details>
-    <button disabled={disabled} onClick={() => void send('brief.approve', { draft: briefDraft })}>{brief ? 'Approve brief update' : 'Approve brief'}</button>
+    <button className="secondary" disabled={disabled} onClick={() => void send('brief.approve', { draft: briefDraft })}>{brief ? 'Approve brief update' : 'Approve brief'}</button>
   </>;
 }
 
@@ -97,7 +97,7 @@ function Question({ message, send, disabled }: { message: ProjectMessage; send: 
   </form>;
 }
 
-export function ApprovalQueue({ state, go, send, api, disabled, focusApproval }: { state: ProjectSnapshot; go: Go; send: SendAction; api: Api; disabled: boolean; focusApproval?: string }) {
+export function ApprovalQueue({ state, go, send, api, disabled, focusApproval, showEmpty = false }: { state: ProjectSnapshot; go: Go; send: SendAction; api: Api; disabled: boolean; focusApproval?: string; showEmpty?: boolean }) {
   const [showAll, setShowAll] = useState(false);
   const [setup, setSetup] = useState<SetupProposal>();
   const [enrolling, setEnrolling] = useState(false);
@@ -156,9 +156,11 @@ export function ApprovalQueue({ state, go, send, api, disabled, focusApproval }:
   ].sort((a, b) => a.since - b.since);
   const blockers = focusApproval ? [] : landings;
   const count = approvals.length + blockers.length;
-  if (!count && (focusApproval || !state.briefDraft)) return null;
-  return <section aria-label="Waiting for you" className="decision">
-    <h2>Waiting for you · {count}</h2>
+  if (!count && (focusApproval || !state.briefDraft)) return showEmpty ? <section className="approval-queue">
+    <h2>Approval queue</h2><p className="quiet-note">No requests in the approval queue.</p>
+  </section> : null;
+  return <section aria-label="Waiting for you" className="approval-queue">
+    <h2>Waiting for you <span className="queue-count" data-pending={count > 0}>{count}</span></h2>
     {setupError && <p className="error" role="alert">{setupError}</p>}
     {(focusApproval || showAll ? approvals : approvals.slice(0, 1)).map(({ element }) => element)}
     {!focusApproval && approvals.length > 1 && <button className="secondary" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>{showAll ? 'Show oldest request' : 'See other requests'}</button>}

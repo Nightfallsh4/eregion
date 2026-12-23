@@ -17,7 +17,7 @@ export const taskStatus: Record<ProjectTask['status'], string> = {
 export function TaskPage({ task, messages, send, disabled, go, api, capabilities = [] }: { task: ProjectTask; messages: ProjectMessage[]; send: SendAction; disabled: boolean; go: Go; api: Api; capabilities?: Capability[] }) {
   if (task.assignments) {
     const awaiting = task.assignments.filter((row) => row.status === 'needs-approval').length;
-    return <article><p className="eyebrow">TASK #{task.number}</p><h1>{task.title}</h1>
+    return <article><p className="eyebrow">Task #{task.number}</p><h1>{task.title}</h1>
       <p role="status"><strong>{task.status === 'cancelled' && task.partial ? 'Cancelled · partial merge retained' : task.partial && task.status !== 'cancelling' ? 'Partial merge' : taskStatus[task.status]}</strong>
         {awaiting > 0 && task.status !== 'needs-approval' && ` · ${awaiting} approval pending`}</p>
       {task.status === 'done' && <a href="#completion">Open completion summary</a>}
@@ -46,7 +46,7 @@ export function TaskPage({ task, messages, send, disabled, go, api, capabilities
   }
   const run = task.run;
   return <article>
-    <p className="eyebrow">TASK #{task.number} / {task.route.repo}</p>
+    <p className="eyebrow">Task #{task.number} · {task.route.repo}</p>
     <h1>{task.title}</h1>
     <p role="status"><strong>{taskStatus[task.status]}</strong></p>
     {task.status === 'done' && <a href="#completion">Open completion summary</a>}
