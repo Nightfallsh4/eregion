@@ -57,3 +57,13 @@ test('reads_are_scoped_paginated_and_bounded', () => {
   assert.match(readManagerTool(sources, 'get_task', { taskId: 't0', section: 'requirements' }).text, /private instruction 0/);
   assert.match(readManagerTool(sources, 'get_turn_queue', {}).text, /turn-2/);
 });
+
+test('run evidence renders nested check receipts without JSON or lost fields', () => {
+  const run = { id: 'run', phase: 'feature-ready', completedPhases: ['test'], briefRevision: 1, evidence: [{ requirement: 'Show Available',
+    source: 'tester', revision: 'pinned-feature', outcome: 'pass', checks: [{ name: 'unit', exitCode: 0 }] }] };
+  const task = { id: 'task', route: { repo: '.' }, run } as ProjectTask;
+  const result = readManagerTool({ tasks: [task], messages: [], turns: [], capabilities: undefined }, 'get_run', { runId: 'run', section: 'evidence' });
+  assert.match(result.text, /Show Available.*pinned-feature/);
+  assert.match(result.text, /unit: exit 0/);
+  assert.doesNotMatch(result.text, /\[object Object\]/);
+});

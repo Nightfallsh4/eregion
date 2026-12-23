@@ -1,5 +1,6 @@
 import type { Tool } from '@earendil-works/pi-ai';
 import type { ManagerTurn, ProjectMessage, ProjectTask, ResourceRef } from './manager.js';
+import type { RequirementEvidence } from './handoff.js';
 
 export type PmToolResult = { text: string; error?: boolean; resource?: ResourceRef; park?: boolean };
 export type PmToolExecutor = (name: string, args: Record<string, unknown>, ordinal: number, round?: number) => Promise<PmToolResult>;
@@ -46,6 +47,9 @@ export function renderEvidenceSection(section: string, revision: string, text: s
   return `## ${section} · ${revision}\n${text.slice(offset, end) || '(none)'}${end < text.length ? `\nNext offset: ${end}` : ''}`;
 }
 export const clip = (text: string, max = 1200) => text.length > max ? `${text.slice(0, max)}\n[Truncated]` : text;
+export const checkLine = ({ name, exitCode }: { name: string; exitCode: number | null }) => `${name}: ${exitCode === null ? 'no exit status' : `exit ${exitCode}`}`;
+export const requirementLine = ({ requirement, source, revision, outcome, summary, checks }: RequirementEvidence) =>
+  `- ${requirement} · ${source} @ ${revision} · ${outcome}${summary ? ` · ${summary}` : ''}${checks.length ? `\n  Checks: ${checks.map(checkLine).join('; ')}` : ''}`;
 const fail = (text: string): PmToolResult => ({ text, error: true });
 const summary = (row: ProjectTask) => `- #${row.number} ${row.id} · ${row.route.repo} · ${clip(row.title, 140)} · ${row.status} · route r${row.route.revision ?? 0}`;
 const runLine = (run: NonNullable<ProjectTask['run']>, row: ProjectTask) => `- ${run.id} · task ${row.id} · ${row.route.repo} · ${run.phase}`;
@@ -92,7 +96,7 @@ export function readManagerTool(source: PmSources, name: string, args: Record<st
       const section = args.section ?? 'summary';
       if (!['summary', 'progress', 'evidence'].includes(String(section))) return fail('Unknown run section.');
       const heading = runLine(run, task);
-      const text = section === 'evidence' ? [heading, run.commit, run.handoff, ...(run.evidence ?? []).map((row) => Object.values(row).flat().join(' · '))].filter(Boolean).join('\n')
+      const text = section === 'evidence' ? [heading, run.commit, run.handoff, ...(run.evidence ?? []).map(requirementLine), ...(run.nativeChecks ?? []).map(checkLine)].filter(Boolean).join('\n')
         : section === 'progress' ? [heading, run.detail, `Completed: ${run.completedPhases.join(', ')}`].filter(Boolean).join('\n') : heading;
       return { text: clip(text, 6000), resource: { kind: 'run', id: run.id } };
     }

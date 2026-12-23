@@ -20,7 +20,7 @@ import { ActionConflict, type ActionReceipt, type Choice, type DecisionAction, t
 import { operatorModel } from '../execution/provider-access.js';
 import type { Context } from '@earendil-works/pi-ai';
 import { renderManagerSystemPrompt, renderTurn } from './manager-context.js';
-import { actionTools, clip, evidencePageSize, readManagerTool, readTools, renderEvidenceSection, reviewTools, type PmToolExecutor, type PmToolResult } from './manager-tools.js';
+import { actionTools, checkLine, clip, evidencePageSize, readManagerTool, readTools, renderEvidenceSection, requirementLine, reviewTools, type PmToolExecutor, type PmToolResult } from './manager-tools.js';
 import { cancelProjectRun, launchProjectRun, observeProjectRun, prepareProjectRun, projectRunDir, publishProjectFeature, relayAgentControls, relayDesignChoice, relayProjectChoice, suspendProjectRun, type ProjectRunSpec, type RunnerOptions } from '../execution/project-runner.js';
 import { canonicalRepo, DirtyTarget, git, MovedTarget, oid, RepoBusy, targetOid } from '../execution/project-git.js';
 import { prepareCandidate, verifyCandidate, type MergeCandidate, type QualityEvidence } from '../execution/merge-candidate.js';
@@ -1090,9 +1090,9 @@ export async function startProjectManager(options: RunnerOptions & { turn?: Mana
               let text: string;
               switch (args.section) {
                 case 'requirements': text = `${task.instruction}\n${source.requirements.map((item) => `- ${item}`).join('\n')}`; break;
-                case 'checks': text = [task.run?.handoff, ...(task.run?.evidence ?? []).map((row) => Object.values(row).flat().join(' · ')),
-                  ...(task.run?.nativeChecks ?? []).map((row) => Object.values(row).flat().join(' · ')),
-                  ...((task.merge?.evidence?.checks ?? []).map(({ name, exitCode }) => `- ${name}: exit ${exitCode}`))].filter(Boolean).join('\n'); break;
+                case 'checks': text = [task.run?.handoff, ...(task.run?.evidence ?? []).map(requirementLine),
+                  `Native checks at ${request.featureCommit}`, ...(task.run?.nativeChecks ?? []).map(checkLine),
+                  ...(task.merge?.evidence ? [`Verified checks at ${task.merge.evidence.candidate}`, ...task.merge.evidence.checks.map(checkLine)] : [])].filter(Boolean).join('\n'); break;
                 case 'diff': text = evidence.diff; break;
                 case 'paths': text = evidence.paths.join('\n'); break;
                 default: return fail('Unknown evidence section.');
