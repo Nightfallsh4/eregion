@@ -14,7 +14,7 @@ test('usage totals include every reported attempt and preserve unknown usage', a
   assert.deepEqual(result, { calls: 3, input: 220, output: 22, cacheRead: 50, cacheWrite: 3, elapsedMs: 21, unknownUsageCalls: 1, incompleteCacheCalls: 1 });
 });
 
-test('baseline captures the actual PM provider request with historical and task markers', async () => {
+test('plain_turn_omits_transcript_queue_and_task', async () => {
   let captured: Context | undefined;
   const engine = { capabilities: { reasoning: false, contextWindow: 128000, maxTokens: 4096 }, async complete(context: Context) {
     captured = context;
@@ -26,7 +26,18 @@ test('baseline captures the actual PM provider request with historical and task 
     task: { id: 'task', instruction: 'TASK-BODY-SENTINEL' } as never, repo, repos: [repo] });
   assert.ok(captured);
   const request = JSON.stringify(captured);
-  assert.match(request, /OLD-HISTORY-SENTINEL/);
-  assert.match(request, /TASK-BODY-SENTINEL/);
+  assert.doesNotMatch(request, /OLD-HISTORY-SENTINEL|TASK-BODY-SENTINEL/);
   assert.match(request, /Hello/);
+  assert.ok(captured.tools?.some((tool) => tool.name === 'list_work'));
+  assert.match(captured.messages.map((message) => 'content' in message ? String(message.content) : '').join(), /task/);
+});
+
+test('budget_exhaustion_does_not_dispatch_an_incomplete_call', async () => {
+  const repo = { path: '.', target: 'dev' as const, commit: 'abc' };
+  let dispatched = 0;
+  const turn = modelManagerTurn('.', '', async () => ({ capabilities: { reasoning: false, contextWindow: 128000, maxTokens: 4096 },
+    async complete() { return { stopReason: 'length', content: [{ type: 'toolCall', id: 'cut', name: 'list_work', arguments: {} }] } as AssistantMessage; } }));
+  assert.equal((await turn({ message: { id: 'x', role: 'operator', text: 'Status?' }, history: [], repo, repos: [repo],
+    executeTool: async () => { dispatched++; return { text: 'unexpected' }; } })).kind, 'reply');
+  assert.equal(dispatched, 0);
 });
