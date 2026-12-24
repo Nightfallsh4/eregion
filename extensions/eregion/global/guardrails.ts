@@ -56,7 +56,14 @@ import {
 } from "./guardrail-policy.js";
 
 export default function (pi: ExtensionAPI) {
-	const pending = new Map<string, { command: string; cwd: string; snapshot: NonNullable<ReturnType<typeof snapshotPlainWorktrunkCreate>> }>();
+	const pending = new Map<
+		string,
+		{
+			command: string;
+			cwd: string;
+			snapshot: NonNullable<ReturnType<typeof snapshotPlainWorktrunkCreate>>;
+		}
+	>();
 	pi.registerCommand("guardrails-allow", {
 		description:
 			"Add a path to the project or global guardrails whitelist: /guardrails-allow project|global <path>",
@@ -111,11 +118,15 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		if (isToolCallEventType("bash", event)) {
-			const command = typeof event.input.command === "string" ? event.input.command : undefined;
+			const command =
+				typeof event.input.command === "string"
+					? event.input.command
+					: undefined;
 			const blocked = await guard(ctx, "bash", { command });
 			if (!blocked && command) {
 				const snapshot = snapshotPlainWorktrunkCreate(command, ctx.cwd);
-				if (snapshot) pending.set(event.toolCallId, { command, cwd: ctx.cwd, snapshot });
+				if (snapshot)
+					pending.set(event.toolCallId, { command, cwd: ctx.cwd, snapshot });
 			}
 			return blocked;
 		}
@@ -133,9 +144,10 @@ export default function (pi: ExtensionAPI) {
 			.join("\n");
 		const command = event.input.command;
 		if (typeof command !== "string") return undefined;
-		const granted = (entry && entry.command === command && entry.cwd === ctx.cwd
-			? grantPlainWorktrunkCreate(entry.snapshot, ctx.cwd)
-			: undefined) ?? grantCreatedWorktrunkPath(command, output, ctx.cwd);
+		const granted =
+			(entry && entry.command === command && entry.cwd === ctx.cwd
+				? grantPlainWorktrunkCreate(entry.snapshot, ctx.cwd)
+				: undefined) ?? grantCreatedWorktrunkPath(command, output, ctx.cwd);
 		if (granted && ctx.hasUI)
 			ctx.ui.notify(
 				`Guardrails granted project access to new worktree: ${granted}`,

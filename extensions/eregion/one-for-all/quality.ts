@@ -152,11 +152,18 @@ function appendCaptured(current: string, chunk: Buffer | string): string {
 		: next;
 }
 
-type QualityApproval = (name: string, command: string, signal: AbortSignal) => Promise<boolean>;
+type QualityApproval = (
+	name: string,
+	command: string,
+	signal: AbortSignal,
+) => Promise<boolean>;
 const qualityApproval = new AsyncLocalStorage<QualityApproval>();
 
 /** Opt-in guard for hosted orchestration; normal terminal workflows are unchanged. */
-export function withQualityApproval<T>(approval: QualityApproval, run: () => Promise<T>): Promise<T> {
+export function withQualityApproval<T>(
+	approval: QualityApproval,
+	run: () => Promise<T>,
+): Promise<T> {
 	return qualityApproval.run(approval, run);
 }
 

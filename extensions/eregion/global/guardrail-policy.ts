@@ -260,8 +260,13 @@ function linkedWorktreePaths(cwd: string): Set<string> {
 	);
 }
 
-export function snapshotPlainWorktrunkCreate(command: string, cwd: string): { branch: string; paths: Set<string> } | undefined {
-	const match = command.trim().match(/^wt\s+switch\s+--create\s+([a-zA-Z0-9][a-zA-Z0-9._/-]*)$/);
+export function snapshotPlainWorktrunkCreate(
+	command: string,
+	cwd: string,
+): { branch: string; paths: Set<string> } | undefined {
+	const match = command
+		.trim()
+		.match(/^wt\s+switch\s+--create\s+([a-zA-Z0-9][a-zA-Z0-9._/-]*)$/);
 	if (!match) return undefined;
 	try {
 		return { branch: match[1], paths: linkedWorktreePaths(cwd) };
@@ -270,15 +275,30 @@ export function snapshotPlainWorktrunkCreate(command: string, cwd: string): { br
 	}
 }
 
-export function grantPlainWorktrunkCreate(snapshot: { branch: string; paths: Set<string> }, cwd: string): string | undefined {
+export function grantPlainWorktrunkCreate(
+	snapshot: { branch: string; paths: Set<string> },
+	cwd: string,
+): string | undefined {
 	try {
-		const output = execFileSync("git", ["-C", cwd, "worktree", "list", "--porcelain", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-		const matches = output.split("\0\0").map((entry) => {
-			const fields = entry.split("\0");
-			const path = fields.find((field) => field.startsWith("worktree "))?.slice(9);
-			return path && fields.includes(`branch refs/heads/${snapshot.branch}`) ? realpathSync(path) : undefined;
-		}).filter((path): path is string => !!path && !snapshot.paths.has(path));
-		if (matches.length !== 1 || !statSync(join(matches[0], ".git")).isFile()) return undefined;
+		const output = execFileSync(
+			"git",
+			["-C", cwd, "worktree", "list", "--porcelain", "-z"],
+			{ encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+		);
+		const matches = output
+			.split("\0\0")
+			.map((entry) => {
+				const fields = entry.split("\0");
+				const path = fields
+					.find((field) => field.startsWith("worktree "))
+					?.slice(9);
+				return path && fields.includes(`branch refs/heads/${snapshot.branch}`)
+					? realpathSync(path)
+					: undefined;
+			})
+			.filter((path): path is string => !!path && !snapshot.paths.has(path));
+		if (matches.length !== 1 || !statSync(join(matches[0], ".git")).isFile())
+			return undefined;
 		addWhitelistedPath("project", matches[0], cwd);
 		return matches[0];
 	} catch {

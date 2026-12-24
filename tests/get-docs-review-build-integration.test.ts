@@ -22,7 +22,10 @@ test("PBR and DPBR route Planner and Builder turns through Get-Docs", () => {
 	assert.match(review, /get-docs\.md/);
 	assert.match(review, /const result = await runPlannerWithGetDocs/);
 	assert.match(review, /const recovery = await runPlannerWithGetDocs/);
-	assert.match(review, /const buildResult = await runBuilderWithGetDocs/);
+	assert.match(
+		review,
+		/await runBuilderWithGetDocs\(task, `build-\$\{iteration\}`\)/,
+	);
 });
 
 test("just-build routes initial and quality-repair Builder turns through Get-Docs", () => {

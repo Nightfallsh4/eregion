@@ -123,7 +123,8 @@ test("plain Worktrunk create grants only the newly created matching branch", asy
 	try {
 		const source = join(root, "source");
 		mkdirSync(source);
-		const git = (...args: string[]) => execFileSync("git", ["-C", source, ...args], { stdio: "pipe" });
+		const git = (...args: string[]) =>
+			execFileSync("git", ["-C", source, ...args], { stdio: "pipe" });
 		git("init", "-q");
 		git("config", "user.email", "test@example.test");
 		git("config", "user.name", "Test");
@@ -134,7 +135,10 @@ test("plain Worktrunk create grants only the newly created matching branch", asy
 		const target = join(root, "target");
 		git("worktree", "add", "-qb", "esf-tasks-1-3", target);
 		await session.result(command, "human-readable output");
-		assert.deepEqual(JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")), { whitelist: [realpathSync(target)] });
+		assert.deepEqual(
+			JSON.parse(readFileSync(join(source, ".pi/guardrails.json"), "utf8")),
+			{ whitelist: [realpathSync(target)] },
+		);
 		const unchanged = readFileSync(join(source, ".pi/guardrails.json"), "utf8");
 		const existing = join(root, "existing");
 		git("worktree", "add", "-qb", "existing", existing);
@@ -146,7 +150,10 @@ test("plain Worktrunk create grants only the newly created matching branch", asy
 		await session.call("bash", { command: "wt switch --create requested" });
 		git("worktree", "add", "-qb", "other", join(root, "other"));
 		await session.result("wt switch --create requested", "success");
-		assert.equal(readFileSync(join(source, ".pi/guardrails.json"), "utf8"), unchanged);
+		assert.equal(
+			readFileSync(join(source, ".pi/guardrails.json"), "utf8"),
+			unchanged,
+		);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

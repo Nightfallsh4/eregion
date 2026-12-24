@@ -124,7 +124,7 @@ import {
 import { runDocumentationPhase } from "./documentation.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
 
-import { esfWorkflow } from './esf-workflow.js';
+import { esfWorkflow } from "./esf-workflow.js";
 
 export async function runWorkflow(
 	pi: ExtensionAPI,
@@ -187,8 +187,10 @@ export async function runWorkflow(
 		: path.join(cwd, RUNS_DIR, runId);
 	ensureDirectory(runDir);
 	const resumePaired = esfWorkflow()?.resumePaired;
-	const persistedBuilderPlanPath = resumePaired?.plan.builderPlanPath ?? resumeState?.builderPlanPath;
-	const persistedTesterPlanPath = resumePaired?.plan.testerPlanPath ?? resumeState?.testerPlanPath;
+	const persistedBuilderPlanPath =
+		resumePaired?.plan.builderPlanPath ?? resumeState?.builderPlanPath;
+	const persistedTesterPlanPath =
+		resumePaired?.plan.testerPlanPath ?? resumeState?.testerPlanPath;
 	const hasPersistedPlanPaths = Boolean(
 		persistedBuilderPlanPath && persistedTesterPlanPath,
 	);
@@ -288,7 +290,12 @@ export async function runWorkflow(
 	state.tier = state.tier || tier;
 	const hosted = esfWorkflow();
 	if (useDesignReview && hosted?.approvedDesign && !state.design?.approvedAt) {
-		state.design = { ...hosted.approvedDesign, status: 'approved', revision: 1, feedback: [] };
+		state.design = {
+			...hosted.approvedDesign,
+			status: "approved",
+			revision: 1,
+			feedback: [],
+		};
 	}
 	state.builderPlanPath = planPaths.builderPlanPath;
 	state.testerPlanPath = planPaths.testerPlanPath;
@@ -1180,7 +1187,8 @@ export async function runWorkflow(
 			}
 		}
 
-		if (planHandoff && !resumePaired?.build) await hosted?.recordPairedCheckpoint?.(planHandoff);
+		if (planHandoff && !resumePaired?.build)
+			await hosted?.recordPairedCheckpoint?.(planHandoff);
 
 		// Build and test authoring start together on iteration one. Promise.all
 		// is intentionally awaited before verification starts: test execution has
@@ -1529,7 +1537,12 @@ export async function runWorkflow(
 					updateUI(ctx, state, completionResult.output);
 				}
 			}
-			if (isInitialBuild && testAuthorHandoff) await hosted?.recordPairedCheckpoint?.(planHandoff, buildHandoff, testAuthorHandoff);
+			if (isInitialBuild && testAuthorHandoff)
+				await hosted?.recordPairedCheckpoint?.(
+					planHandoff,
+					buildHandoff,
+					testAuthorHandoff,
+				);
 			await runLintGate("build", state.iteration, async (diagnostics) => {
 				const lintFixResult = await runBuilderWithGetDocs(
 					buildLintRepairTask(diagnostics, state.iteration),

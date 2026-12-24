@@ -56,8 +56,12 @@ export function normalizeIssue(
 ): TestIssue | null {
 	if (!isRecord(value)) return null;
 	// Keep equivalent model spellings, but a bare title is not an actionable finding.
-	const description = asString(value.description) || asString(value.summary) ||
-		((asString(value.details) || asString(value.recommendedAction)) ? asString(value.title) : undefined);
+	const description =
+		asString(value.description) ||
+		asString(value.summary) ||
+		(asString(value.details) || asString(value.recommendedAction)
+			? asString(value.title)
+			: undefined);
 	if (!description) return null;
 	const recommendedAction =
 		typeof value.recommendedAction === "string"
