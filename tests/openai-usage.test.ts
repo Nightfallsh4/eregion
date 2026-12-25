@@ -37,6 +37,64 @@ test("parses ChatGPT's rolling windows and formats remaining capacity", () => {
 	);
 });
 
+test("startup populates both quota rows when a saved model is selected before the usage session starts", async (t) => {
+	type Callback = (...args: unknown[]) => unknown;
+	const handlers = new Map<string, Callback>();
+	const commands = new Map<string, Callback>();
+	const frames: string[][] = [];
+	const requests: string[] = [];
+	const originalFetch = globalThis.fetch;
+	const reset = new Date(Date.now() + 60_000).toISOString();
+	globalThis.fetch = (async (input: string) => {
+		requests.push(new URL(input).hostname);
+		return Response.json(
+			input.includes("anthropic.com")
+				? {
+						five_hour: { utilization: 25, resets_at: reset },
+						seven_day: { utilization: 40, resets_at: reset },
+					}
+				: usageResponse(),
+		);
+	}) as typeof fetch;
+	t.after(() => {
+		globalThis.fetch = originalFetch;
+		handlers.get("session_shutdown")?.();
+	});
+	openAIUsageExtension({
+		on: (name: string, handler: Callback) => handlers.set(name, handler),
+		registerCommand: (name: string, command: { handler: Callback }) =>
+			commands.set(name, command.handler),
+	} as never);
+	const ctx = {
+		hasUI: true,
+		modelRegistry: {
+			getAll: () => [{ provider: "openai-codex" }, { provider: "anthropic" }],
+			isUsingOAuth: () => true,
+			getApiKeyAndHeaders: async ({ provider }: { provider: string }) => ({
+				ok: true,
+				apiKey:
+					provider === "anthropic" ? "sk-ant-oat-fixture" : "codex-fixture",
+			}),
+			getApiKeyForProvider: async () => "codex-fixture",
+		},
+		ui: { setWidget: (_id: string, rows: string[]) => frames.push(rows) },
+	};
+	handlers.get("model_select")?.({ model: { provider: "anthropic" } }, ctx);
+	handlers.get("session_start")?.({ reason: "startup" }, ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.match(frames.at(-1)?.[0] ?? "", /^OpenAI: 5h: 58%/);
+	assert.match(frames.at(-1)?.[1] ?? "", /^Claude: 5h: 75%/);
+	assert.match(frames[0]?.[0] ?? "", /checking/i);
+	assert.match(frames[0]?.[1] ?? "", /checking/i);
+	assert.deepEqual(requests.sort(), ["api.anthropic.com", "chatgpt.com"]);
+	requests.length = 0;
+	assert.equal(commands.has("openai-usage"), false);
+	const update = commands.get("update-usage");
+	assert.ok(update);
+	await update("", ctx);
+	assert.deepEqual(requests.sort(), ["api.anthropic.com", "chatgpt.com"]);
+});
+
 test("rejects incomplete or malformed usage responses", () => {
 	assert.equal(parseOpenAIUsage({}), undefined);
 	assert.equal(

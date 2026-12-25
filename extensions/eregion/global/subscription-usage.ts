@@ -15,6 +15,14 @@ export type UsageObservation = {
 	state: "available" | "logged-out" | "unknown";
 	windows: UsageWindow[];
 	observedAt: number;
+	retryAt?: number;
+	staleWindows?: UsageWindow[];
+	failure?:
+		| `HTTP ${number}`
+		| "request timed out"
+		| "request failed"
+		| "no quota data in response"
+		| "auth resolution failed";
 };
 const CLAUDE_WINDOWS = [
 	["five_hour", "5h"],
@@ -59,46 +67,136 @@ export function parseClaudeUsage(value: unknown): UsageWindow[] | undefined {
 	return windows.length ? windows : undefined;
 }
 
-export async function readClaudeUsage(
-	registry: ExtensionContext["modelRegistry"],
-	request: (url: string, init?: RequestInit) => Promise<Response> = fetch,
-	preferred?: ExtensionContext["model"],
-): Promise<UsageObservation> {
-	const missing = (state: "logged-out" | "unknown"): UsageObservation => ({
-		state,
-		observedAt: Date.now(),
+type UsageRegistry = ExtensionContext["modelRegistry"];
+type UsageRequest = (url: string, init?: RequestInit) => Promise<Response>;
+type RefreshState = {
+	token: string;
+	inFlight?: Promise<UsageObservation>;
+	limited?: UsageObservation;
+	previous?: UsageWindow[];
+	consecutive429s: number;
+};
+// Pi consumers sharing a registry share network requests and cooldowns. Credentials stay in memory.
+const refreshStates = new WeakMap<UsageRegistry, RefreshState>();
+
+function retryAfterMs(header: string | null, now: number): number | undefined {
+	const value = header?.trim();
+	if (!value) return;
+	const delay = /^\d+$/.test(value)
+		? Number(value) * 1_000
+		: Date.parse(value) - now;
+	if (Number.isFinite(delay) && delay > 0) return delay;
+}
+
+function missing(
+	observedAt: number,
+	failure?: UsageObservation["failure"],
+): UsageObservation {
+	return {
+		state: failure ? "unknown" : "logged-out",
+		observedAt,
 		windows: [],
-	});
+		failure,
+	};
+}
+
+async function refreshClaudeUsage(
+	state: RefreshState,
+	request: UsageRequest,
+	now: () => number,
+): Promise<UsageObservation> {
+	const timeout = AbortSignal.timeout(10_000);
 	try {
-		const model =
-			preferred ??
-			registry.getAll().find(({ provider }) => provider === "anthropic");
-		if (!model || !(await hasSubscriptionAuth(registry, model)))
-			return missing("logged-out");
-		const resolved = await registry.getApiKeyAndHeaders(model);
-		if (!resolved.ok) return missing("unknown");
-		const headers = new Headers(resolved.headers);
-		const token =
-			resolved.apiKey ??
-			headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-		if (!token?.startsWith("sk-ant-oat") || headers.has("x-api-key"))
-			return missing("logged-out");
 		const result = await request(CLAUDE_USAGE_URL, {
 			redirect: "error",
 			headers: {
 				accept: "application/json",
-				authorization: `Bearer ${token}`,
+				authorization: `Bearer ${state.token}`,
 				"anthropic-beta": "oauth-2025-04-20",
 			},
-			signal: AbortSignal.timeout(10_000),
+			signal: timeout,
 		});
-		if (!result.ok) return missing("unknown");
-		const windows = parseClaudeUsage(await result.json());
-		return windows
-			? { state: "available", observedAt: Date.now(), windows }
-			: missing("unknown");
+		if (result.status === 429) {
+			const observedAt = now();
+			const fallback = Math.min(
+				15 * USAGE_REFRESH_MS,
+				USAGE_REFRESH_MS * 2 ** state.consecutive429s++,
+			);
+			state.limited = {
+				...missing(observedAt, "HTTP 429"),
+				retryAt:
+					observedAt +
+					(retryAfterMs(result.headers.get("retry-after"), observedAt) ??
+						fallback),
+				staleWindows: state.previous,
+			};
+			await result.body?.cancel().catch(() => undefined);
+			return state.limited;
+		}
+		if (!result.ok) {
+			await result.body?.cancel().catch(() => undefined);
+			return missing(now(), `HTTP ${result.status}`);
+		}
+		let payload: unknown;
+		try {
+			payload = await result.json();
+		} catch (error) {
+			if (!(error instanceof SyntaxError)) throw error;
+		}
+		const windows = parseClaudeUsage(payload);
+		if (!windows) return missing(now(), "no quota data in response");
+		state.consecutive429s = 0;
+		state.limited = undefined;
+		state.previous = windows;
+		return { state: "available", observedAt: now(), windows };
 	} catch {
-		return missing("unknown");
+		return missing(
+			now(),
+			timeout.aborted ? "request timed out" : "request failed",
+		);
+	}
+}
+
+export async function readClaudeUsage(
+	registry: UsageRegistry,
+	request: UsageRequest = fetch,
+	preferred?: ExtensionContext["model"],
+	now = Date.now,
+): Promise<UsageObservation> {
+	try {
+		const model =
+			preferred ??
+			registry.getAll().find(({ provider }) => provider === "anthropic");
+		if (!model || !(await hasSubscriptionAuth(registry, model))) {
+			refreshStates.delete(registry);
+			return missing(now());
+		}
+		const resolved = await registry.getApiKeyAndHeaders(model);
+		if (!resolved.ok) return missing(now(), "auth resolution failed");
+		const headers = new Headers(resolved.headers);
+		const token =
+			resolved.apiKey ??
+			headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+		if (!token?.startsWith("sk-ant-oat") || headers.has("x-api-key")) {
+			refreshStates.delete(registry);
+			return missing(now());
+		}
+		let state = refreshStates.get(registry);
+		if (!state || state.token !== token) {
+			state = { token, consecutive429s: 0 };
+			refreshStates.set(registry, state);
+		}
+		if (state.limited?.retryAt && state.limited.retryAt > now())
+			return state.limited;
+		if (state.inFlight) return state.inFlight;
+		state.inFlight = refreshClaudeUsage(state, request, now);
+		try {
+			return await state.inFlight;
+		} finally {
+			state.inFlight = undefined;
+		}
+	} catch {
+		return missing(now(), "auth resolution failed");
 	}
 }
 
@@ -114,13 +212,29 @@ export function formatSubscriptionRows(
 	now = Date.now(),
 ): [string, string] {
 	const first = openai.startsWith("OpenAI") ? openai : `OpenAI: ${openai}`;
-	if (claude?.state === "logged-out")
+	if (!claude) return [first, "Claude limits: checking…"];
+	if (claude.state === "logged-out")
 		return [first, "Claude limits: log in with a Claude Pro/Max subscription"];
-	if (
-		claude?.state !== "available" ||
-		now - claude.observedAt >= STALE_AFTER_MS
-	)
+	if (claude.retryAt !== undefined) {
+		const retry =
+			claude.retryAt > now ? `; retry in ${until(claude.retryAt, now)}` : "";
+		const stale = claude.staleWindows
+			?.map(
+				(window) => `${window.label}: ${Math.round(window.remainingPercent)}%`,
+			)
+			.join(" · ");
+		return [
+			first,
+			`Claude usage refresh rate-limited (HTTP 429${retry})${stale ? ` · stale: ${stale}` : ""}`,
+		];
+	}
+	if (now - claude.observedAt >= STALE_AFTER_MS)
 		return [first, "Claude limits: unavailable"];
+	if (claude.state !== "available")
+		return [
+			first,
+			`Claude limits: unavailable${claude.failure ? ` (${claude.failure})` : ""}`,
+		];
 	return [
 		first,
 		`Claude: ${claude.windows.map((window) => `${window.label}: ${Math.round(window.remainingPercent)}%, ${window.resetAt ? `${until(window.resetAt, now)} till reset` : "no active reset timer"}`).join(" · ")}`,

@@ -428,8 +428,10 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	pi.on("session_before_fork", clearQuotaWait);
 	pi.on("model_select", (event, ctx) => {
 		clearQuotaWait();
-		if (event.model.provider !== waitingProvider && ctx.hasUI)
-			void refresh(ctx);
+		// Applying the saved model can emit model_select before this extension's
+		// session_start. Let startup own the first refresh in that case.
+		if (event.model.provider !== waitingProvider && ctx.hasUI && currentContext)
+			void refresh(currentContext);
 	});
 
 	pi.on("session_start", (_event, ctx) => {
@@ -456,7 +458,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		currentContext = undefined;
 	});
 
-	pi.registerCommand("openai-usage", {
+	pi.registerCommand("update-usage", {
 		description: "Refresh OpenAI and Claude subscription usage",
 		handler: async (_args, ctx) => {
 			await refresh(ctx);

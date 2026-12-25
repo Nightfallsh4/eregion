@@ -4,6 +4,7 @@ import {
 	readClaudeUsage,
 	formatSubscriptionRows,
 	parseClaudeUsage,
+	relevantWindows,
 } from "../extensions/eregion/global/subscription-usage.js";
 
 const now = Date.parse("2026-12-25T17:00:00Z");
@@ -60,6 +61,71 @@ function registry(
 		getApiKeyAndHeaders: async () => ({ ok: true, apiKey: token }),
 	} as unknown as ExtensionContext["modelRegistry"];
 }
+
+test("an Anthropic HTTP failure reports its status without exposing the response body", async () => {
+	const usage = await readClaudeUsage(
+		registry(true),
+		async () => new Response("private-response-body", { status: 429 }),
+	);
+	const [, claude] = formatSubscriptionRows(
+		"OpenAI limits: unavailable",
+		usage,
+	);
+	expect(usage.state).toBe("unknown");
+	expect(claude).toContain("Claude usage refresh rate-limited (HTTP 429");
+	expect(claude).not.toContain("private-response-body");
+});
+
+test("Claude holds a shared cooldown and shows last-known windows without allowing recovery", async () => {
+	let clock = now;
+	let requests = 0;
+	const auth = registry(true);
+	const request = async () => {
+		requests++;
+		return requests === 2
+			? new Response(null, { status: 429, headers: { "retry-after": "90" } })
+			: Response.json(body);
+	};
+	const refresh = () => readClaudeUsage(auth, request, undefined, () => clock);
+	await Promise.all([refresh(), refresh()]);
+	expect(requests).toBe(1);
+	const limited = await refresh();
+	clock += 89_000;
+	expect(await refresh()).toEqual(limited);
+	expect(requests).toBe(2);
+	expect(
+		formatSubscriptionRows("OpenAI limits: unavailable", limited, clock)[1],
+	).toContain("stale: 5h: 50%");
+	expect(relevantWindows(limited, "claude-sonnet", clock)).toEqual([]);
+	clock += 1000;
+	expect((await refresh()).state).toBe("available");
+	expect(requests).toBe(3);
+});
+
+test("Claude backs off after consecutive 429 responses with no Retry-After", async () => {
+	let clock = now;
+	let requests = 0;
+	const auth = registry(true);
+	const refresh = () =>
+		readClaudeUsage(
+			auth,
+			async () => {
+				requests++;
+				return new Response(null, { status: 429 });
+			},
+			undefined,
+			() => clock,
+		);
+	await refresh();
+	clock += 60_000;
+	await refresh();
+	clock += 119_000;
+	await refresh();
+	expect(requests).toBe(2);
+	clock += 1000;
+	await refresh();
+	expect(requests).toBe(3);
+});
 
 test("only effective Claude subscription auth can reach the quota feed", async () => {
 	let requests = 0;

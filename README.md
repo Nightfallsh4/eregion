@@ -77,9 +77,12 @@ other subscription at the same tier. With fresh quota data, Pi waits if both
 are exhausted, resumes on the first available subscription, and returns to the
 primary between requests. Press Escape to cancel a wait. Safe continuation is
 supported on Pi 1.10.0's settlement API; the separate Claude Code workflow
-executor is unchanged. `/openai-usage` refreshes both rows, with Claude below
+executor is unchanged. `/update-usage` refreshes both rows, with Claude below
 OpenAI. Claude's usage endpoint is best-effort; the row reports unavailable
-when Pi cannot retrieve usable quota data. The OpenAI usage row reports Codex limits; the
+when Pi cannot retrieve usable quota data. Claude quota checks in a Pi process
+share a cooldown after HTTP 429; `/update-usage` will not bypass it. Any
+last-known values are marked stale and cannot trigger recovery. Separate Pi
+processes still poll independently. The OpenAI usage row reports Codex limits; the
 `openai` ChatGPT Subscription Sharing pool is separate from `openai-codex`, so
 choose Codex if you need OpenAI quota confirmation. Automatic routing requires
 fresh, applicable subscription quota data before sending a retry. Missing quota
