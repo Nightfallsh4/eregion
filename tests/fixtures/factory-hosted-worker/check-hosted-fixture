@@ -1,5 +1,0 @@
-#!/bin/sh
-set -eu
-test ! -e /factory-bridge
-test ! -e /factory-launch
-grep -Fx 'Updated through Pi' /repos/app/fixture.txt

@@ -17,34 +17,11 @@ export function appendProgress(
 ): void {
 	if (!state.activityLogPath) return;
 	ensureDirectory(path.dirname(state.activityLogPath));
-	if (state.factory) {
-		const line = Buffer.from(
-			`${JSON.stringify({ ...event, message: event.message.slice(0, 8192), details: event.details?.slice(0, 8192) })}\n`,
-		);
-		const fd = fs.openSync(
-			state.activityLogPath,
-			fs.constants.O_APPEND |
-				fs.constants.O_CREAT |
-				fs.constants.O_WRONLY |
-				fs.constants.O_NOFOLLOW |
-				fs.constants.O_NONBLOCK,
-			0o600,
-		);
-		try {
-			const info = fs.fstatSync(fd);
-			if (!info.isFile() || info.nlink !== 1)
-				throw new Error("Invalid factory activity log");
-			if (info.size + line.length <= 4 * 1024 * 1024) fs.writeSync(fd, line);
-		} finally {
-			fs.closeSync(fd);
-		}
-	} else {
-		fs.appendFileSync(
-			state.activityLogPath,
-			`${JSON.stringify(event)}\n`,
-			"utf8",
-		);
-	}
+	fs.appendFileSync(
+		state.activityLogPath,
+		`${JSON.stringify(event)}\n`,
+		"utf8",
+	);
 	state.currentAgent = event.agent;
 	state.currentActivity = event.message;
 	state.agentStatuses = {

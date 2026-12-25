@@ -59,41 +59,12 @@ export function saveState(
 	pi: ExtensionAPI,
 	mirrorToSession = true,
 ): void {
-	const runDir = state.factory
-		? path.join(cwd, RUNS_DIR, state.runId)
-		: storageDirectory(cwd, state.runId);
-	if (state.factory) {
-		if (fs.realpathSync(runDir) !== runDir)
-			throw new Error("Unsafe factory state directory");
-	} else ensureDirectory(runDir);
+	const runDir = storageDirectory(cwd, state.runId);
+	ensureDirectory(runDir);
 	const target = path.join(runDir, "state.json");
-	const temporary = state.factory
-		? path.join(runDir, "state.tmp")
-		: `${target}.tmp-${process.pid}`;
-	const durablePause = Boolean(
-		state.factory && state.status === "awaiting-clarification",
-	);
-	fs.writeFileSync(
-		temporary,
-		JSON.stringify(state, null, 2),
-		state.factory
-			? { encoding: "utf8", flag: "wx", mode: 0o600, flush: durablePause }
-			: "utf8",
-	);
+	const temporary = `${target}.tmp-${process.pid}`;
+	fs.writeFileSync(temporary, JSON.stringify(state, null, 2), "utf8");
 	fs.renameSync(temporary, target);
-	if (durablePause) {
-		const fd = fs.openSync(
-			runDir,
-			fs.constants.O_RDONLY |
-				fs.constants.O_DIRECTORY |
-				fs.constants.O_NOFOLLOW,
-		);
-		try {
-			fs.fsyncSync(fd);
-		} finally {
-			fs.closeSync(fd);
-		}
-	}
 	if (!mirrorToSession) return;
 	try {
 		pi.appendEntry("workflow-run", state);

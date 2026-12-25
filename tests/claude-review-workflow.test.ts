@@ -496,6 +496,23 @@ test("Claude review prompts forbid committing; the Pi review prompt keeps its co
 	assert.match(finalizeTask, /do not edit|never modify/i);
 });
 
+test("an isolated review leaves quality execution and commit to the coordinator", () => {
+	const task = buildReviewTask(
+		"req",
+		"plan.md",
+		{ ...build, completedAt: 1 } as PhaseHandoff,
+		1,
+		{ ok: "bun run project-check" },
+		[],
+		{ isolatedQuality: true },
+	);
+	assert.match(task, /do not run project commands/i);
+	assert.match(task, /coordinator.*quality/i);
+	assert.match(task, /do not stage or commit/i);
+	assert.match(task, /omit testRuns and commitSha/i);
+	assert.doesNotMatch(task, /bun run project-check|separate finalization turn/);
+});
+
 test("the Pi reviewer path keeps its plan-only commit exception and one-turn commit check", () => {
 	const source = fs.readFileSync(
 		path.join(

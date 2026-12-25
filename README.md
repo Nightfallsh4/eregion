@@ -1,14 +1,5 @@
 # eregion — portable pi package
 
-## Factory dashboard
-
-The factory dashboard is local-only: bind it on `127.0.0.1` (default port `4318`) and sign in with the operator secret held in the private factory home. The session cookie is `HttpOnly` and `SameSite=Strict`; state-changing requests must originate from that exact local dashboard origin. Use the dashboard’s decision inbox to answer clarifications or approve/deny only the displayed, versioned scope. A stale page is rejected rather than silently resolving a newer request—the computer is obstinate here for once, and quite correctly.
-
-### Supervised improvements and canaries
-
-Improvement proposals are evidence only. Approving one creates ordinary scoped work; it never activates a resource. A pilot activation requires a second, separate operator decision naming one project, resource, exact candidate revision, known-good revision, metric, and minimum sample. The dashboard retains the canary’s pinned rollback revision after raw logs expire. A regressed required gate stops further canary admission and presents a fresh explicit restore decision; promoting or restoring a resource is never inferred from a dashboard metric or agent recommendation.
-
-
 `eregion` is a shareable [pi package](https://pi.dev) containing the current
 coding workflow configuration. It can be pushed to GitHub, installed on many
 devices, and updated through pi's package manager.
@@ -290,174 +281,6 @@ maintenance pass **in the Pi session where you invoked it**. It starts a normal,
 visible and interruptible agent turn there rather than a background subagent.
 `--doc` remains accepted as a backwards-compatible alias for `--docs`.
 
-## Software factory pilot (opt-in)
-
-The pilot runs isolated Pi jobs from a private SQLite queue. A legacy `repo` enrollment uses one `pbt-interactive` slot; a chartered portfolio uses two slots and at most one active task per project. The factory does not start with Pi or change ordinary Pi approvals. The authenticated dashboard is optional and loopback-only. External sources and GitHub publishing or release are separate opt-ins.
-
-For a two-project dashboard pilot with local manager models, exact frontend/backend verification, and supervised improvement, follow the [local factory walkthrough](docs/factory-local-pilot.md). It includes a complete JSON example and a disposable Worktrunk/Podman smoke test.
-
-For [optional Pi-backed management, hosted Factory workers, and zero-project setup](docs/factory-pi-broker.md), use the separately owned local broker. Hosted coding requires an explicit operator model and budget selection. Containers and verification remain offline; enrollment does not grant general worker Internet access.
-
-### Register a fixture or project
-
-- Use Bun 1.4.0, Worktrunk with schema-2 JSON output, and local rootless Podman on Linux under a dedicated unprivileged owner. Prepare a **separate** factory clone with trusted local Git configuration, a separate empty workspace root, and a separate state directory. Use canonical absolute paths, with owner-only directories (`0700`) and config (`0600`). Do not enrol your operator checkout, put host credentials in the clone, or share the coordinator UID or runner socket. Worktrunk and Git hooks are disabled for provisioning; each job gets `factory/<jobId>` at its pinned base. The factory neither merges nor removes worktrees.
-- Build or load an owner-reviewed worker image locally and pin its full `sha256:` image ID. It must contain `/usr/bin/node` (Node 22.19+), the Eregion package including `agents/` and the locked Pi dependencies at `/opt/eregion`, and the project toolchain and dependencies needed offline. The approved Pi model configuration belongs at `/opt/eregion/factory-agent/models.json`. If needed, bake a trusted `/opt/eregion/factory-agent/local-model.mjs` with async `start()`/`stop()` exports to serve the model on loopback inside the worker. It is never loaded from the checkout. Do not bake host auth, release secrets, or shared credentials into the image. Use a fixture model for the first smoke.
-- The shipped profile has **no external network** and will not pull images or install dependencies on the host. It checks the rootless runner and effective mount list before starting. The worker sees the assigned worktree, the enrolled clone's Git metadata read-only (including its history), a private job attempt directory, and the approved image. Use a disk quota for the workspace and private job filesystem if enforcing a hard total storage ceiling. The factory has no host-shell fallback and no online model or dependency broker.
-- Pin the actual quality commands in owner configuration. Use commands or harnesses in the trusted image for checks that the change under test must not be able to weaken; pointing a pinned command at an editable project script does not make that script immutable.
-
-Example `config.json` (substitute the local image ID, model and verification command):
-
-```json
-{
-  "stateDir": "/home/operator/.local/state/eregion-factory",
-  "operatorId": "owner",
-  "repo": {
-    "projectId": "pilot",
-    "repoId": "fixture",
-    "clonePath": "/home/operator/factory/clone",
-    "workspaceRoot": "/home/operator/factory/workspaces",
-    "baseRef": "refs/heads/main",
-    "worktrunkPolicy": "hooks-disabled",
-    "qualityProfile": {
-      "commands": { "verify": "/opt/eregion/factory-agent/bin/verify-fixture" },
-      "required": ["verify"],
-      "timeoutMs": 60000
-    }
-  },
-  "sandbox": {
-    "runner": "/usr/bin/podman",
-    "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  },
-  "model": "offline/fixture"
-}
-```
-
-For a portfolio, replace `repo` with a `repos` array of the same enrollment objects and add `projects` and `intent`. Every enrollment must name a repo in its project's charter, and all clone, workspace and state directories must be separate. Repositories may use the same ID in different projects, but never the same paths. For example, an enrollment with `projectId: "pilot"` and `repoId: "fixture"` uses this charter and intent:
-
-```json
-{
-  "projects": [{
-    "id": "pilot",
-    "version": 1,
-    "productContext": "Disposable fixture",
-    "goals": ["Verify the pilot"],
-    "repos": [{ "id": "fixture" }],
-    "workflows": ["pbt"],
-    "actions": ["create-branch"]
-  }],
-  "intent": {
-    "version": 1,
-    "standingPreferences": ["Ask when requirements are unclear"],
-    "priorities": { "pilot": 0 }
-  },
-  "dashboard": { "secret": "replace-with-a-long-random-operator-secret", "port": 4318 }
-}
-```
-
-Add one enrollment and charter per project for this pilot. Task dispatch requires a current charter permitting `create-branch` and the selected workflow. A project with more than one repository needs an explicit route or linked repository plan; the coordinator will not guess a repository. Start `serve` and open the printed dashboard URL to sign in, see task jobs and their branches, and answer or approve/deny requests assigned to the configured `operatorId`. Each decision form submits the displayed version. JSON clients can access `/api/tasks/<task-id>` and `/api/requests` after signing in. Set the dashboard port to `0` to let the OS choose a free loopback port.
-
-### Run and recover a job
-
-```bash
-export EREGION_FACTORY_CONFIG="$HOME/.config/eregion-factory/config.json"
-bun run factory -- doctor --config "$EREGION_FACTORY_CONFIG" # read-only preflight
-bun run factory -- serve --config "$EREGION_FACTORY_CONFIG"  # foreground, separate terminal
-bun run factory -- submit --project pilot --title 'Fixture change' --request 'Implement the fixture'
-bun run factory -- status
-bun run factory -- resolve --request <request-id> --version <displayed-version> --decision answer.json
-bun run factory -- cancel --task <task-id>
-```
-
-`--config` works on every command. The default config path is `~/.config/eregion-factory/config.json`; the default state directory is `~/.local/state/eregion-factory`. CLI authority is the OS owner of both private locations, not an actor supplied in command text. For a clarification, save an owner-only decision file such as `{"action":"answer","answers":{"question-id":"Option A"}}`; answer every displayed ID, using an offered option if free-form is disabled. `status` supplies the request version, questions and expiration. A stale version, mismatched scope or absent answer does not advance the run. A completed write and an identical retry record only one authorisation. Unmodelled tool permission requests are denied; a clarification is never consent to execute a tool.
-
-A pause releases the slot after the worker exits. Restart `serve` with the same config to recover a saved clarification from the same run and worktree. Ctrl-C stops the coordinator, not the worker. `cancel` requests container stop and keeps the slot reserved until exit can be verified. If worker ownership is unknown, the slot remains fenced. If a worker is known to have exited but there is no valid result or clarification, the job becomes `blocked` instead of replaying shell actions. Check `status` and the recorded container name with rootless `podman container inspect`; do not remove the container record before finalisation. A blocked job can be inspected and cancelled, but the pilot has no generic mid-phase retry or container/worktree cleanup command.
-
-On startup and daily, the coordinator indexes known raw files from closed runs and expires them after 14 days for success or 30 days for failure/cancellation. Holds and pending decision evidence preempt pruning, even under quota pressure. Unpinned operational telemetry older than 180 days is aged separately; compact job summaries and decisions are retained. The sweep does not delete source, Git metadata, or worktrees.
-
-### Proactive intake (separate opt-in)
-
-Add each source ID to its project's `sources` array and set `externalBacklogLimit` there if the default of 50 open external tasks is too high. Keep `config.json` owner-only (`0600`) and outside the state, clone, and workspace roots. Give each source an independently generated secret (at least 32 characters), exactly one enrolled `projectId`/`repoId`, and an owner-written `request`. Use a narrow local maintenance task; the provider payload is redacted, bounded display data, not instructions to the Project Manager or worker. The source can pin an enrolled `workflow`; otherwise normal Project Manager triage applies the charter's defaults.
-
-Add an `ingress` section to the private factory config. For example, with `sources: ["fixture-issues", "fixture-support", "fixture-alerts"]` and `workflows: ["b", "pbr-simple", "dpbr"]` in the `pilot` charter:
-
-```json
-{
-  "ingress": {
-    "port": 4319,
-    "sources": [
-      { "sourceId": "fixture-issues", "kind": "github", "projectId": "pilot", "repoId": "fixture", "secret": "replace-with-unique-random-issue-secret", "workflow": "pbr-simple", "request": "Investigate the enrolled fixture's local regression and repair it under the required checks.", "github": { "installationId": "42", "repositoryId": "123", "owner": "example-org", "repository": "disposable-fixture", "labels": ["factory"] } },
-      { "sourceId": "fixture-support", "kind": "support", "projectId": "pilot", "repoId": "fixture", "secret": "replace-with-unique-random-support-secret", "workflow": "dpbr", "request": "Prepare a preview for improving the fixture onboarding checklist." },
-      { "sourceId": "fixture-alerts", "kind": "monitoring", "projectId": "pilot", "repoId": "fixture", "secret": "replace-with-unique-random-alert-secret", "workflow": "b", "request": "Check the fixture's local diagnostics for a regression.", "ratePerMinute": 5, "monitoring": { "transitions": ["opened", "escalated"] } }
-    ]
-  }
-}
-```
-
-1. Configure an owner-managed HTTPS reverse proxy or relay to forward only `POST /hooks/<sourceId>` to `127.0.0.1:4319`. Preserve the signed headers and raw body, apply request size and connection limits, and do not proxy or log the dashboard, secrets, or payload bodies. The receiver caps JSON bodies at 128 KiB. The dashboard remains on its separate loopback port.
-2. For GitHub, use an App webhook with Issues read access to the enrolled repository only. Deliver `issues.opened` with `X-Hub-Signature-256`, `X-GitHub-Event`, and `X-GitHub-Delivery`. Installation ID, numeric repository ID, owner/name, and every configured label must match. Issues older than seven days are ignored. To use the label filter, ensure the label is present when the issue is opened; subsequent label changes do not trigger work.
-3. For support and monitoring, sign the exact bytes `<timestamp>.<raw JSON body>` with HMAC-SHA256. Send epoch milliseconds in `X-Eregion-Timestamp` and `sha256=<hex>` in `X-Eregion-Signature-256`. The timestamp must be within five minutes. Keep `deliveryId` stable across retries. A support relay sends `{deliveryId,messageId,threadId,subject,text}`; a monitoring relay sends `{deliveryId,incidentId,transition,title,text}`. Only configured monitoring transitions qualify, and updates to the same incident do not create another task. Send only selected messages or incidents from the relay; no mailbox or monitor credentials belong in factory agents.
-4. Treat `202` as a handled delivery and inspect `outcome`: it may be `queued`, `duplicate`, `ignored`, `paused`, `rate-limited`, or `backlog-full`. Do not immediately retry discarded deliveries. Each source defaults to at most 20 new tasks per rolling minute, and rate/backlog limits may only be lowered. The authenticated dashboard shows pause/resume and aggregate discard reasons. Pausing stops new starts from the source; it does not cancel a running worker. Receipts age into counters after seven days while task identity still prevents requeuing the same issue/message/incident.
-
-### Factory workflow catalog and design sign-off
-
-Enroll only the needed Pi variants in each charter. Use `--workflow <id>` on portfolio CLI submissions or `workflow` in dashboard JSON submissions to request an enrolled variant. The legacy charter value `pbt` permits `pbt-interactive`. Project Manager proposals can select a workflow ID or classify work as focused, independent tests, or independent review, with an explicit preview requirement for the design-first variants:
-
-| Work | Factory workflow IDs |
-| --- | --- |
-| Focused change with mandatory owner-pinned quality checks | `b` |
-| Independent test authoring and verification | `pbt-simple`, `pbt-interactive` |
-| Builder TDD and independent review | `pbr-simple`, `pbr-interactive` |
-| Design sign-off before independent testing | `dpbt`, `dpbt-interactive` |
-| Design sign-off before Builder TDD and independent review | `dpbr`, `dpbr-interactive` |
-
-Design-first jobs wait in the dashboard inbox until the operator approves the displayed revision and SHA-256 digest. The preview is bounded, stripped of active content, and served with an opaque sandbox origin; it does not run project scripts. Request a revision to reopen design only, or reject to stop the job. An approved or rejected preview cannot grant later tool permissions. Configure the dashboard before enrolling design-first work; a job without access to its approval channel cannot proceed.
-
-Factory PBR/DPBR reviewers can make one scoped local commit. The coordinator checks the commit against the assigned candidate branch, pinned base, and reviewed working files before advancing that local branch. Neither the worker nor reviewer has remote credentials; this is not publishing, merging, deployment, or release approval. Existing release protections still apply. Claude, Herdr, and arbitrary tool or provider permission prompts are not supported in factory mode.
-
-### GitHub review and release (separate opt-in)
-
-The broker consumes a current review packet from the trusted verification service. Each packet binds the acceptance scenario and evidence to the exact head and base SHA for every participating repository. Per-repository green checks alone do not qualify. The broker also checks that any referenced evidence artifacts are indexed under the task and held for review.
-
-To enable the broker in `serve`, configure the loopback dashboard, add `publish-draft`, `merge`, or `deploy` to the project charter for each capability you intend to use, and add a `release` section to the private factory config. For example:
-
-```json
-{
-  "release": {
-    "credentialsFile": "/home/operator/.config/eregion-factory/github.json",
-    "targets": [{
-      "projectId": "pilot",
-      "repoId": "fixture",
-      "owner": "example-org",
-      "repository": "disposable-fixture",
-      "baseRef": "refs/heads/main",
-      "publishDrafts": true,
-      "merge": true,
-      "deployments": [{
-        "environment": "staging",
-        "workflow": "deploy.yml",
-        "ref": "owner-release",
-        "workflowRefSha": "0000000000000000000000000000000000000000"
-      }]
-    }]
-  }
-}
-```
-
-Substitute the actual owner-reviewed workflow SHA. The credentials file must be owner-only (`0600`) and outside the state, clones and workspace roots. Its shape is `{"projects":{"pilot":{"read":"…","draft":"…","merge":"…","deploy":"…"}}}`; omit credentials for disabled operations. Use narrowly scoped, project-specific credentials. Never put broker credentials in workflow secrets, verification workers, worker images or enrolled clones. The draft credential is used only to create a candidate ref and draft PR; neither that credential nor the merge credential should have branch-protection bypass rights. GitHub cannot create a ref for an unavailable commit: the owner’s trusted snapshot uploader must make the verified candidate objects available to the enrolled repository first. The broker does not commit or push a worker’s checkout.
-
-- Publish with authenticated `POST /api/packets/<packet-id>/drafts`. This does not approve or merge anything. A human marks the drafts ready and completes GitHub review/checks independently. The pilot requires classic branch protection with required checks, an up-to-date base, admin enforcement, and no force pushes or deletions.
-- Create a release decision with authenticated `POST /api/packets/<packet-id>/release` and JSON `{"actions":[...]}`. Each item names `operation` (`merge` or `deploy`), `candidate` (`repoId`, `headSha`, `baseSha`), `target` (full base ref for a merge, exact environment for deployment), and a contiguous `order` starting at 1. Approve the displayed version in the dashboard inbox, then select **Apply approved release or reconcile**. Approval alone does not execute anything. A moved head or base invalidates the packet and requires fresh verification and approval.
-- Enroll each deployment environment and workflow explicitly. Use a protected, owner-managed workflow branch separate from the release base and pin its commit. The trusted workflow must validate `environment`, check out **`merged_sha`**, and use `factory:<factory_key>` as its run name. For reconciliation it must record a GitHub deployment for that SHA and environment with `payload.factory_key`, and report a successful deployment status only after completion. Avoid running candidate-controlled code with broker credentials or workflow write privileges.
-- The dashboard shows confirmed actions and an uncertain action, if any. An accepted dispatch is not a completed deployment. Use the same apply control to reconcile read-only after a restart or uncertain response. The broker does not replay mutations or continue the remaining actions after interruption; request fresh approval for recovery. GitHub merge takes an expected head, not an atomic expected-base condition. The broker checks the base before merge and checks the resulting parent and tree afterward; a mismatch stops the release. There is no cross-repository atomicity or automatic rollback.
-
-The coordinator APIs are `RepoPlanService`, `VerificationService`, `ReviewPacketService`, and `ReleaseService`. `Forge` is the broker boundary; `GitHubForge` is the GitHub adapter. Installing the broker does not configure the trusted candidate snapshot or isolated verification recipe. Validate those integrations and the GitHub guards against a disposable, non-production enrollment before enabling any real release.
-
-### Phase handoff
-
-Pilot acceptance used rootless Podman and Worktrunk with disposable repositories and an offline fixture model. The original bridge pilot resumed the same run after a coordinator crash, denied access to the host and other projects, and expired raw files without moving branches or deleting job summaries. The proactive-intake pilot enabled a labeled GitHub issue source and a monitoring relay on `b`, plus a support relay on `dpbt`: the issue and one alert completed without operator input, the issue replay and alert flood produced no extra tasks, and the support preview waited in the authenticated dashboard. No release broker, live provider, or production credentials were enrolled.
-
-`extensions/eregion/factory/` exports `RepoRunKey`, job/decision/event and worker types (`contracts.ts`); `FactoryStore` (`store.ts`, SQLite schema **8**: core state, artifacts, tasks, portfolio links, multi-repo jobs, review packets, the release journal, and source receipts and counters); `ensureWorktree` and `WorktreeProvisioner`; `WorkerSandbox`; `runRepoJob` and `readWorkerCheckpoint`; `FactoryCoordinator` / `runFactoryCli`; and `sweepRetention`. Before enrolling a real project, run a disposable fixture through submit, pause, service restart, answer, and completion on the pilot host. Verify the recorded branch and cwd with `wt list --format=json` (pass the factory path override to match its layout), prove that host config and a second project are inaccessible from the worker, and verify expiry of a closed raw log without deleting its summary.
-
 ## Guardrails whitelist
 
 During PBT and DPBT, guardrail permission selectors appear in the **parent
@@ -477,19 +300,19 @@ permission popup also offers **Allow and add path to project whitelist** and
 operation and persist the approved path. A whitelisted directory covers its
 contents, including sensitive files and scripts executed from `/tmp`.
 
-When an Eregion session creates a Worktrunk workspace with
-`wt switch --create <branch> --format=json`, Guardrails observes the successful
-result—including the standard `wt list --format=json >/dev/null && wt switch
---create ... --format=json` preflight form, `wt -C <current-directory> -y
-switch --create ... --format=json`, and the narrowly allowed `; command -v
-bun; command -v podman` availability checks—canonicalises the reported path,
-and confirms it is a linked worktree
-of the current Git repository. It then records that **exact** worktree
-directory in the current project's whitelist, permitting read, write, and edit
-operations on its descendants without another prompt. It never trusts a common
-parent directory, arbitrary JSON-shaped output, raw `git worktree` commands,
-or creation commands without `--format=json`. Use `/guardrails-allow project
-<path>` for any path outside that deliberately narrow automatic path.
+When an Eregion session runs the exact `wt switch --create <branch>` command,
+Guardrails snapshots the source repository's linked worktrees before execution.
+After a successful result, it grants access only if exactly one new linked
+worktree exists for the requested branch. This supports Worktrunk's default
+human-readable output without inferring a path from untrusted text. The existing
+machine-readable `--format=json` forms (including the standard preflight and
+narrowly allowed availability checks) remain supported; those report a path
+which Guardrails canonicalises and verifies against Git's worktree list. In
+either case, it records only the **exact** worktree directory in the current
+project's whitelist, permitting read, write, and edit operations on descendants.
+It never trusts a common parent directory, raw `git worktree` commands, or
+arbitrary JSON-shaped output. Use `/guardrails-allow project <path>` for any
+path outside those deliberately narrow automatic paths.
 
 Project entries are stored as absolute paths in `<project>/.pi/guardrails.json`;
 global entries go in `<agent-dir>/guardrails.json` (normally

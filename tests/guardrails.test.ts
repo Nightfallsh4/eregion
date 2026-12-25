@@ -222,10 +222,10 @@ test("automatically whitelists a verified Worktrunk-created worktree and rejects
 		);
 
 		const checkedTarget = join(root, "checked-target");
-		git("worktree", "add", "-qb", "factory-chat-to-review", checkedTarget);
+		git("worktree", "add", "-qb", "checked-access", checkedTarget);
 		assert.equal(
 			await created.result(
-				"wt switch --create factory-chat-to-review --base @ --no-hooks --no-cd --format json; command -v bun; command -v podman",
+				"wt switch --create checked-access --base @ --no-hooks --no-cd --format json; command -v bun; command -v podman",
 				JSON.stringify({ action: "created", path: checkedTarget }),
 			),
 			undefined,
@@ -242,16 +242,10 @@ test("automatically whitelists a verified Worktrunk-created worktree and rejects
 		);
 
 		const globalOptionsTarget = join(root, "global-options-target");
-		git(
-			"worktree",
-			"add",
-			"-qb",
-			"factory-phase-02-projects-previews",
-			globalOptionsTarget,
-		);
+		git("worktree", "add", "-qb", "global-options-access", globalOptionsTarget);
 		assert.equal(
 			await created.result(
-				`wt -C ${source} -y switch --create factory-phase-02-projects-previews --base main --no-cd --format json`,
+				`wt -C ${source} -y switch --create global-options-access --base main --no-cd --format json`,
 				JSON.stringify({ action: "created", path: globalOptionsTarget }),
 			),
 			undefined,

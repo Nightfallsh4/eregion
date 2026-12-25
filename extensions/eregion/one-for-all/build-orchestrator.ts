@@ -52,8 +52,7 @@ import type {
 } from "./types.js";
 import { ensureDirectory } from "./util.js";
 import { updateUI } from "./ui.js";
-import { packagePath, projectAgentPath } from "../package-paths.js";
-import type { FactoryWorkflowInvocation } from "../factory/contracts.js";
+import { projectAgentPath } from "../package-paths.js";
 import { profileForRole } from "../agent-profiles/storage.js";
 import { refreshOpenRouterModels } from "../openrouter-dynamic-models/index.js";
 import {
@@ -88,24 +87,11 @@ export async function runBuildWorkflow(
 	efforts?: SubagentEfforts,
 	overrides?: ExecutionOverrides,
 	tier?: string,
-	factory?: FactoryWorkflowInvocation,
 ): Promise<WorkflowState> {
 	const cwd = ctx.cwd;
 	const resumed = Boolean(resumeState);
-	if (
-		(factory &&
-			(ctx.hasUI ||
-				workflowId !== "b" ||
-				resumed ||
-				documentationRequested ||
-				factory.response ||
-				factory.approvedDesign)) ||
-		resumeState?.factory
-	)
-		throw new Error("Invalid factory build workflow mode");
-	const runId = factory?.runId ?? resumeState?.runId ?? createRunId();
-	const agentPath = (name: string) =>
-		factory ? packagePath("agents", name) : projectAgentPath(cwd, name);
+	const runId = resumeState?.runId ?? createRunId();
+	const agentPath = (name: string) => projectAgentPath(cwd, name);
 	const runDir = resumeState?.activityLogPath
 		? path.dirname(path.resolve(resumeState.activityLogPath))
 		: path.join(cwd, RUNS_DIR, runId);
@@ -139,7 +125,6 @@ export async function runBuildWorkflow(
 		eventCount: 0,
 		documentationRequested,
 	};
-	if (factory) state.factory = { key: factory.key, version: factory.version };
 	state.workflowName = "b";
 	state.workflowId = state.workflowId || workflowId;
 	state.tier = state.tier || tier;
@@ -203,8 +188,7 @@ export async function runBuildWorkflow(
 	updateUI(ctx, state);
 
 	try {
-		const qualityConfig: QualityConfig =
-			factory?.qualityProfile ?? readQualityConfig(cwd);
+		const qualityConfig: QualityConfig = readQualityConfig(cwd);
 		state.qualityProfile = {
 			commands: qualityConfig.commands,
 			required: qualityConfig.required,
@@ -222,18 +206,12 @@ export async function runBuildWorkflow(
 			);
 			return !model || !ctx.modelRegistry.hasConfiguredAuth(model);
 		});
-		if (!factory && missingOpenRouterModel) await refreshOpenRouterModels(pi);
+		if (missingOpenRouterModel) await refreshOpenRouterModels(pi);
 
-		const resolvedModels = factory
-			? {
-					builder: factory.model,
-					getDocs: factory.model,
-					documentation: undefined,
-				}
-			: resolveSubagentModels(
-					ctx,
-					resumed && state.agentModels ? state.agentModels : models,
-				);
+		const resolvedModels = resolveSubagentModels(
+			ctx,
+			resumed && state.agentModels ? state.agentModels : models,
+		);
 		const resolvedEfforts = resolveSubagentEfforts(
 			resumed && state.agentEfforts
 				? (state.agentEfforts as SubagentEfforts)
@@ -243,7 +221,7 @@ export async function runBuildWorkflow(
 		const builderEffort = resolvedEfforts.builder;
 		const getDocsModel = resolvedModels.getDocs;
 		const getDocsEffort = resolvedEfforts.getDocs;
-		const herdrTui = !factory && isHerdrTuiEnabled();
+		const herdrTui = isHerdrTuiEnabled();
 		const tui = herdrTui
 			? { runId, agentKey: "builder", tabLabel: "b build", workflowPrefix: "b" }
 			: undefined;
@@ -266,9 +244,7 @@ export async function runBuildWorkflow(
 		if (!resumed)
 			applyResolvedExecution(
 				state,
-				factory
-					? resolveExecution({})
-					: resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides),
+				resolveExecution(resolveWorkflow(cwd, workflowId) ?? {}, overrides),
 				probeClaudeCli,
 			);
 		const subagentExecution = (role: SubagentRole) =>
@@ -299,14 +275,10 @@ export async function runBuildWorkflow(
 			onSession: (record: AgentSessionRecord) =>
 				recordAgentSession(cwd, state, pi, record),
 			claudeLifecycle,
-			permissionContext: factory ? undefined : ctx,
-			factoryEntrypoint: factory?.phaseEntrypoint,
-			factoryProfiles: factory?.agentProfiles,
-			factoryPhaseExecutor: factory?.phaseExecutor,
+			permissionContext: ctx,
 			permissionWorkflow: "B",
 			activityLogPath,
 			onProgress: (event: ProgressEvent) => {
-				factory?.activity?.(event);
 				appendProgress(cwd, state, event);
 				saveState(cwd, state, pi, false);
 				updateUI(ctx, state);
@@ -325,11 +297,7 @@ export async function runBuildWorkflow(
 				onOutput: (output) => updateUI(ctx, state, output),
 				...progress(phase),
 			});
-		const runGetDocs = (
-			task: string,
-			options: GetDocsRunOptions,
-			phase: string,
-		) =>
+		const runGetDocs = (task: string, options: GetDocsRunOptions) =>
 			runSubagent({
 				cwd,
 				agentPath: agentPath("get-docs.md"),
@@ -340,13 +308,7 @@ export async function runBuildWorkflow(
 				signal: controller.signal,
 				tui: herdrTui && options.tui ? { ...options.tui, runId } : undefined,
 				onOutput: (output) => updateUI(ctx, state, output),
-				...progress(
-					factory?.phaseExecutor
-						? `${phase}-docs-${options.round}`
-						: "get-docs",
-					"getDocs",
-					getDocsEffort,
-				),
+				...progress("get-docs", "getDocs", getDocsEffort),
 			});
 		const runBuilderWithGetDocs = (task: string, phase: string) =>
 			runRequesterWithGetDocs({
@@ -354,17 +316,11 @@ export async function runBuildWorkflow(
 				requesterRole: "builder",
 				initialTask: task,
 				state,
-				runRequester: (requesterTask, round) =>
-					runBuilderTurn(
-						requesterTask,
-						factory?.phaseExecutor && round
-							? `${phase}-after-docs-${round}`
-							: phase,
-					),
-				runGetDocs: (docsTask, options) => runGetDocs(docsTask, options, phase),
+				runRequester: (requesterTask, _round) =>
+					runBuilderTurn(requesterTask, phase),
+				runGetDocs: runGetDocs,
 				runDir,
 				workflowPrefix: "b",
-				offline: Boolean(factory?.phaseExecutor),
 				persist: () => saveState(cwd, state, pi),
 				update: (output) => updateUI(ctx, state, output),
 			});
@@ -396,13 +352,6 @@ export async function runBuildWorkflow(
 			state.phase = "build quality";
 			state.status = "running";
 			state.latestOutput = `Running required project quality commands: ${qualityConfig.required.join(", ")}`;
-			factory?.activity?.({
-				timestamp: Date.now(),
-				agent: "quality",
-				phase: "build quality",
-				kind: "started",
-				message: "",
-			});
 			appendProgress(cwd, state, {
 				timestamp: Date.now(),
 				agent: "quality",
@@ -416,7 +365,7 @@ export async function runBuildWorkflow(
 
 			const results: QualityRun[] = [];
 			for (const name of qualityConfig.required) {
-				const result = await (factory?.qualityExecutor ?? runQualityCommand)(
+				const result = await runQualityCommand(
 					cwd,
 					name,
 					qualityConfig.commands[name],
@@ -433,20 +382,6 @@ export async function runBuildWorkflow(
 				};
 				results.push(qualityRun);
 				state.qualityRuns = [...(state.qualityRuns || []), qualityRun];
-				factory?.activity?.({
-					timestamp: qualityRun.completedAt,
-					agent: "quality",
-					phase: "build quality",
-					kind: result.exitCode === 0 ? "completed" : "failed",
-					message: "",
-				});
-				factory?.activity?.({
-					timestamp: qualityRun.completedAt,
-					agent: "quality",
-					phase: "build quality",
-					kind: "stderr",
-					message: result.stderr || result.stdout,
-				});
 				appendProgress(cwd, state, {
 					timestamp: qualityRun.completedAt,
 					agent: "quality",

@@ -19,11 +19,6 @@ import {
 import { PHASE_TIMEOUT_MS } from "./constants.js";
 import { esfWorkflow } from "./esf-workflow.js";
 import {
-	resolveFactoryPhase,
-	type PinnedAgentProfile,
-	type PinnedWorkflowProfiles,
-} from "../factory/agent-catalog.js";
-import {
 	HerdrAbortError,
 	HerdrError,
 	herdrAgentGet,
@@ -62,18 +57,6 @@ export interface TuiSubagentContext {
 	workflowPrefix?: string;
 }
 
-export interface FactoryPhaseExecutor {
-	run(options: {
-		profile: PinnedAgentProfile;
-		agentPath: string;
-		task: string;
-		sessionPath?: string;
-		signal: AbortSignal;
-		phase: string;
-		onProgress?: (event: ProgressEvent) => void;
-	}): Promise<AgentResult>;
-}
-
 export interface SubagentOptions {
 	cwd: string;
 	agentPath: string;
@@ -106,12 +89,6 @@ export interface SubagentOptions {
 	claudeLifecycle?: ClaudePhaseLifecycle;
 	/** Independently scoped capability profile for this child. */
 	profile?: string;
-	/** Start a child with the factory's trusted, headless Pi SDK entry. */
-	factoryEntrypoint?: string;
-	factoryProfiles?: PinnedWorkflowProfiles;
-	factoryPhaseExecutor?: FactoryPhaseExecutor;
-	factoryReviewerEnv?: NodeJS.ProcessEnv;
-	factoryDesignPath?: string;
 }
 
 /** Subagent roles that can be pinned to a specific LLM provider/model. */
@@ -464,30 +441,6 @@ export async function runSubagent(
 }
 
 async function executeSubagent(options: SubagentOptions): Promise<AgentResult> {
-	const pinned = options.factoryProfiles
-		? resolveFactoryPhase(
-				options.factoryProfiles,
-				options.agentPath,
-				options.tools,
-			)
-		: undefined;
-	if (pinned?.hosted || options.factoryPhaseExecutor) {
-		if (!pinned)
-			throw new Error("Isolated factory phase requires a pinned profile");
-		if (!options.factoryEntrypoint || !options.factoryPhaseExecutor)
-			throw new Error("Hosted factory phase requires its isolated executor");
-		if (options.execution?.executor && options.execution.executor !== "pi")
-			throw new Error("Hosted factory phase requires the Pi executor");
-		return options.factoryPhaseExecutor.run({
-			profile: pinned,
-			agentPath: options.agentPath,
-			task: options.task,
-			sessionPath: options.sessionPath,
-			signal: options.signal,
-			phase: options.phase,
-			onProgress: options.onProgress,
-		});
-	}
 	if (options.execution?.executor === "claude") {
 		// Herdr's descriptor is Pi-tab metadata. Claude remains a foreground child
 		// process, so ignore it rather than failing the configured Claude role.
@@ -537,19 +490,10 @@ async function runSubagentHeadless(
 			"No authenticated model is available for PBT subagents. Select an authenticated model in the parent session or set PBT_FLOW_MODEL=provider/model.",
 		);
 	}
-	const profile = options.factoryEntrypoint
-		? resolveFactoryPhase(
-				options.factoryProfiles,
-				options.agentPath,
-				options.tools,
-			)
-		: undefined;
-	const args = options.factoryEntrypoint
-		? ["--factory-phase"]
-		: buildPiSubagentArgs({
-				...options,
-				profile: options.profile || profileForRole(options.agentName),
-			});
+	const args = buildPiSubagentArgs({
+		...options,
+		profile: options.profile || profileForRole(options.agentName),
+	});
 
 	const emitProgress = (
 		event: Omit<ProgressEvent, "timestamp" | "agent" | "phase">,
@@ -563,49 +507,21 @@ async function runSubagentHeadless(
 	};
 
 	const current = emptyAgentResult();
-	if (options.factoryEntrypoint)
-		emitProgress({ kind: "started", message: "Agent phase started" });
 
 	await new Promise<void>((resolve) => {
-		const invocation = options.factoryEntrypoint
-			? {
-					command: process.execPath,
-					args: [options.factoryEntrypoint, ...args],
-				}
-			: getPiInvocation(args);
+		const invocation = getPiInvocation(args);
 		const child = spawn(invocation.command, invocation.args, {
 			cwd: options.cwd,
 			shell: false,
-			stdio: [options.factoryEntrypoint ? "pipe" : "ignore", "pipe", "pipe"],
+			stdio: ["ignore", "pipe", "pipe"],
 			env: {
-				...(options.factoryReviewerEnv ?? process.env),
+				...process.env,
 				[GUARDRAIL_RELAY_ENV]: relay ? JSON.stringify(relay) : undefined,
-				EREGION_FACTORY_DESIGN_PATH: options.factoryDesignPath,
 				EREGION_REVIEWER_COMMIT_EXCEPTION: options.reviewerCommitException
 					? "1"
 					: undefined,
 			},
 		});
-		if (options.factoryEntrypoint && child.stdin) {
-			child.stdin.on("error", () => {
-				/* A failed child is reported on exit. */
-			});
-			child.stdin.end(
-				JSON.stringify({
-					agentPath: options.agentPath,
-					effort: options.effort,
-					model: profile?.model ?? options.model,
-					sessionPath: options.sessionPath,
-					task: options.task,
-					tools: profile?.tools ?? options.tools,
-					resources: profile && {
-						protocol: 1,
-						systemPrompt: profile.systemPrompt,
-						skills: profile.skills,
-					},
-				}),
-			);
-		}
 		let buffer = "";
 		let finished = false;
 		let timedOut = false;
@@ -634,8 +550,7 @@ async function runSubagentHeadless(
 			try {
 				event = asRecord(JSON.parse(line));
 			} catch {
-				if (!options.factoryEntrypoint)
-					emitProgress({ kind: "stderr", message: line });
+				emitProgress({ kind: "stderr", message: line });
 				return;
 			}
 			if (event?.type === "tool_execution_start") {
@@ -672,28 +587,14 @@ async function runSubagentHeadless(
 
 		child.stdout?.on("data", (chunk: Buffer) => {
 			buffer += chunk.toString();
-			if (options.factoryEntrypoint && buffer.length > 2 * 1024 * 1024) {
-				buffer = "";
-				child.kill("SIGKILL");
-				return;
-			}
 			const lines = buffer.split("\n");
 			buffer = lines.pop() || "";
 			for (const line of lines) processLine(line);
 		});
 		child.stderr?.on("data", (chunk: Buffer) => {
 			const text = chunk.toString();
-			if (options.factoryEntrypoint) {
-				const remainder = text.slice(
-					0,
-					Math.max(0, 64 * 1024 - current.stderr.length),
-				);
-				current.stderr += remainder;
-				// Keep raw provider diagnostics out of the factory progress channel.
-			} else {
-				current.stderr += text;
-				emitProgress({ kind: "stderr", message: text });
-			}
+			current.stderr += text;
+			emitProgress({ kind: "stderr", message: text });
 		});
 		child.on("error", (error) => {
 			current.errorMessage = error.message;
