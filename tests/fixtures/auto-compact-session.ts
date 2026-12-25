@@ -14,6 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, InputEvent } from "@mariozechner/pi-coding-agent";
 import { Type } from "typebox";
+import registerAutoCompact from "../../extensions/eregion/auto-compact/index.js";
 
 export type Scenario =
 	| "success"
@@ -24,7 +25,8 @@ export type Scenario =
 	| "queued-handoff"
 	| "mixed-input"
 	| "native-overlap"
-	| "final-answer";
+	| "final-answer"
+	| "below-threshold";
 
 type Entry = {
 	id?: string;
@@ -61,6 +63,14 @@ function readLines<T>(file: string): T[] {
 // lifecycle fields aren't in the repository's older peer declarations.
 export default function probe(pi: ExtensionAPI): void {
 	const scenario = process.env.EREGION_COMPACT_CASE;
+	const production = process.env.EREGION_COMPACT_PRODUCTION === "1";
+	if (production) {
+		registerAutoCompact(pi);
+		const events = pi as unknown as {
+			on(event: "session_compact_failed", handler: () => void): void;
+		};
+		events.on("session_compact_failed", () => mark("compaction-failed"));
+	}
 	const traceFile = process.env.EREGION_COMPACT_TRACE;
 	const sessionFile = process.env.EREGION_COMPACT_SESSION;
 	if (!traceFile || !sessionFile || !process.env.EREGION_COMPACT_PROVIDER)
@@ -138,6 +148,10 @@ export default function probe(pi: ExtensionAPI): void {
 	});
 	pi.on("input", (event) => {
 		if (event.source === "extension") return;
+		if (production) {
+			newInput = true;
+			return;
+		}
 		candidate = false;
 		if (compacting || draining) {
 			newInput = true;
@@ -180,6 +194,7 @@ export default function probe(pi: ExtensionAPI): void {
 		mark("compaction-committed");
 	});
 	pi.on("turn_end", (event, ctx) => {
+		if (production) return;
 		candidate = false;
 		if (!event.toolResults.length || requested) return;
 		const { outcome, toolResultEntryIds } = event as typeof event & {
@@ -210,6 +225,25 @@ export default function probe(pi: ExtensionAPI): void {
 		candidate = true;
 	});
 	pi.on("turn_start", async (_event, ctx) => {
+		if (production) {
+			if (!ctx.signal?.aborted || requested) return;
+			requested = true;
+			newInput = false;
+			mark("compact-requested");
+			if (
+				scenario === "queued-handoff" ||
+				scenario === "mixed-input" ||
+				scenario === "cancel-handoff"
+			) {
+				for (
+					let attempt = 0;
+					!sawEscape && !newInput && attempt < 80;
+					attempt++
+				)
+					await delay(10);
+			}
+			return;
+		}
 		if (!candidate || ctx.hasPendingMessages()) return;
 		candidate = false;
 		requested = true;
@@ -304,6 +338,11 @@ function findVerifiedPi(agentDir: string): string {
 
 export async function runAutoCompactScenario(
 	scenario: Scenario,
+	options: {
+		production?: boolean;
+		threshold?: number;
+		editThreshold?: number;
+	} = {},
 ): Promise<ScenarioResult> {
 	const root = mkdtempSync(join(tmpdir(), "eregion-auto-compact-"));
 	let piBinary: string;
@@ -433,6 +472,15 @@ export async function runAutoCompactScenario(
 		2,
 	);
 	writeFileSync(join(root, "settings.json"), settings);
+	if (options.threshold !== undefined)
+		writeFileSync(
+			join(root, "eregion-auto-compact.json"),
+			JSON.stringify({
+				version: 1,
+				enabled: true,
+				thresholdPercent: options.threshold,
+			}),
+		);
 	const quote = (argument: string) => `'${argument.replaceAll("'", "'\\''")}'`;
 	const argv = [
 		piBinary,
@@ -469,6 +517,7 @@ export async function runAutoCompactScenario(
 				HOME: root,
 				TERM: "xterm-256color",
 				EREGION_COMPACT_CASE: scenario,
+				EREGION_COMPACT_PRODUCTION: options.production ? "1" : "0",
 				EREGION_COMPACT_TRACE: trace,
 				EREGION_COMPACT_SESSION: session,
 				EREGION_COMPACT_PROVIDER: `http://127.0.0.1:${address.port}/v1`,
@@ -504,6 +553,25 @@ export async function runAutoCompactScenario(
 	};
 	try {
 		await event("ready:tui");
+		if (options.editThreshold !== undefined) {
+			await send("/eregion-auto-compact\r");
+			await until(
+				() => output.includes("Edit threshold"),
+				"auto-compact settings panel",
+			);
+			await send("\r");
+			await until(
+				() => output.includes("Context threshold (%)"),
+				"threshold input",
+			);
+			await send(`${options.editThreshold}\r`);
+			await until(
+				() => output.includes(`threshold ${options.editThreshold}%`),
+				"updated threshold preview",
+			);
+			await send("\x1b");
+			await delay(150);
+		}
 		await send("fixture seed\r");
 		await event("seed-settled");
 		await send("fixture task\r");
@@ -553,7 +621,13 @@ export async function runAutoCompactScenario(
 				() => deliveredInputs.has("fixture queued fourth"),
 				"fourth queued input delivered",
 			);
-			await event("buffered-input-drained");
+			if (options.production)
+				await until(
+					() =>
+						observed().filter((item) => item === "next-settled").length === 4,
+					"all four held input runs settled",
+				);
+			else await event("buffered-input-drained");
 		} else if (
 			scenario === "success" ||
 			scenario === "queued-input" ||
@@ -572,6 +646,11 @@ export async function runAutoCompactScenario(
 		await send("/quit\r");
 		await until(() => child.exitCode === 0, "clean CLI shutdown");
 		const entries = readLines<Entry>(session);
+		if (
+			options.threshold === undefined &&
+			existsSync(join(root, "eregion-auto-compact.json"))
+		)
+			throw new Error("settings were saved without an explicit request");
 		if (readFileSync(join(root, "settings.json"), "utf8") !== settings)
 			throw new Error(
 				`native settings changed: ${readFileSync(join(root, "settings.json"), "utf8")}`,

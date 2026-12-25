@@ -5,21 +5,23 @@
  * globally and a project also has local resources. Agents and workflow
  * definitions are resolved from this package, with project-local overrides.
  */
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+
 import { fileURLToPath } from "node:url";
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { selectEsfNode } from "../../apps/esf/src/bootstrap/node-runtime.js";
-import oneForAll from "./one-for-all/index.js";
-import clarify from "./clarify/index.js";
-import openRouterDynamicModels from "./openrouter-dynamic-models/index.js";
 import agentProfiles from "./agent-profiles/index.js";
+import autoCompact from "./auto-compact/index.js";
+import clarify from "./clarify/index.js";
+import registerCoreProcessSkills from "./core-process-skills.js";
 import butlerPersona from "./global/butler-persona.js";
+import { registerContext7Mcp } from "./global/context7-mcp.js";
 import guardrails from "./global/guardrails.js";
+import openAIUsage from "./global/openai-usage.js";
 import piAscii from "./global/pi-ascii.js";
 import planOnly from "./global/plan-only.js";
 import sessionDefaultModel from "./global/session-default-model.js";
-import openAIUsage from "./global/openai-usage.js";
-import { registerContext7Mcp } from "./global/context7-mcp.js";
-import registerCoreProcessSkills from "./core-process-skills.js";
+import oneForAll from "./one-for-all/index.js";
+import openRouterDynamicModels from "./openrouter-dynamic-models/index.js";
 import {
 	missingGlobalExtensionNames,
 	missingPackageExtensionNames,
@@ -88,6 +90,7 @@ export default function eregion(pi: ExtensionAPI): void {
 	if (missing.has("plan-only")) planOnly(pi);
 	if (missing.has("session-default-model")) sessionDefaultModel(pi);
 	if (missing.has("openai-usage")) openAIUsage(pi);
+	if (missing.has("eregion-auto-compact")) autoCompact(pi);
 
 	// Skills need name-aware fallback handling: package manifests are loaded
 	// before the extension can inspect project/global skills, which would make a

@@ -3,6 +3,11 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 } from "@mariozechner/pi-coding-agent";
+import { matchesKey } from "@mariozechner/pi-tui";
+import {
+	type ContinuationLease,
+	getContinuationCoordinator,
+} from "./continuation-coordinator.js";
 
 const OPENAI_CODEX_PROVIDER = "openai-codex";
 const OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
@@ -159,6 +164,9 @@ function quotaStatus(windows: QuotaWindow[], resetAt: number): string {
 
 /** Show remaining ChatGPT subscription capacity and resume Codex after quota resets. */
 export default function openAIUsageExtension(pi: ExtensionAPI): void {
+	const coordinator = getContinuationCoordinator(pi);
+	let lease: ContinuationLease | undefined;
+	let unsubscribeKeys: (() => void) | undefined;
 	let refreshTimer: ReturnType<typeof setInterval> | undefined;
 	let resetTimer: ReturnType<typeof setTimeout> | undefined;
 	let refreshInFlight = false;
@@ -171,6 +179,8 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	let awaitingResetLookup = false;
 
 	function clearQuotaWait(): void {
+		if (lease) coordinator.release(lease);
+		lease = undefined;
 		generation++;
 		if (resetTimer) clearTimeout(resetTimer);
 		resetTimer = undefined;
@@ -201,7 +211,14 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	}
 
 	function scheduleResume(ctx: ExtensionContext, resetAt: number): void {
-		if (!waitingForQuota || currentContext !== ctx) return;
+		const scheduledLease = lease;
+		if (
+			!waitingForQuota ||
+			currentContext !== ctx ||
+			!scheduledLease ||
+			!coordinator.isCurrent(scheduledLease)
+		)
+			return;
 		waitingResetAt = resetAt;
 		ctx.ui.setStatus("openai-usage", quotaStatus(waitingWindows, resetAt));
 		const scheduledGeneration = generation;
@@ -211,14 +228,16 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 				if (
 					!waitingForQuota ||
 					currentContext !== ctx ||
-					generation !== scheduledGeneration
+					generation !== scheduledGeneration ||
+					!coordinator.isCurrent(scheduledLease)
 				)
 					return;
 				const usage = await fetchOpenAIUsage(ctx).catch(() => undefined);
 				if (
 					!waitingForQuota ||
 					currentContext !== ctx ||
-					generation !== scheduledGeneration
+					generation !== scheduledGeneration ||
+					!coordinator.isCurrent(scheduledLease)
 				)
 					return;
 				if (!usage) {
@@ -250,6 +269,11 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 				}
 				clearQuotaWait();
 				ctx.ui.setStatus("openai-usage", formatOpenAIUsage(usage));
+				if (
+					(typeof ctx.isIdle === "function" && !ctx.isIdle()) ||
+					ctx.hasPendingMessages?.()
+				)
+					return;
 				pi.sendMessage(
 					{
 						customType: "openai-quota-resume",
@@ -283,6 +307,8 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 			...exhausted.map((window) => usage[window].resetAt),
 		);
 		clearQuotaWait();
+		lease = coordinator.claim("openai-quota");
+		if (!lease) return;
 		waitingForQuota = true;
 		waitingProvider = OPENAI_CODEX_PROVIDER;
 		waitingWindows = exhausted;
@@ -309,6 +335,8 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		clearQuotaWait();
 		const requestGeneration = generation;
 		const session = currentContext;
+		lease = coordinator.claim("openai-quota");
+		if (!lease) return;
 		waitingForQuota = true;
 		waitingProvider = "openai";
 		waitingWindows = ["fiveHour"];
@@ -343,16 +371,26 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		clearQuotaWait();
 	});
 
+	pi.on("input", (event) => {
+		if (event.source !== "extension") clearQuotaWait();
+	});
+	pi.on("session_before_tree", clearQuotaWait);
+	pi.on("session_before_switch", clearQuotaWait);
+	pi.on("session_before_fork", clearQuotaWait);
 	pi.on("model_select", (event, ctx) => {
-		if (event.model.provider !== waitingProvider) {
-			clearQuotaWait();
-			if (ctx.hasUI) void refresh(ctx);
-		}
+		clearQuotaWait();
+		if (event.model.provider !== waitingProvider && ctx.hasUI)
+			void refresh(ctx);
 	});
 
 	pi.on("session_start", (_event, ctx) => {
 		currentContext = ctx;
 		if (!ctx.hasUI) return;
+		unsubscribeKeys?.();
+		unsubscribeKeys = ctx.ui.onTerminalInput?.((data) => {
+			if (matchesKey(data, "escape")) clearQuotaWait();
+			return undefined;
+		});
 		void refresh(ctx);
 		refreshTimer = setInterval(() => {
 			if (currentContext) void refresh(currentContext);
@@ -360,6 +398,8 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
+		unsubscribeKeys?.();
+		unsubscribeKeys = undefined;
 		if (refreshTimer) clearInterval(refreshTimer);
 		refreshTimer = undefined;
 		clearQuotaWait();

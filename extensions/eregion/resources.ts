@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { resolveAutoCompactAgentDir } from "./auto-compact/settings.js";
 import { packagePath } from "./package-paths.js";
 
 const GLOBAL_EXTENSION_FILES: Record<string, string[]> = {
@@ -8,6 +9,10 @@ const GLOBAL_EXTENSION_FILES: Record<string, string[]> = {
 	"plan-only": ["extensions/plan-only.ts"],
 	"session-default-model": ["extensions/session-default-model.ts"],
 	"openai-usage": ["extensions/openai-usage.ts"],
+	"eregion-auto-compact": [
+		"extensions/eregion-auto-compact.ts",
+		"extensions/eregion-auto-compact/index.ts",
+	],
 };
 
 function exists(filePath: string): boolean {
@@ -30,14 +35,20 @@ function globalSkillsDir(): string {
 }
 
 function globalExtensionExists(name: string): boolean {
-	const globalRoot = globalAgentDir();
+	const globalRoot =
+		name === "eregion-auto-compact"
+			? resolveAutoCompactAgentDir()
+			: globalAgentDir();
 	return (GLOBAL_EXTENSION_FILES[name] || []).some((relative) =>
 		exists(path.join(globalRoot, relative)),
 	);
 }
 
 function projectExtensionExists(cwd: string, name: string): boolean {
-	const projectRoot = path.join(cwd, ".pi", "extensions");
+	const projectRoot =
+		name === "eregion-auto-compact"
+			? path.join(cwd, ".pi")
+			: path.join(cwd, ".pi", "extensions");
 	return (GLOBAL_EXTENSION_FILES[name] || []).some((relative) =>
 		exists(path.join(projectRoot, relative)),
 	);
