@@ -20,5 +20,9 @@ jobs:
           bun-version-file: .bun-version
       - name: Install Pi
         run: npm install --global --ignore-scripts @earendil-works/pi-coding-agent@1.4.0
+      - name: Install Pi for compaction lifecycle tests
+        run: npm install --prefix "$RUNNER_TEMP/eregion-lifecycle" --ignore-scripts @earendil-works/pi-coding-agent@1.10.0
       - name: Run canonical verification gate
+        env:
+          EREGION_LIFECYCLE_PI: ${{ runner.temp }}/eregion-lifecycle/node_modules/.bin/pi
         run: bun run verify:all
