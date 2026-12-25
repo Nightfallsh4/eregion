@@ -4,6 +4,8 @@ import {
 	readClaudeUsage,
 	formatSubscriptionRows,
 	parseClaudeUsage,
+	parseClaudeResponseWindows,
+	formatClaudeResponseUsage,
 	relevantWindows,
 } from "../extensions/eregion/global/subscription-usage.js";
 
@@ -49,6 +51,40 @@ test("Claude shared and model-scoped windows are reported in a second ordered ro
 	).toEqual([
 		{ id: "seven_day", label: "Weekly", remainingPercent: 100, resetAt: 0 },
 	]);
+});
+
+test("Claude response headers report only valid windows and never imply a reset refreshed usage", () => {
+	const headers = {
+		"anthropic-ratelimit-unified-5h-utilization": "0.0",
+		"anthropic-ratelimit-unified-5h-reset": "1798188600",
+		"anthropic-ratelimit-unified-7d-utilization": "0.07",
+		"anthropic-ratelimit-unified-7d-reset": "1798311600",
+	};
+	const windows = parseClaudeResponseWindows(headers);
+	expect(windows).toEqual([
+		{
+			id: "five_hour",
+			label: "5h",
+			remainingPercent: 100,
+			resetAt: 1798188600000,
+		},
+		{
+			id: "seven_day",
+			label: "Weekly",
+			remainingPercent: 93,
+			resetAt: 1798311600000,
+		},
+	]);
+	expect(formatClaudeResponseUsage(windows, 1798188600000)).toContain(
+		"5h: 100%, reset time passed",
+	);
+	expect(
+		parseClaudeResponseWindows({
+			...headers,
+			"anthropic-ratelimit-unified-5h-utilization": "7",
+			"anthropic-ratelimit-unified-7d-reset": "invalid",
+		}),
+	).toEqual([]);
 });
 
 function registry(

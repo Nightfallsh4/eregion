@@ -11,9 +11,10 @@ import {
 import { managedModelSession } from "./model-config.js";
 import { hasSubscriptionAuth } from "./model-config-settings.js";
 import {
-	formatSubscriptionRows,
-	readClaudeUsage,
-	type UsageObservation,
+	formatClaudeResponseUsage,
+	parseClaudeResponseWindows,
+	pingClaudeUsage,
+	type UsageWindow as ClaudeUsageWindow,
 } from "./subscription-usage.js";
 
 const OPENAI_CODEX_PROVIDER = "openai-codex";
@@ -194,7 +195,8 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	let generation = 0;
 	let waitingProvider = OPENAI_CODEX_PROVIDER;
 	let awaitingResetLookup = false;
-	let claudeUsage: UsageObservation | undefined;
+	let claudeWindows: ClaudeUsageWindow[] = [];
+	let claudePingInFlight = false;
 	let lastOpenAILine = "OpenAI limits: checking…";
 
 	function render(ctx: UsageContext, text = lastOpenAILine): void {
@@ -202,7 +204,10 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		if (typeof ctx.ui.setWidget === "function") {
 			ctx.ui.setWidget(
 				"subscription-usage",
-				formatSubscriptionRows(text, claudeUsage),
+				[
+					text.startsWith("OpenAI") ? text : `OpenAI: ${text}`,
+					formatClaudeResponseUsage(claudeWindows),
+				],
 				{ placement: "belowEditor" },
 			);
 		} else {
@@ -227,15 +232,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		refreshInFlight = true;
 		const session = currentContext;
 		try {
-			const claude = Promise.resolve()
-				.then(() => readClaudeUsage(ctx.modelRegistry))
-				.then((usage) => {
-					if (session !== currentContext) return;
-					claudeUsage = usage;
-					render(ctx);
-				})
-				.catch(() => undefined);
-			const usage = await fetchOpenAIUsage(ctx)
+			return await fetchOpenAIUsage(ctx)
 				.then((result) => {
 					if (session === currentContext)
 						render(
@@ -250,8 +247,6 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 					if (session === currentContext) render(ctx, statusMessage(error));
 					return undefined;
 				});
-			await claude;
-			return usage;
 		} finally {
 			refreshInFlight = false;
 		}
@@ -336,6 +331,22 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("after_provider_response", async (event, ctx) => {
+		if (ctx.model?.provider === "anthropic") {
+			const session = currentContext;
+			if (!session?.hasUI || event.status < 200 || event.status >= 300) return;
+			const windows = parseClaudeResponseWindows(event.headers);
+			if (
+				!windows.length ||
+				!(await hasSubscriptionAuth(ctx.modelRegistry, ctx.model).catch(
+					() => false,
+				))
+			)
+				return;
+			if (currentContext !== session) return;
+			claudeWindows = windows;
+			render(session);
+			return;
+		}
 		if (
 			managedModelSession(pi)?.tier ||
 			event.status !== 429 ||
@@ -436,6 +447,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		currentContext = ctx;
+		claudeWindows = [];
 		if (!ctx.hasUI) return;
 		render(ctx);
 		unsubscribeKeys?.();
@@ -459,9 +471,54 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("update-usage", {
-		description: "Refresh OpenAI and Claude subscription usage",
-		handler: async (_args, ctx) => {
-			await refresh(ctx);
+		description:
+			"Refresh OpenAI usage, or send one Haiku ping with /update-usage claude",
+		handler: async (args, ctx) => {
+			const target = args.trim();
+			if (!target) {
+				await refresh(ctx);
+				return;
+			}
+			if (target !== "claude") {
+				ctx.ui.notify?.("Usage: /update-usage [claude]", "warning");
+				return;
+			}
+			const session = currentContext;
+			if (!session?.hasUI || typeof ctx.ui.confirm !== "function") return;
+			if (claudePingInFlight || !ctx.isIdle()) {
+				ctx.ui.notify(
+					"Wait for Pi to finish before sending a Claude usage ping.",
+					"warning",
+				);
+				return;
+			}
+			claudePingInFlight = true;
+			try {
+				if (
+					!(await ctx.ui.confirm(
+						"Send one Claude Haiku ping?",
+						"Continue only if usage credits (extra usage) are off for Pi’s Claude subscription.",
+					)) ||
+					currentContext !== session ||
+					!ctx.isIdle()
+				)
+					return;
+				const result = await pingClaudeUsage(ctx.modelRegistry);
+				if (currentContext !== session) return;
+				if ("unavailable" in result)
+					ctx.ui.notify(result.unavailable, "warning");
+				else if (!result.windows.length)
+					ctx.ui.notify(
+						`Claude Haiku returned HTTP ${result.status} without usable quota headers.`,
+						"warning",
+					);
+				else {
+					claudeWindows = result.windows;
+					render(session);
+				}
+			} finally {
+				claudePingInFlight = false;
+			}
 		},
 	});
 }

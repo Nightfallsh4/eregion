@@ -37,7 +37,7 @@ test("parses ChatGPT's rolling windows and formats remaining capacity", () => {
 	);
 });
 
-test("startup populates both quota rows when a saved model is selected before the usage session starts", async (t) => {
+test("startup refreshes OpenAI and Claude usage only updates from a Claude response", async (t) => {
 	type Callback = (...args: unknown[]) => unknown;
 	const handlers = new Map<string, Callback>();
 	const commands = new Map<string, Callback>();
@@ -45,16 +45,20 @@ test("startup populates both quota rows when a saved model is selected before th
 	const requests: string[] = [];
 	const originalFetch = globalThis.fetch;
 	const reset = new Date(Date.now() + 60_000).toISOString();
-	globalThis.fetch = (async (input: string) => {
-		requests.push(new URL(input).hostname);
-		return Response.json(
-			input.includes("anthropic.com")
-				? {
-						five_hour: { utilization: 25, resets_at: reset },
-						seven_day: { utilization: 40, resets_at: reset },
-					}
-				: usageResponse(),
+	globalThis.fetch = (async (input: string | Request) => {
+		requests.push(
+			new URL(input instanceof Request ? input.url : input).hostname,
 		);
+		if (input instanceof Request)
+			return new Response(null, {
+				headers: {
+					"anthropic-ratelimit-unified-5h-utilization": "0.10",
+					"anthropic-ratelimit-unified-5h-reset": String(
+						Math.ceil(Date.parse(reset) / 1000),
+					),
+				},
+			});
+		return Response.json(usageResponse());
 	}) as typeof fetch;
 	t.after(() => {
 		globalThis.fetch = originalFetch;
@@ -77,22 +81,88 @@ test("startup populates both quota rows when a saved model is selected before th
 			}),
 			getApiKeyForProvider: async () => "codex-fixture",
 		},
+		model: { provider: "anthropic" },
 		ui: { setWidget: (_id: string, rows: string[]) => frames.push(rows) },
 	};
 	handlers.get("model_select")?.({ model: { provider: "anthropic" } }, ctx);
 	handlers.get("session_start")?.({ reason: "startup" }, ctx);
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	assert.match(frames.at(-1)?.[0] ?? "", /^OpenAI: 5h: 58%/);
-	assert.match(frames.at(-1)?.[1] ?? "", /^Claude: 5h: 75%/);
+	assert.match(frames.at(-1)?.[1] ?? "", /waiting for a Claude response/i);
 	assert.match(frames[0]?.[0] ?? "", /checking/i);
-	assert.match(frames[0]?.[1] ?? "", /checking/i);
-	assert.deepEqual(requests.sort(), ["api.anthropic.com", "chatgpt.com"]);
+	assert.deepEqual(requests, ["chatgpt.com"]);
+	const event = {
+		status: 200,
+		headers: {
+			"anthropic-ratelimit-unified-5h-utilization": "0.25",
+			"anthropic-ratelimit-unified-5h-reset": String(
+				Math.ceil(Date.parse(reset) / 1000),
+			),
+		},
+	};
+	const onResponse = handlers.get("after_provider_response");
+	assert.ok(onResponse);
+	await onResponse(event, { ...ctx, model: { provider: "openai-codex" } });
+	assert.match(frames.at(-1)?.[1] ?? "", /waiting for a Claude response/i);
+	await onResponse(event, ctx);
+	assert.match(frames.at(-1)?.[1] ?? "", /^Claude \(last response\): 5h: 75%/);
 	requests.length = 0;
 	assert.equal(commands.has("openai-usage"), false);
 	const update = commands.get("update-usage");
 	assert.ok(update);
 	await update("", ctx);
-	assert.deepEqual(requests.sort(), ["api.anthropic.com", "chatgpt.com"]);
+	assert.deepEqual(requests, ["chatgpt.com"]);
+	assert.match(frames.at(-1)?.[1] ?? "", /^Claude \(last response\): 5h: 75%/);
+	requests.length = 0;
+	await update("claude", ctx);
+	assert.deepEqual(requests, [], "probe cannot send without confirmation");
+	const pingCtx = {
+		...ctx,
+		isIdle: () => true,
+		modelRegistry: {
+			...ctx.modelRegistry,
+			getAll: () => [
+				{
+					provider: "anthropic",
+					id: "claude-haiku-4-5",
+					api: "anthropic-messages",
+					baseUrl: "https://api.anthropic.com",
+				},
+			],
+			streamSimple: (
+				model: { id: string },
+				context: { messages: { content: string }[] },
+				options: { apiKey: string; maxRetries: number; fetch: typeof fetch },
+			) => {
+				assert.equal(model.id, "claude-haiku-4-5");
+				assert.deepEqual(
+					context.messages.map(({ content }) => content),
+					["ping"],
+				);
+				assert.equal(options.maxRetries, 0);
+				return {
+					result: async () => {
+						const request = () =>
+							options.fetch("https://api.anthropic.com/v1/messages?beta=true", {
+								method: "POST",
+								headers: { authorization: `Bearer ${options.apiKey}` },
+							});
+						await request();
+						await assert.rejects(request());
+					},
+				};
+			},
+		},
+		ui: { ...ctx.ui, confirm: async () => false, notify: () => undefined },
+	};
+	await update("claude", pingCtx);
+	assert.deepEqual(requests, []);
+	await update("claude", {
+		...pingCtx,
+		ui: { ...pingCtx.ui, confirm: async () => true },
+	});
+	assert.deepEqual(requests, ["api.anthropic.com"]);
+	assert.match(frames.at(-1)?.[1] ?? "", /^Claude \(last response\): 5h: 90%/);
 });
 
 test("rejects incomplete or malformed usage responses", () => {

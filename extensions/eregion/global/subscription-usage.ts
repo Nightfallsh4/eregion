@@ -206,6 +206,146 @@ function until(resetAt: number, now: number): string {
 	if (hours >= 24) return `${Math.floor(hours / 24)}D ${hours % 24}H`;
 	return hours ? `${hours}H ${minutes % 60}M` : `${minutes}M`;
 }
+export function parseClaudeResponseWindows(
+	headers: Readonly<Record<string, string>>,
+): UsageWindow[] {
+	const windows: UsageWindow[] = [];
+	for (const [id, label, prefix] of [
+		["five_hour", "5h", "anthropic-ratelimit-unified-5h"],
+		["seven_day", "Weekly", "anthropic-ratelimit-unified-7d"],
+	] as const) {
+		const utilization = headers[`${prefix}-utilization`]?.trim();
+		const reset = headers[`${prefix}-reset`]?.trim();
+		if (
+			!utilization ||
+			!/^\d+(?:\.\d+)?$/.test(utilization) ||
+			!reset ||
+			!/^\d+$/.test(reset)
+		)
+			continue;
+		const used = Number(utilization);
+		const resetAt = Number(reset) * 1_000;
+		if (used > 1 || !Number.isSafeInteger(resetAt) || resetAt <= 0) continue;
+		windows.push({ id, label, remainingPercent: 100 * (1 - used), resetAt });
+	}
+	return windows;
+}
+
+type ClaudePingResult =
+	| { status: number; windows: UsageWindow[] }
+	| { unavailable: string };
+const CLAUDE_ORIGIN = "https://api.anthropic.com";
+
+/** An explicit, isolated Haiku request through Pi's own authenticated provider. */
+export async function pingClaudeUsage(
+	registry: UsageRegistry,
+): Promise<ClaudePingResult> {
+	const { streamSimple } = registry as UsageRegistry & {
+		streamSimple?: (
+			model: NonNullable<ExtensionContext["model"]>,
+			context: {
+				messages: { role: "user"; content: string; timestamp: number }[];
+			},
+			options: {
+				apiKey: string;
+				maxTokens: number;
+				maxRetries: number;
+				timeoutMs: number;
+				signal: AbortSignal;
+				fetch: typeof fetch;
+			},
+		) => { result: () => Promise<unknown> };
+	};
+	if (!streamSimple)
+		return {
+			unavailable:
+				"This Pi version does not support an isolated provider request.",
+		};
+	try {
+		const model = registry
+			.getAll()
+			.find(
+				(model) =>
+					model.provider === "anthropic" &&
+					model.api === "anthropic-messages" &&
+					/^(?:claude-haiku-4-5)(?:-\d{8})?$/.test(model.id) &&
+					model.baseUrl.replace(/\/$/, "") === CLAUDE_ORIGIN,
+			);
+		if (!model || !(await hasSubscriptionAuth(registry, model)))
+			return {
+				unavailable:
+					"Claude Haiku requires a verified Pi Claude subscription login.",
+			};
+		const resolved = await registry.getApiKeyAndHeaders(model);
+		if (!resolved.ok)
+			return {
+				unavailable: "Could not resolve Pi's Claude subscription login.",
+			};
+		const headers = new Headers(resolved.headers);
+		const token =
+			resolved.apiKey ??
+			headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+		if (!token?.startsWith("sk-ant-oat") || headers.has("x-api-key"))
+			return {
+				unavailable: "Could not verify Pi's Claude subscription credential.",
+			};
+		let sent = false;
+		let observed: ClaudePingResult | undefined;
+		const transport = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const req = new Request(input, init);
+			const url = new URL(req.url);
+			if (
+				sent ||
+				url.origin !== CLAUDE_ORIGIN ||
+				url.pathname !== "/v1/messages" ||
+				req.method !== "POST" ||
+				req.headers.has("x-api-key") ||
+				req.headers.get("authorization") !== `Bearer ${token}`
+			)
+				throw new Error("Claude ping blocked by request guard");
+			sent = true;
+			const response = await fetch(req, { redirect: "error" });
+			observed = {
+				status: response.status,
+				windows: response.ok
+					? parseClaudeResponseWindows(Object.fromEntries(response.headers))
+					: [],
+			};
+			return response;
+		}) as typeof fetch;
+		await streamSimple
+			.call(
+				registry,
+				model,
+				{
+					messages: [{ role: "user", content: "ping", timestamp: Date.now() }],
+				},
+				{
+					apiKey: token,
+					maxTokens: 16,
+					maxRetries: 0,
+					timeoutMs: 15_000,
+					signal: AbortSignal.timeout(20_000),
+					fetch: transport,
+				},
+			)
+			.result();
+		return (
+			observed ?? { unavailable: "No Claude Haiku response was received." }
+		);
+	} catch {
+		return { unavailable: "Claude Haiku request failed." };
+	}
+}
+
+export function formatClaudeResponseUsage(
+	windows: UsageWindow[],
+	now = Date.now(),
+): string {
+	if (!windows.length) return "Claude limits: waiting for a Claude response";
+	return `Claude (last response): ${windows.map(({ label, remainingPercent, resetAt }) => `${label}: ${Math.round(remainingPercent)}%, ${resetAt > now ? `${until(resetAt, now)} till reset` : "reset time passed"}`).join(" · ")}`;
+}
+
 export function formatSubscriptionRows(
 	openai: string,
 	claude: UsageObservation | undefined,
