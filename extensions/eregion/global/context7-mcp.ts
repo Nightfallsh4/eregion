@@ -9,7 +9,7 @@ export const CONTEXT7_MCP_CONFIG = {
 	headers: { Authorization: ["Bearer ", "${", "CONTEXT7_API_KEY}"].join("") },
 	exposure: "direct" as const,
 	description:
-		"Resolve libraries and retrieve current documentation for the Get-Docs workflow agent.",
+		"Resolve libraries and retrieve current dependency documentation.",
 };
 
 type McpRegistrationAPI = ExtensionAPI & {

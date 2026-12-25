@@ -277,7 +277,7 @@ Behaviour to know:
 
 Get-Docs is a persistent, on-demand workflow subagent for the Planner and Builder. When either agent needs authoritative behaviour for an external library, framework, or API, it pauses and sends Get-Docs the dependency, topic, problem, and reason. Get-Docs retrieves current material through Context7, writes focused references under `docs/<library>/`, then returns the created or updated paths to the same paused agent session. It is distinct from the final Docs-agent maintenance phase below.
 
-EreGion registers Context7 for every package session. Export the key before starting Pi, then use `/mcp` in an extension-loaded Pi session to confirm the connection:
+EreGion registers Context7 for every package session. The `general` and `get-docs` profiles can use it by default. Export the key before starting Pi, then use `/mcp` in an extension-loaded Pi session to confirm the connection:
 
 ```bash
 export CONTEXT7_API_KEY="..."

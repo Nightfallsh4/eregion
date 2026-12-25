@@ -67,7 +67,7 @@ export const BUNDLED_AGENT_PROFILES: Record<string, AgentProfile> = {
 		description:
 			"General-purpose Eregion assistant with the full bundled skill catalogue.",
 		skills: bundledSkillNames(),
-		mcps: [],
+		mcps: ["context7"],
 	},
 	orchestrator: {
 		description: "Coordinates independently scoped specialist agents.",

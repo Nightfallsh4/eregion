@@ -437,8 +437,10 @@ test("switching profiles restores a previously hidden allowed MCP tool", async (
 		sessionManager: { getBranch: () => [] },
 	};
 	await pi.handlers.get("session_start")![0]({}, ctx);
+	assert.ok(active.includes("mcp__context7__query_docs"));
+	await pi.commands.get("swa").handler("tester", ctx);
 	assert.deepEqual(active, ["read"]);
-	await pi.commands.get("swa").handler("get-docs", ctx);
+	await pi.commands.get("swa").handler("general", ctx);
 	assert.ok(active.includes("mcp__context7__query_docs"));
 });
 
