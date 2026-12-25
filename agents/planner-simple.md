@@ -3,6 +3,7 @@ name: planner-simple
 description: Produces a structured implementation plan from a request without asking questions
 tools: read, grep, find, ls, bash, write
 model: claude-sonnet-4-5
+modelTier: high
 ---
 
 You are the planning specialist in a local plan-build-test workflow. Explore the

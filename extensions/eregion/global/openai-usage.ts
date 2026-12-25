@@ -8,6 +8,13 @@ import {
 	type ContinuationLease,
 	getContinuationCoordinator,
 } from "./continuation-coordinator.js";
+import { managedModelSession } from "./model-config.js";
+import { hasSubscriptionAuth } from "./model-config-settings.js";
+import {
+	formatSubscriptionRows,
+	readClaudeUsage,
+	type UsageObservation,
+} from "./subscription-usage.js";
 
 const OPENAI_CODEX_PROVIDER = "openai-codex";
 const OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
@@ -109,7 +116,17 @@ export function formatOpenAIUsage(
 	].join(" · ");
 }
 
-async function fetchOpenAIUsage(ctx: UsageContext): Promise<OpenAIUsage> {
+export async function fetchOpenAIUsage(
+	ctx: UsageContext,
+): Promise<OpenAIUsage> {
+	const registry = ctx.modelRegistry;
+	if (typeof registry.getAll === "function") {
+		const model = registry
+			.getAll()
+			.find(({ provider }) => provider === OPENAI_CODEX_PROVIDER);
+		if (!model || !(await hasSubscriptionAuth(registry, model)))
+			throw new Error("OpenAI Codex is not logged in");
+	}
 	const token = await ctx.modelRegistry.getApiKeyForProvider(
 		OPENAI_CODEX_PROVIDER,
 	);
@@ -177,6 +194,21 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	let generation = 0;
 	let waitingProvider = OPENAI_CODEX_PROVIDER;
 	let awaitingResetLookup = false;
+	let claudeUsage: UsageObservation | undefined;
+	let lastOpenAILine = "OpenAI limits: checking…";
+
+	function render(ctx: UsageContext, text = lastOpenAILine): void {
+		lastOpenAILine = text;
+		if (typeof ctx.ui.setWidget === "function") {
+			ctx.ui.setWidget(
+				"subscription-usage",
+				formatSubscriptionRows(text, claudeUsage),
+				{ placement: "belowEditor" },
+			);
+		} else {
+			ctx.ui.setStatus("openai-usage", text);
+		}
+	}
 
 	function clearQuotaWait(): void {
 		if (lease) coordinator.release(lease);
@@ -193,18 +225,33 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	async function refresh(ctx: UsageContext): Promise<OpenAIUsage | undefined> {
 		if (refreshInFlight) return undefined;
 		refreshInFlight = true;
+		const session = currentContext;
 		try {
-			const usage = await fetchOpenAIUsage(ctx);
-			ctx.ui.setStatus(
-				"openai-usage",
-				waitingForQuota
-					? quotaStatus(waitingWindows, waitingResetAt)
-					: formatOpenAIUsage(usage),
-			);
+			const claude = Promise.resolve()
+				.then(() => readClaudeUsage(ctx.modelRegistry))
+				.then((usage) => {
+					if (session !== currentContext) return;
+					claudeUsage = usage;
+					render(ctx);
+				})
+				.catch(() => undefined);
+			const usage = await fetchOpenAIUsage(ctx)
+				.then((result) => {
+					if (session === currentContext)
+						render(
+							ctx,
+							waitingForQuota
+								? quotaStatus(waitingWindows, waitingResetAt)
+								: formatOpenAIUsage(result),
+						);
+					return result;
+				})
+				.catch((error: unknown) => {
+					if (session === currentContext) render(ctx, statusMessage(error));
+					return undefined;
+				});
+			await claude;
 			return usage;
-		} catch (error) {
-			ctx.ui.setStatus("openai-usage", statusMessage(error));
-			return undefined;
 		} finally {
 			refreshInFlight = false;
 		}
@@ -220,7 +267,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		)
 			return;
 		waitingResetAt = resetAt;
-		ctx.ui.setStatus("openai-usage", quotaStatus(waitingWindows, resetAt));
+		render(ctx, quotaStatus(waitingWindows, resetAt));
 		const scheduledGeneration = generation;
 		resetTimer = setTimeout(
 			async () => {
@@ -268,7 +315,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 					return;
 				}
 				clearQuotaWait();
-				ctx.ui.setStatus("openai-usage", formatOpenAIUsage(usage));
+				render(ctx, formatOpenAIUsage(usage));
 				if (
 					(typeof ctx.isIdle === "function" && !ctx.isIdle()) ||
 					ctx.hasPendingMessages?.()
@@ -289,7 +336,11 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("after_provider_response", async (event, ctx) => {
-		if (event.status !== 429 || ctx.model?.provider !== OPENAI_CODEX_PROVIDER)
+		if (
+			managedModelSession(pi)?.tier ||
+			event.status !== 429 ||
+			ctx.model?.provider !== OPENAI_CODEX_PROVIDER
+		)
 			return;
 		const requestGeneration = generation;
 		const session = currentContext;
@@ -312,11 +363,12 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		waitingForQuota = true;
 		waitingProvider = OPENAI_CODEX_PROVIDER;
 		waitingWindows = exhausted;
-		ctx.ui.setStatus("openai-usage", quotaStatus(exhausted, resetAt));
+		render(ctx, quotaStatus(exhausted, resetAt));
 		scheduleResume(session, resetAt);
 	});
 
 	pi.on("agent_end", async (event, ctx) => {
+		if (managedModelSession(pi)?.tier) return;
 		const message = event.messages.at(-1);
 		if (message?.role === "assistant" && message.stopReason !== "error") {
 			if (waitingForQuota) clearQuotaWait();
@@ -340,10 +392,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 		waitingForQuota = true;
 		waitingProvider = "openai";
 		waitingWindows = ["fiveHour"];
-		ctx.ui.setStatus(
-			"openai-usage",
-			"OpenAI subscription quota reached — checking reset time",
-		);
+		render(ctx, "OpenAI subscription quota reached — checking reset time");
 		const usage = await fetchOpenAIUsage(ctx).catch(() => undefined);
 		if (
 			!waitingForQuota ||
@@ -386,6 +435,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		currentContext = ctx;
 		if (!ctx.hasUI) return;
+		render(ctx);
 		unsubscribeKeys?.();
 		unsubscribeKeys = ctx.ui.onTerminalInput?.((data) => {
 			if (matchesKey(data, "escape")) clearQuotaWait();
@@ -407,7 +457,7 @@ export default function openAIUsageExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("openai-usage", {
-		description: "Refresh ChatGPT 5-hour and weekly remaining usage",
+		description: "Refresh OpenAI and Claude subscription usage",
 		handler: async (_args, ctx) => {
 			await refresh(ctx);
 		},

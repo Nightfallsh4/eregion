@@ -3,6 +3,7 @@ name: designer
 description: Creates and iterates an isolated, reviewable static UI mockup for the DPBT workflow
 tools: edit, write, read, grep, find, ls, bash
 model: claude-sonnet-4-5
+modelTier: high
 ---
 
 You are the design specialist in a Design → Plan → Build → Test workflow.

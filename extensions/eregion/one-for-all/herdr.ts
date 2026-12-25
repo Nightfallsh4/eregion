@@ -295,6 +295,18 @@ export async function herdrAgentStart(options: {
 	return responseAgent(response) ?? {};
 }
 
+/** Submit without asking Herdr to infer which Pi turn has settled. */
+export async function herdrAgentPrompt(options: {
+	name: string;
+	task: string;
+	signal?: AbortSignal;
+}): Promise<void> {
+	await herdrCommand(["agent", "prompt", options.name, options.task], {
+		signal: options.signal,
+		killAfterMs: 30_000,
+	});
+}
+
 /**
  * Submit a prompt to a live agent and wait for the first settled state
  * (idle, done, or blocked). Returns the agent record after settling.

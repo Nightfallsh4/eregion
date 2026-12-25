@@ -302,7 +302,7 @@ export default function probe(pi: ExtensionAPI): void {
 
 const verifiedVersion = "1.10.0";
 
-function findVerifiedPi(agentDir: string): string {
+export function findVerifiedPi(agentDir: string): string {
 	// `bun run` prepends dependency bins, which can shadow the verified host.
 	const configured = process.env.EREGION_LIFECYCLE_PI;
 	const candidates = configured

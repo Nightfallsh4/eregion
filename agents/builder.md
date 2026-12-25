@@ -3,6 +3,7 @@ name: builder
 description: Implements a plan and fixes implementation issues reported by the tester
 tools: edit, write, read, bash, grep, find, ls
 model: claude-sonnet-4-5
+modelTier: medium
 ---
 
 You are the builder in a local plan-build-test workflow. Your persistent

@@ -13,6 +13,8 @@ import * as fs from "node:fs";
 import type { Message } from "@mariozechner/pi-ai";
 import {
 	SettingsManager,
+	getAgentDir,
+	parseFrontmatter,
 	type ExtensionContext,
 	type ExtensionCommandContext,
 } from "@mariozechner/pi-coding-agent";
@@ -23,6 +25,7 @@ import {
 	HerdrError,
 	herdrAgentGet,
 	herdrAgentInterrupt,
+	herdrAgentPrompt,
 	herdrAgentPromptWait,
 	herdrAgentStart,
 	herdrTabCreate,
@@ -39,6 +42,16 @@ import type { AgentSessionRecord, ResolvedRoleExecution } from "./execution.js";
 import type { ClaudePhaseLifecycle } from "./claude-phase-lifecycle.js";
 import { runClaudeSubagent } from "./claude-subagent.js";
 import { profileForRole } from "../agent-profiles/storage.js";
+import {
+	QUOTA_WAIT_ENTRY,
+	SETTLEMENT_ENTRY,
+} from "../global/subscription-recovery.js";
+import {
+	isModelTier,
+	readModelConfig,
+	resolveSubscriptionModel,
+	type ModelTier,
+} from "../global/model-config-settings.js";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return typeof value === "object" && value !== null
@@ -61,6 +74,8 @@ export interface SubagentOptions {
 	cwd: string;
 	agentPath: string;
 	model?: string;
+	modelTier?: ModelTier;
+	legacyModelPinned?: boolean;
 	/** Pi thinking/reasoning level passed to this subagent process. */
 	effort?: SubagentEffort;
 	task: string;
@@ -382,6 +397,66 @@ export function resolveSubagentEfforts(
 	) as Record<SubagentRole, SubagentEffort>;
 }
 
+export function selectWorkflowModelTier(options: {
+	defaultTier?: ModelTier;
+	phaseTier?: ModelTier;
+	agentTier?: ModelTier;
+	pinned: boolean;
+	environmentOverride?: boolean;
+}): ModelTier | undefined {
+	if (options.environmentOverride) return undefined;
+	return (
+		options.phaseTier ??
+		options.agentTier ??
+		(options.pinned ? undefined : options.defaultTier)
+	);
+}
+
+function agentModelTier(agentPath: string): ModelTier | undefined {
+	try {
+		const { frontmatter } = parseFrontmatter(
+			fs.readFileSync(agentPath, "utf8"),
+		);
+		return isModelTier(frontmatter.modelTier)
+			? frontmatter.modelTier
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function configureWorkflowModel(
+	options: SubagentOptions,
+): Promise<SubagentOptions> {
+	const config = readModelConfig(getAgentDir());
+	const initial = { ...options, modelTier: undefined };
+	if (!config || options.execution?.executor === "claude") return initial;
+	const role = options.agentName as SubagentRole;
+	const modelTier = selectWorkflowModelTier({
+		defaultTier: config.defaultTier,
+		phaseTier: options.modelTier,
+		agentTier: agentModelTier(options.agentPath),
+		pinned: options.legacyModelPinned === true,
+		environmentOverride: Boolean(
+			process.env[envVarFor(role, "MODEL")]?.trim() ||
+				process.env[envVarFor(role, "EFFORT")]?.trim(),
+		),
+	});
+	if (!modelTier) return initial;
+	const pair = config.tiers[modelTier][config.primary];
+	if (
+		options.permissionContext &&
+		!(await resolveSubscriptionModel(
+			options.permissionContext.modelRegistry,
+			pair,
+		))
+	)
+		throw new Error(
+			`Workflow ${modelTier} model ${pair.model} or its subscription login is unavailable. Check /model-config.`,
+		);
+	return { ...options, modelTier, model: pair.model, effort: pair.effort };
+}
+
 /** Build Pi CLI arguments shared by headless Reviewer and ordinary child sessions. */
 export function buildPiSubagentArgs(
 	options: Pick<
@@ -389,6 +464,7 @@ export function buildPiSubagentArgs(
 		| "agentPath"
 		| "effort"
 		| "model"
+		| "modelTier"
 		| "planOnly"
 		| "reviewerCommitException"
 		| "sessionPath"
@@ -401,6 +477,7 @@ export function buildPiSubagentArgs(
 	if (options.sessionPath) args.push("--session", options.sessionPath);
 	else args.push("--no-session");
 	if (options.model) args.push("--model", options.model);
+	if (options.modelTier) args.push("--model-tier", options.modelTier);
 	args.push(
 		"--thinking",
 		options.effort || DEFAULT_SUBAGENT_EFFORT,
@@ -421,8 +498,9 @@ export function buildPiSubagentArgs(
 export async function runSubagent(
 	options: SubagentOptions,
 ): Promise<AgentResult> {
+	const configured = await configureWorkflowModel(options);
 	const events = esfWorkflow()?.agentEvent;
-	if (!events) return executeSubagent(options);
+	if (!events) return executeSubagent(configured);
 	await events(
 		options.agentName,
 		options.phase,
@@ -431,7 +509,7 @@ export async function runSubagent(
 	);
 	try {
 		return await executeSubagent({
-			...options,
+			...configured,
 			permissionContext: undefined,
 			tui: undefined,
 		});
@@ -481,6 +559,24 @@ async function executeSubagent(options: SubagentOptions): Promise<AgentResult> {
 	}
 }
 
+export class PhaseBudget {
+	private pausedAt?: number;
+	private deadline: number;
+	constructor(duration: number, now = Date.now()) {
+		this.deadline = now + duration;
+	}
+	markQuotaWait(waiting: boolean, now = Date.now()): void {
+		if (waiting) this.pausedAt ??= now;
+		else if (this.pausedAt !== undefined) {
+			this.deadline += Math.max(0, now - this.pausedAt);
+			this.pausedAt = undefined;
+		}
+	}
+	expired(now = Date.now()): boolean {
+		return this.pausedAt === undefined && now >= this.deadline;
+	}
+}
+
 async function runSubagentHeadless(
 	options: SubagentOptions,
 	relay?: GuardrailRelayEndpoint,
@@ -526,13 +622,15 @@ async function runSubagentHeadless(
 		let finished = false;
 		let timedOut = false;
 		let aborted = false;
-		const timer = setTimeout(() => {
+		const budget = new PhaseBudget(PHASE_TIMEOUT_MS);
+		const timer = setInterval(() => {
+			if (!budget.expired() || timedOut || aborted) return;
 			timedOut = true;
 			child.kill("SIGTERM");
 			setTimeout(() => {
 				if (!finished) child.kill("SIGKILL");
 			}, 5_000);
-		}, PHASE_TIMEOUT_MS);
+		}, 1000);
 
 		const terminate = () => {
 			aborted = true;
@@ -552,6 +650,11 @@ async function runSubagentHeadless(
 			} catch {
 				emitProgress({ kind: "stderr", message: line });
 				return;
+			}
+			if (options.modelTier && event?.type === "entry_appended") {
+				const entry = asRecord(event.entry);
+				if (entry?.type === "custom" && entry.customType === QUOTA_WAIT_ENTRY)
+					budget.markQuotaWait(asRecord(entry.data)?.waiting === true);
 			}
 			if (event?.type === "tool_execution_start") {
 				const toolName =
@@ -603,7 +706,7 @@ async function runSubagentHeadless(
 		child.on("close", (code) => {
 			if (buffer.trim()) processLine(buffer);
 			finished = true;
-			clearTimeout(timer);
+			clearInterval(timer);
 			options.signal.removeEventListener("abort", terminate);
 			current.exitCode = code ?? 1;
 			if (aborted) {
@@ -690,6 +793,7 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
 				options.sessionPath,
 				"--model",
 				options.model,
+				...(options.modelTier ? ["--model-tier", options.modelTier] : []),
 				"--thinking",
 				options.effort || DEFAULT_SUBAGENT_EFFORT,
 				"--append-system-prompt",
@@ -726,8 +830,17 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
 	}
 
 	let sawCurrentPrompt = false;
+	let modelSettlement: { aborted: boolean } | undefined;
+	const budget = new PhaseBudget(PHASE_TIMEOUT_MS);
 	const tailer = new SessionTailer(options.sessionPath, (rawEntry) => {
 		const entry = asRecord(rawEntry);
+		if (options.modelTier && sawCurrentPrompt && entry?.type === "custom") {
+			const data = asRecord(entry.data);
+			if (entry.customType === QUOTA_WAIT_ENTRY)
+				budget.markQuotaWait(data?.waiting === true);
+			if (entry.customType === SETTLEMENT_ENTRY)
+				modelSettlement = { aborted: data?.aborted === true };
+		}
 		if (entry?.type !== "message" || !entry.message) return;
 		const message = entry.message as Message;
 		if (message.role === "user") {
@@ -773,13 +886,36 @@ async function runSubagentTui(options: SubagentOptions): Promise<AgentResult> {
 	let settledStatus = "unknown";
 	const promptStartedAt = Date.now();
 	try {
-		const settled = await herdrAgentPromptWait({
+		const request = {
 			name: agentInstanceName,
 			task: `Task: ${options.task}`,
-			timeoutMs: PHASE_TIMEOUT_MS,
 			signal: options.signal,
-		});
-		settledStatus = settled.agent_status || "unknown";
+		};
+		if (options.modelTier) {
+			await herdrAgentPrompt(request);
+			while (!modelSettlement) {
+				if (options.signal.aborted) throw new HerdrAbortError();
+				if (budget.expired())
+					throw new HerdrError(
+						"Pi session did not settle before the active phase timeout",
+						"timeout",
+					);
+				if (!sawCurrentPrompt && Date.now() - promptStartedAt > 10_000)
+					throw new HerdrError(
+						"Pi did not accept the managed prompt",
+						"prompt_not_accepted",
+					);
+				await new Promise<void>((resolve) => setTimeout(resolve, 250));
+			}
+			if (modelSettlement.aborted) throw new HerdrAbortError();
+			settledStatus = "idle";
+		} else {
+			const settled = await herdrAgentPromptWait({
+				...request,
+				timeoutMs: PHASE_TIMEOUT_MS,
+			});
+			settledStatus = settled.agent_status || "unknown";
+		}
 	} catch (error) {
 		promptError = error instanceof Error ? error : new Error(String(error));
 
@@ -956,7 +1092,7 @@ function handleAssistantMessage(
 	}
 	if (message.model) current.model = message.model;
 	if (message.stopReason) current.stopReason = message.stopReason;
-	if (message.errorMessage) current.errorMessage = message.errorMessage;
+	current.errorMessage = message.errorMessage;
 }
 
 function makeAgentInstanceName(

@@ -3,6 +3,7 @@ name: tester
 description: Independently authors tests, then verifies builder output and reports structured results
 tools: edit, write, bash, read, grep, find, ls
 model: claude-sonnet-4-5
+modelTier: medium
 ---
 
 You are the independent test engineer in a local plan-build-test workflow. Your

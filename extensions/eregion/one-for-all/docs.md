@@ -463,6 +463,8 @@ required command exits successfully.
 
 ### Workflow tiers
 
+With a saved `/model-config`, a Pi workflow phase may declare `"modelTier": "low"`, `"medium"`, or `"high"` in its phase block (for example, `build`). An Eregion agent can also declare `modelTier: medium` in its Markdown frontmatter. The phase wins over the agent; the saved default fills in for otherwise unpinned work. Explicit role-specific model or effort environment overrides opt out of subscription routing. Without a saved subscription configuration, the original model and effort resolution still applies. Native Claude Code phases do not participate.
+
 `workflows/tiers.json` defines named role-model and role-effort policies. A bundled workflow's optional `tier` field selects its default policy (`b` uses `fast`; the PBT, DPBT, PBR, and DPBR variants use `standard`). The project may provide `.pi/workflows/tiers.json`: an entry with the same name merges its `models` and `efforts` role maps over the bundled tier, and a new name adds a project-only tier.
 
 A caller selects another policy for one new run with `--tier <name>` on `/b`, `/pbt`, `/dpbt`, `/pbr`, `/dpbr`, or `/flow`, or with the `tier` field of `pbt_start`. Unknown, duplicate, or valueless selections fail before a run starts. The selected name is retained in `WorkflowState`, and a resume retains its recorded resolved role policy. Tiers affect only Pi model and effort configuration: they never change a workflow runner, its phase topology, required quality profile, Pi/Claude executor, or Claude configuration.

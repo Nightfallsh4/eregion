@@ -12,16 +12,19 @@
     "mode": "planner-requested-rounds"
   },
   "plan": {
+    "modelTier": "high",
     "agent": "planner-interactive",
     "tools": ["read", "grep", "find", "ls", "bash", "write"],
     "session": "persistent"
   },
   "build": {
+    "modelTier": "medium",
     "agent": "builder",
     "tools": ["edit", "write", "read", "bash", "grep", "find", "ls"],
     "session": "persistent"
   },
   "test": {
+    "modelTier": "medium",
     "agent": "tester",
     "authoringTools": ["edit", "write", "read", "grep", "find", "ls", "bash"],
     "verificationTools": ["bash", "read", "grep", "find", "ls"],

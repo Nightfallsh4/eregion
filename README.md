@@ -62,6 +62,30 @@ installed location, so it works even when the consuming project has no `.pi/`
 configuration. A project can still override agents/workflows by creating
 `.pi/agents/` or `.pi/workflows/` files.
 
+### Pi subscription model tiers
+
+Open `/model-config` to choose a primary subscription, a default tier, and a model
+and reasoning effort for each OpenAI/Claude pairing at Low, Medium, and High.
+In the model picker, type part of the name or ID to filter, use ↑/↓ to move,
+and press Enter to select or Escape to go back.
+The settings are user-wide. `/low`, `/medium`, and `/high` change the current
+session without rewriting the startup default. Pairings require subscription
+authentication; the router never substitutes a pay-as-you-go API key.
+
+Enable **Auto-switch** to retry a confirmed subscription-quota failure on the
+other subscription at the same tier. With fresh quota data, Pi waits if both
+are exhausted, resumes on the first available subscription, and returns to the
+primary between requests. Press Escape to cancel a wait. Safe continuation is
+supported on Pi 1.10.0's settlement API; the separate Claude Code workflow
+executor is unchanged. `/openai-usage` refreshes both rows, with Claude below
+OpenAI. Claude's usage endpoint is best-effort; the row reports unavailable
+when Pi cannot retrieve usable quota data. The OpenAI usage row reports Codex limits; the
+`openai` ChatGPT Subscription Sharing pool is separate from `openai-codex`, so
+choose Codex if you need OpenAI quota confirmation. Automatic routing requires
+fresh, applicable subscription quota data before sending a retry. Missing quota
+information is not treated as capacity, and Pi will not send a test request that
+could consume paid extra usage.
+
 ### Skill discovery
 
 Every bundled Eregion and Superpowers skill is discoverable in every session.

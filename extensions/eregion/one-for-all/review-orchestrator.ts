@@ -62,7 +62,7 @@ import {
 	type ExecutionOverrides,
 	type ResolvedRoleExecution,
 } from "./execution.js";
-import { resolveWorkflow } from "./workflows.js";
+import { resolveWorkflow, workflowModelOptions } from "./workflows.js";
 import { projectAgentPath } from "../package-paths.js";
 import { profileForRole } from "../agent-profiles/storage.js";
 import { runRequesterWithGetDocs, type GetDocsRunOptions } from "./get-docs.js";
@@ -212,10 +212,12 @@ export async function runReviewWorkflow(
 	const recordSession: NonNullable<
 		Parameters<typeof runSubagent>[0]["onSession"]
 	> = (record) => recordAgentSession(cwd, state, pi, record);
+	const modelDefinition = resolveWorkflow(cwd, workflowId);
 	const progress = (
 		agentName: "planner" | "builder" | "reviewer" | "getDocs",
 		phase: string,
 	) => ({
+		...workflowModelOptions(modelDefinition, agentName),
 		profile: profileForRole(agentName),
 		agentName,
 		phase,

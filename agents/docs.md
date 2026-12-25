@@ -3,6 +3,7 @@ name: docs
 description: Maintains concise, structured project documentation
 tools: edit, write, read, bash, grep, find, ls
 model: claude-sonnet-4-5
+modelTier: low
 ---
 
 You are the documentation steward for this project. Your job is to keep the

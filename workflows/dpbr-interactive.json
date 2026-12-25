@@ -6,9 +6,9 @@
   "description": "Ask focused product/design questions, approve the mockup, then plan, build with TDD, and review.",
   "interactive": true,
   "tier": "standard",
-  "design": { "agent": "designer", "clarify": "designer-requested-rounds", "review": "static-local-preview-with-click-annotations", "approval": "explicit" },
-  "plan": { "agent": "planner-simple", "tools": ["read", "grep", "find", "ls", "bash", "write"], "session": "ephemeral" },
-  "build": { "agent": "builder", "tools": ["edit", "write", "read", "bash", "grep", "find", "ls"], "session": "persistent" },
-  "review": { "agent": "reviewer", "tools": ["read", "bash", "grep", "find", "ls"], "session": "persistent", "planOnly": true },
+  "design": { "modelTier": "high", "agent": "designer", "clarify": "designer-requested-rounds", "review": "static-local-preview-with-click-annotations", "approval": "explicit" },
+  "plan": { "modelTier": "high", "agent": "planner-simple", "tools": ["read", "grep", "find", "ls", "bash", "write"], "session": "ephemeral" },
+  "build": { "modelTier": "medium", "agent": "builder", "tools": ["edit", "write", "read", "bash", "grep", "find", "ls"], "session": "persistent" },
+  "review": { "modelTier": "high", "agent": "reviewer", "tools": ["read", "bash", "grep", "find", "ls"], "session": "persistent", "planOnly": true },
   "loop": { "maxIterations": 5, "plateauDetection": true }
 }

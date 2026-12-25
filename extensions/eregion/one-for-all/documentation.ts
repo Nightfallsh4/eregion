@@ -29,6 +29,8 @@ import { updateUI } from "./ui.js";
 import { projectAgentPath } from "../package-paths.js";
 import { profileForRole } from "../agent-profiles/storage.js";
 
+import { resolveWorkflow, workflowModelOptions } from "./workflows.js";
+
 function workflowPrefix(state: WorkflowState): string {
 	return state.workflowName === "b" || state.workflowId === "b"
 		? "b"
@@ -82,6 +84,10 @@ export async function runDocumentationPhase(
 	updateUI(ctx, state);
 
 	const result = await runSubagent({
+		...workflowModelOptions(
+			resolveWorkflow(ctx.cwd, state.workflowId || prefix),
+			"documentation",
+		),
 		cwd: ctx.cwd,
 		agentPath: projectAgentPath(ctx.cwd, "docs.md"),
 		model,

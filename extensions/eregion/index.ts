@@ -16,10 +16,12 @@ import registerCoreProcessSkills from "./core-process-skills.js";
 import butlerPersona from "./global/butler-persona.js";
 import { registerContext7Mcp } from "./global/context7-mcp.js";
 import guardrails from "./global/guardrails.js";
+import modelConfig from "./global/model-config.js";
 import openAIUsage from "./global/openai-usage.js";
 import piAscii from "./global/pi-ascii.js";
 import planOnly from "./global/plan-only.js";
 import sessionDefaultModel from "./global/session-default-model.js";
+import subscriptionRecovery from "./global/subscription-recovery.js";
 import oneForAll from "./one-for-all/index.js";
 import openRouterDynamicModels from "./openrouter-dynamic-models/index.js";
 import {
@@ -89,7 +91,9 @@ export default function eregion(pi: ExtensionAPI): void {
 	if (missing.has("pi-ascii")) piAscii(pi);
 	if (missing.has("plan-only")) planOnly(pi);
 	if (missing.has("session-default-model")) sessionDefaultModel(pi);
+	modelConfig(pi);
 	if (missing.has("openai-usage")) openAIUsage(pi);
+	subscriptionRecovery(pi);
 	if (missing.has("eregion-auto-compact")) autoCompact(pi);
 
 	// Skills need name-aware fallback handling: package manifests are loaded

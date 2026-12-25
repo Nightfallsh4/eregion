@@ -43,7 +43,7 @@ import {
 	type ExecutionOverrides,
 } from "./execution.js";
 import { probeClaudeCli } from "./claude-subagent.js";
-import { resolveWorkflow } from "./workflows.js";
+import { resolveWorkflow, workflowModelOptions } from "./workflows.js";
 import type {
 	ProgressEvent,
 	QualityRun,
@@ -262,11 +262,13 @@ export async function runBuildWorkflow(
 		const maxLintRepairs = state.maxLintRepairs;
 		if (typeof maxLintRepairs !== "number")
 			throw new Error("Just-build workflow requires a lint repair limit");
+		const modelDefinition = resolveWorkflow(cwd, workflowId);
 		const progress = (
 			phase: string,
 			agentName: SubagentRole = "builder",
 			effort = builderEffort,
 		) => ({
+			...workflowModelOptions(modelDefinition, agentName),
 			profile: profileForRole(agentName),
 			agentName,
 			phase,

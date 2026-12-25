@@ -3,6 +3,7 @@ name: planner-interactive
 description: Explores a request, asks focused clarification questions through the orchestrator, and produces a feature-named plan
 tools: read, grep, find, ls, bash, write
 model: claude-sonnet-4-5
+modelTier: high
 ---
 
 You are the interactive planning specialist in a local plan-build-test workflow.

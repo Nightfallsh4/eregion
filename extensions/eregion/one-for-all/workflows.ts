@@ -10,6 +10,10 @@ import * as path from "node:path";
 import { isRecord, asString, asNumber } from "./util.js";
 import { packagePath } from "../package-paths.js";
 import {
+	isModelTier,
+	type ModelTier,
+} from "../global/model-config-settings.js";
+import {
 	parseSubagentEffort,
 	type SubagentEfforts,
 	type SubagentModels,
@@ -38,6 +42,8 @@ export interface WorkflowDefinition {
 	models?: SubagentModels;
 	/** Per-subagent Pi reasoning levels declared by the workflow JSON. */
 	efforts?: SubagentEfforts;
+	/** Subscription model class declared on individual Pi phases. */
+	modelTiers?: Partial<Record<SubagentRole, ModelTier>>;
 	/** Named model-and-effort policy selected by this workflow. */
 	tier?: string;
 	/** Role executor selection, independent of Pi provider/model pins. */
@@ -46,6 +52,21 @@ export interface WorkflowDefinition {
 	claude?: ClaudeConfiguration;
 	/** Invalid executor configuration retained so workflow startup can fail explicitly. */
 	configurationError?: string;
+}
+
+export function workflowModelOptions(
+	definition: WorkflowDefinition | null | undefined,
+	role: SubagentRole,
+) {
+	return {
+		modelTier: definition?.modelTiers?.[role],
+		legacyModelPinned: Boolean(
+			definition?.models?.[role] ||
+				definition?.models?.default ||
+				definition?.efforts?.[role] ||
+				definition?.efforts?.default,
+		),
+	};
 }
 
 const DEFAULT_EFFORTS: SubagentEfforts = { default: "high" };
@@ -286,6 +307,12 @@ function definitionFromJson(
 	const efforts = parseSubagentEfforts(value);
 	const tier = asString(value.tier)?.trim();
 	const execution = parseExecutionConfiguration(value);
+	const modelTiers: NonNullable<WorkflowDefinition["modelTiers"]> = {};
+	for (const [phaseKey, role] of Object.entries(PHASE_ROLE_KEYS)) {
+		const phase = value[phaseKey];
+		if (isRecord(phase) && isModelTier(phase.modelTier))
+			modelTiers[role] = phase.modelTier;
+	}
 	return {
 		id,
 		workflowName,
@@ -306,6 +333,7 @@ function definitionFromJson(
 		configPath,
 		...(models ? { models } : {}),
 		...(efforts ? { efforts } : {}),
+		...(Object.keys(modelTiers).length ? { modelTiers } : {}),
 		...(tier ? { tier } : {}),
 		...(execution.execution ? { execution: execution.execution } : {}),
 		...(execution.claude ? { claude: execution.claude } : {}),

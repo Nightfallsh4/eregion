@@ -7,22 +7,26 @@
   "interactive": true,
   "tier": "standard",
   "design": {
+    "modelTier": "high",
     "agent": "designer",
     "clarify": "designer-requested-rounds",
     "review": "static-local-preview-with-click-annotations",
     "approval": "explicit"
   },
   "plan": {
+    "modelTier": "high",
     "agent": "planner-simple",
     "tools": ["read", "grep", "find", "ls", "bash", "write"],
     "session": "ephemeral"
   },
   "build": {
+    "modelTier": "medium",
     "agent": "builder",
     "tools": ["edit", "write", "read", "bash", "grep", "find", "ls"],
     "session": "persistent"
   },
   "test": {
+    "modelTier": "medium",
     "agent": "tester",
     "authorInParallel": true,
     "verifyAfter": "builder-complete",

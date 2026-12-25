@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 
-type Owner = "auto-compact" | "openai-quota";
+type Owner = "auto-compact" | "openai-quota" | "subscription-quota";
 export interface ContinuationLease {
 	readonly owner: Owner;
 }
@@ -11,7 +11,7 @@ class ContinuationCoordinator {
 	claim(owner: Owner): ContinuationLease | undefined {
 		if (
 			this.lease &&
-			!(owner === "openai-quota" && this.lease.owner === "auto-compact")
+			!(owner !== "auto-compact" && this.lease.owner === "auto-compact")
 		)
 			return undefined;
 		this.lease = { owner };

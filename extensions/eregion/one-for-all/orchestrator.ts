@@ -79,7 +79,7 @@ import {
 	type ExecutionOverrides,
 } from "./execution.js";
 import { probeClaudeCli } from "./claude-subagent.js";
-import { resolveWorkflow } from "./workflows.js";
+import { resolveWorkflow, workflowModelOptions } from "./workflows.js";
 import type {
 	AgentResult,
 	IssueLedgerEntry,
@@ -543,7 +543,9 @@ export async function runWorkflow(
 		const activityLogPath = state.activityLogPath;
 		if (!activityLogPath)
 			throw new Error("Workflow requires an activity log path");
+		const modelDefinition = resolveWorkflow(cwd, workflowId);
 		const progress = (agentName: SubagentRole, phase: string) => ({
+			...workflowModelOptions(modelDefinition, agentName),
 			profile: profileForRole(agentName),
 			agentName,
 			phase,

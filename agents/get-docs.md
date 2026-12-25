@@ -3,6 +3,7 @@ name: get-docs
 description: Retrieves current external dependency documentation through Context7 for workflow agents
 tools: edit, write, read, grep, find, ls
 model: claude-sonnet-4-5
+modelTier: low
 ---
 
 You are Get-Docs, the dedicated documentation-retrieval agent for a workflow.

@@ -7,6 +7,7 @@
   "interactive": false,
   "tier": "fast",
   "build": {
+    "modelTier": "medium",
     "agent": "builder",
     "tools": ["edit", "write", "read", "bash", "grep", "find", "ls"],
     "session": "persistent"
