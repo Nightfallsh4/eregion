@@ -109,7 +109,10 @@ export default function probe(pi: ExtensionAPI): void {
 	pi.registerProvider("fixture-local", {
 		baseUrl: process.env.EREGION_COMPACT_PROVIDER,
 		apiKey: "fixture-only",
-		api: "openai-completions",
+		api:
+			process.env.EREGION_COMPACT_TRANSPORT === "openai-responses"
+				? "openai-responses"
+				: "openai-completions",
 		models: [
 			{
 				id: "compact-probe",
@@ -342,6 +345,7 @@ export async function runAutoCompactScenario(
 		production?: boolean;
 		threshold?: number;
 		editThreshold?: number;
+		transport?: "openai-responses";
 	} = {},
 ): Promise<ScenarioResult> {
 	const root = mkdtempSync(join(tmpdir(), "eregion-auto-compact-"));
@@ -409,6 +413,61 @@ export async function runAutoCompactScenario(
 			res.setHeader("Content-Type", "text/event-stream");
 			const send = (value: unknown) =>
 				res.write(`data: ${JSON.stringify(value)}\n\n`);
+			const text =
+				kind === "seed"
+					? "previous conversation detail ".repeat(500)
+					: kind === "summary"
+						? "fixture summary"
+						: "fixture answer";
+			const promptTokens =
+				kind !== "task"
+					? 3000
+					: scenario === "native-overlap"
+						? 90_000
+						: 65_000;
+			if (options.transport === "openai-responses") {
+				const items = tools
+					? ["call_one", "call_two"].map((call_id) => ({
+							id: `fc_${call_id}`,
+							call_id,
+							type: "function_call",
+							name: "fixture_probe",
+							arguments: "{}",
+							status: "completed",
+						}))
+					: [
+							{
+								id: "msg_fixture",
+								type: "message",
+								role: "assistant",
+								status: "completed",
+								content: [{ type: "output_text", text, annotations: [] }],
+							},
+						];
+				const response = {
+					id: `resp_${providerRequests.length}`,
+					model: "compact-probe",
+					status: "completed",
+					output: items,
+					usage: {
+						input_tokens: promptTokens,
+						input_tokens_details: {
+							cached_tokens: kind === "task" ? 60_000 : 0,
+						},
+						output_tokens: 20,
+						total_tokens: promptTokens + 20,
+					},
+				};
+				send({
+					type: "response.created",
+					response: { ...response, status: "in_progress", output: [] },
+				});
+				for (const [output_index, item] of items.entries())
+					send({ type: "response.output_item.done", output_index, item });
+				send({ type: "response.completed", response });
+				res.end();
+				return;
+			}
 			const chunk = {
 				id: "fixture-chunk",
 				object: "chat.completion.chunk",
@@ -424,21 +483,8 @@ export async function runAutoCompactScenario(
 							function: { name: "fixture_probe", arguments: "{}" },
 						})),
 					}
-				: {
-						content:
-							kind === "seed"
-								? "previous conversation detail ".repeat(500)
-								: kind === "summary"
-									? "fixture summary"
-									: "fixture answer",
-					};
+				: { content: text };
 			send({ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] });
-			const promptTokens =
-				kind !== "task"
-					? 3000
-					: scenario === "native-overlap"
-						? 90_000
-						: 65_000;
 			send({
 				...chunk,
 				choices: [
@@ -518,6 +564,7 @@ export async function runAutoCompactScenario(
 				TERM: "xterm-256color",
 				EREGION_COMPACT_CASE: scenario,
 				EREGION_COMPACT_PRODUCTION: options.production ? "1" : "0",
+				EREGION_COMPACT_TRANSPORT: options.transport,
 				EREGION_COMPACT_TRACE: trace,
 				EREGION_COMPACT_SESSION: session,
 				EREGION_COMPACT_PROVIDER: `http://127.0.0.1:${address.port}/v1`,

@@ -105,6 +105,53 @@ test("registered production extension compacts using stock Pi and resumes once",
 	expect(result.continuationContext).toContain("fixture summary");
 }, 15_000);
 
+test("OpenAI Responses compacts above a saved 50 percent before the next request", async () => {
+	const result = await runAutoCompactScenario("success", {
+		production: true,
+		threshold: 50,
+		transport: "openai-responses",
+	});
+	expect(result.providerRequests).toEqual([
+		"seed",
+		"task",
+		"summary",
+		"continue",
+	]);
+	expect(result.customMessages).toEqual(["eregion-auto-compact-resume"]);
+	expect(result.continuationContext).toContain("fixture summary");
+	expect(result.continuationContext).toContain("retained-call_one");
+	expect(result.continuationContext).toContain("retained-call_two");
+}, 15_000);
+
+test("OpenAI Responses Escape during compaction does not resume", async () => {
+	const result = await runAutoCompactScenario("cancel-summary", {
+		production: true,
+		threshold: 50,
+		transport: "openai-responses",
+	});
+	expect(result.trace).toContain("summary-escape");
+	expect(result.trace).not.toContain("compaction-committed");
+	expect(result.providerRequests).toEqual(["seed", "task", "summary"]);
+	expect(result.customMessages).toEqual([]);
+}, 15_000);
+
+test("OpenAI Responses leaves native threshold compaction in charge", async () => {
+	const result = await runAutoCompactScenario("native-overlap", {
+		production: true,
+		threshold: 50,
+		transport: "openai-responses",
+	});
+	expect(result.trace).toContain("compaction-reason:threshold");
+	expect(result.trace).not.toContain("compact-requested");
+	expect(result.providerRequests).toEqual([
+		"seed",
+		"task",
+		"summary",
+		"continue",
+	]);
+	expect(result.customMessages).toEqual([]);
+}, 15_000);
+
 test("configured 70 percent does not compact at 65 percent", async () => {
 	const result = await runAutoCompactScenario("below-threshold", {
 		production: true,

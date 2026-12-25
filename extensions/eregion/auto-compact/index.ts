@@ -58,8 +58,9 @@ function capability(ctx: ModernContext): string | undefined {
 		return "Automatic requests require stock Pi 1.10.0 in the interactive terminal.";
 	if (!modelWindow(ctx))
 		return "No supported physical model window is available.";
-	if (ctx.model?.api !== "openai-completions")
-		return "This provider transport is not yet verified for automatic requests.";
+	const api = ctx.model?.api;
+	if (api !== "openai-completions" && api !== "openai-responses")
+		return `Automatic requests are not supported for ${api ?? "the selected transport"}.`;
 	return undefined;
 }
 
