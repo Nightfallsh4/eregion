@@ -41,9 +41,11 @@ If `wt` is unavailable, worktree creation is blocked: report the missing tool an
 
 Read `wt list --format=json` first. If the current worktree already isolates the task, reuse it; do not nest or create another worktree merely from habit.
 
+Run either `wt switch --create ...` form as its own terminal command. Do not combine or attach a worktree-creation command to any other terminal command (including with `&&`, `;`, pipes, or command substitution); run preflight and post-create commands separately.
+
 `wt switch` changes an interactive parent shell only when Worktrunk shell integration is active. A one-shot agent shell does **not** retain that directory. Read the returned JSON `path`, then run subsequent commands from that path (for example, `cd -- "<path>" && <command>`) or use absolute file paths. To start a separate agent CLI inside a selected worktree, use `wt switch ... -x <agent-command> -- <agent-arguments>`.
 
-When Eregion Guardrails is active, a successful `wt switch --create <branch> --format=json` verifies the returned Git linked-worktree path and adds that exact directory to the current project's whitelist. The standard `wt list --format=json >/dev/null && wt switch --create <branch> --format=json` preflight form receives the same grant. Always retain `--format=json`; without the machine-readable result Guardrails cannot verify and grant the created worktree.
+When Eregion Guardrails is active, a successful standalone `wt switch --create <branch> --format=json` verifies the returned Git linked-worktree path and adds that exact directory to the current project's whitelist. Always retain `--format=json`; without the machine-readable result Guardrails cannot verify and grant the created worktree.
 
 ## Lifecycle safety
 
