@@ -51,7 +51,13 @@ When Eregion Guardrails is active, a successful standalone `wt switch --create <
 
 Use ordinary Git commands inside the selected worktree for source control work. Use Worktrunk for the worktree lifecycle.
 
-- Run `wt merge [<target>]` only when the user explicitly asks to merge. It may commit, squash, rebase, update the target, and remove the worktree.
+### Merge reference
+
+Run `wt merge [<target>]` from the feature worktree; it merges the current branch into the target, which defaults to the repository's default branch. The normal merge squashes the feature commits, rebases the result onto the target, fast-forwards the target, and removes the merged worktree.
+
+For a routine merge, use this reference rather than running `wt merge --help`; consult `--help` only when a required flag is not documented here. Use `--no-squash` to preserve the feature commits and `--no-remove` to retain the worktree until post-merge verification completes. Use `--format=json` when machine-readable output is required. Do not use `--no-commit`, `--no-rebase`, `--no-ff`, or `--stage` unless the user specifically requests the resulting behaviour.
+
+- Run `wt merge [<target>]` only when the user explicitly asks to merge.
 - After a successful merge into the intended target—`main`, `develop`, or another branch—the feature worktree MUST be cleaned up.
 - First verify that the merge succeeded and that the target contains the feature branch's work. `wt merge` may remove the worktree itself; always confirm with `wt list --format=json`. If it remains, run `wt remove [<branch>]` without force. This required post-merge cleanup does not need a separate removal request.
 - If the branch is not confirmed merged, `wt remove [<branch>]` still requires the user's explicit removal request. Ask again before adding `--force`/`-f`, `--force-delete`/`-D`, or `--reap`; each can discard work, delete unmerged branches, or terminate processes.
